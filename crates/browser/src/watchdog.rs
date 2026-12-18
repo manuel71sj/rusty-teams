@@ -74,6 +74,7 @@ async fn run(browser: Browser, config: WatchdogConfig, sender: mpsc::Sender<Brow
     let mut died = false;
     let mut login_announced = false;
     let mut login_since: Option<tokio::time::Instant> = None;
+    let mut no_tab_since: Option<tokio::time::Instant> = None;
     let mut probe_failures = 0;
     let mut last_probe = tokio::time::Instant::now();
     loop {
@@ -94,10 +95,8 @@ async fn run(browser: Browser, config: WatchdogConfig, sender: mpsc::Sender<Brow
                     return;
                 }
             }
-            let required = browser
-                .status()
-                .await
-                .is_ok_and(|status| status.login_state == LoginState::Required);
+            let login_state = browser.status().await.ok().map(|status| status.login_state);
+            let required = login_state == Some(LoginState::Required);
             if required {
                 let first_seen = *login_since.get_or_insert_with(tokio::time::Instant::now);
                 if first_seen.elapsed() >= config.login_grace && !login_announced {
@@ -109,6 +108,17 @@ async fn run(browser: Browser, config: WatchdogConfig, sender: mpsc::Sender<Brow
             } else {
                 login_since = None;
                 login_announced = false;
+            }
+            if login_state == Some(LoginState::Unknown) {
+                let first_seen = *no_tab_since.get_or_insert_with(tokio::time::Instant::now);
+                if first_seen.elapsed() >= config.login_grace {
+                    no_tab_since = None;
+                    if let Err(error) = browser.ensure_tabs().await {
+                        log::warn!("watchdog could not restore missing app tab: {error}");
+                    }
+                }
+            } else {
+                no_tab_since = None;
             }
             if last_probe.elapsed() >= config.probe_interval {
                 match browser.probe_renderer().await {
@@ -136,6 +146,7 @@ async fn run(browser: Browser, config: WatchdogConfig, sender: mpsc::Sender<Brow
             alive = false;
             login_announced = false;
             login_since = None;
+            no_tab_since = None;
             if browser.is_wanted() {
                 died = true;
                 if sender.send(BrowserEvent::Died).await.is_err() {
