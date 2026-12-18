@@ -1,0 +1,20 @@
+{
+  "worktree": {
+    "setup": "mkdir -p \"$PASEO_SOURCE_CHECKOUT_PATH/target\"\n[ -e target ] || [ -L target ] || ln -s \"$PASEO_SOURCE_CHECKOUT_PATH/target\" target\ncargo fetch --locked",
+    "teardown": "[ -L target ] && rm target || true"
+  },
+  "scripts": {
+    "demo": {
+      "command": "cargo run -p app -- --demo"
+    },
+    "check": {
+      "command": "cargo check -p app --all-targets"
+    },
+    "test": {
+      "command": "cargo test -p app loaded_orgs"
+    },
+    "fmt": {
+      "command": "cargo fmt"
+    }
+  }
+}
