@@ -514,14 +514,21 @@ impl Launcher for SystemLauncher {
                     self.config.platform,
                     chrome_major(self.config.platform, &executable),
                 );
-                chrome_arguments(&ArgumentSpec {
+                let mut arguments = chrome_arguments(&ArgumentSpec {
                     port: self.config.port,
                     pipe,
                     profile: &self.config.profile,
                     headless: request.headless,
                     user_agent: &agent,
                     start_urls: &request.start_urls,
-                })
+                });
+                if !request.headless && self.config.platform == Platform::Macos {
+                    // Some Chromium forks (e.g. Vivaldi) can open a brand-new profile window
+                    // off-screen on macOS if no initial position is supplied.
+                    let insert_at = arguments.len().saturating_sub(request.start_urls.len());
+                    arguments.insert(insert_at, "--window-position=100,100".into());
+                }
+                arguments
             }
             Engine::Firefox => {
                 write_firefox_prefs(&self.config.profile)?;

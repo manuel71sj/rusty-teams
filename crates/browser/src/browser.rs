@@ -1132,19 +1132,22 @@ impl Browser {
     async fn try_open_ignored_start_urls(&self, start_urls: &[String]) -> Result<(), BrowserError> {
         let deadline = tokio::time::Instant::now() + START_TAB_WAIT;
         let poll = self.inner.timeouts.poll;
-        let tabs = loop {
+        let (tabs, timed_out) = loop {
             let tabs = self.tabs().await?;
-            if targets::start_tabs_settled(&tabs) || tokio::time::Instant::now() >= deadline {
-                break tabs;
+            if targets::start_tabs_settled(&tabs) {
+                break (tabs, false);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                break (tabs, true);
             }
             tokio::time::sleep(poll).await;
         };
-        if !targets::start_urls_ignored(&tabs) {
+        if !needs_start_urls_opened(&tabs, timed_out) {
             return Ok(());
         }
         // A browser may list its own page a moment before the command-line tabs: look again.
         tokio::time::sleep(poll * 2).await;
-        if !targets::start_urls_ignored(&self.tabs().await?) {
+        if !needs_start_urls_opened(&self.tabs().await?, timed_out) {
             return Ok(());
         }
         log::info!("the browser ignored its start URLs: opening them as tabs");
@@ -1409,6 +1412,13 @@ async fn keep_msal_cache_key(devtools: &Devtools) {
     }
 }
 
+/// Whether the browser ignored its command-line start URLs and needs them opened via CDP/BiDi:
+/// either it settled on its own startup page (`chrome://...`), or `START_TAB_WAIT` expired with
+/// no web tab at all (e.g. Vivaldi staying on `about:blank` for a fresh profile).
+fn needs_start_urls_opened(tabs: &[Tab], timed_out: bool) -> bool {
+    targets::start_urls_ignored(tabs) || (timed_out && tabs.iter().all(|tab| !tab.web))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1510,5 +1520,21 @@ mod tests {
         assert!(!marker.exists());
         // removing twice is not an error
         remove_mcas_marker(&marker).unwrap();
+    }
+
+    #[test]
+    fn about_blank_after_start_wait_triggers_opening_start_urls() {
+        let blank = vec![crate::targets::tab_from_url("1".into(), "about:blank")];
+        assert!(!needs_start_urls_opened(&blank, false));
+        assert!(needs_start_urls_opened(&blank, true));
+
+        let teams = vec![crate::targets::tab_from_url(
+            "2".into(),
+            "https://teams.cloud.microsoft/",
+        )];
+        assert!(!needs_start_urls_opened(&teams, true));
+
+        let startup = vec![crate::targets::tab_from_url("3".into(), "chrome://newtab/")];
+        assert!(needs_start_urls_opened(&startup, false));
     }
 }
