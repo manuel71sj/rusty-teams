@@ -9,6 +9,7 @@ name: Build
 # nightly.yml starts it with workflow_dispatch on a nightly tag.
 on:
   push:
+    branches: [main]
     tags: ['*']
   workflow_dispatch:
 
@@ -232,7 +233,7 @@ jobs:
     needs: [linux, windows, windows-arm, macos]
     # A failed platform must not hide the artifacts the other jobs already uploaded.
     # The job stays red afterwards when an expected asset is missing.
-    if: always() && !cancelled() && startsWith(github.ref, 'refs/tags/v')
+    if: always() && !cancelled() && (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -244,27 +245,54 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Resolve release tag
+        id: meta
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.ref_type }}" == "tag" ]]; then
+            echo "tag=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
+            echo "is_main_release=false" >> "$GITHUB_OUTPUT"
+          else
+            ver="$(awk '
+              /^\[/ { in_pkg = ($0 == "[workspace.package]"); next }
+              in_pkg && $1 == "version" { gsub(/[" ]/, "", $3); print $3; exit }
+            ' Cargo.toml)"
+            [[ -n "$ver" ]] || { echo "could not read version from Cargo.toml" >&2; exit 1; }
+            date_utc="$(date -u +%Y%m%d)"
+            short_sha="$(git rev-parse --short=7 HEAD)"
+            echo "tag=v${ver}-${date_utc}-${short_sha}" >> "$GITHUB_OUTPUT"
+            echo "is_main_release=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
 
-      # Format and rules in .github/scripts/release_notes.sh.
+      # Format and rules in .github/scripts/release_notes.sh (tag) or main_changelog.py (main push).
       - name: Release notes
         env:
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          IS_MAIN_RELEASE: ${{ steps.meta.outputs.is_main_release }}
           GITHUB_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ github.token }}
           GIT_CLIFF_VERSION: 2.14.2
           GIT_CLIFF_SHA256: 24f397c733add5390fdceee3a2088588ab0d5f944ce00d34cb7029b888cf2db4
         run: |
           set -euo pipefail
-          archive="git-cliff-$GIT_CLIFF_VERSION-x86_64-unknown-linux-gnu.tar.gz"
-          curl -fsSL -o "$RUNNER_TEMP/$archive" \
-            "https://github.com/orhun/git-cliff/releases/download/v$GIT_CLIFF_VERSION/$archive" &&
-            echo "$GIT_CLIFF_SHA256  $RUNNER_TEMP/$archive" | sha256sum -c - &&
-            tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP" || true
-          # Notes must never block publishing the assets.
-          if ! .github/scripts/release_notes.sh "$TAG" "$RUNNER_TEMP/git-cliff-$GIT_CLIFF_VERSION/git-cliff" > "$RUNNER_TEMP/notes.md"; then
-            echo "Release notes could not be generated, see the commits since the previous tag." > "$RUNNER_TEMP/notes.md"
+          if [[ "$IS_MAIN_RELEASE" == "true" ]]; then
+            if ! python3 -I .github/scripts/main_changelog.py "$TAG" > "$RUNNER_TEMP/notes.md"; then
+              echo "Release notes could not be generated, see the commits since the previous release." > "$RUNNER_TEMP/notes.md"
+            fi
+          else
+            archive="git-cliff-$GIT_CLIFF_VERSION-x86_64-unknown-linux-gnu.tar.gz"
+            curl -fsSL -o "$RUNNER_TEMP/$archive" \
+              "https://github.com/orhun/git-cliff/releases/download/v$GIT_CLIFF_VERSION/$archive" &&
+              echo "$GIT_CLIFF_SHA256  $RUNNER_TEMP/$archive" | sha256sum -c - &&
+              tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP" || true
+            # Notes must never block publishing the assets.
+            if ! .github/scripts/release_notes.sh "$TAG" "$RUNNER_TEMP/git-cliff-$GIT_CLIFF_VERSION/git-cliff" > "$RUNNER_TEMP/notes.md"; then
+              echo "Release notes could not be generated, see the commits since the previous tag." > "$RUNNER_TEMP/notes.md"
+            fi
           fi
           cat "$RUNNER_TEMP/notes.md"
 
@@ -273,7 +301,7 @@ jobs:
       - name: Package
         id: package
         env:
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ steps.meta.outputs.tag }}
         run: |
           set -euo pipefail
           ver="${TAG#v}"
@@ -376,15 +404,17 @@ jobs:
       - uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         if: steps.package.outputs.publish == 'true'
         with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          target_commitish: ${{ github.sha }}
           files: release/*
           body_path: ${{ runner.temp }}/notes.md
-          prerelease: ${{ contains(github.ref_name, '-') }}
+          prerelease: ${{ steps.meta.outputs.is_main_release != 'true' && contains(steps.meta.outputs.tag, '-') }}
 
       # Points the Homebrew cask (Casks/rusty-teams.rb) at a stable release. Never moves it back.
       - name: Update Homebrew cask
-        if: steps.package.outputs.publish == 'true' && !contains(github.ref_name, '-')
+        if: steps.package.outputs.publish == 'true' && steps.meta.outputs.is_main_release != 'true' && !contains(steps.meta.outputs.tag, '-')
         env:
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ steps.meta.outputs.tag }}
         run: |
           set -euo pipefail
           ver="${TAG#v}"
