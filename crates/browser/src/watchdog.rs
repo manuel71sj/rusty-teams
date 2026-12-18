@@ -95,8 +95,10 @@ async fn run(browser: Browser, config: WatchdogConfig, sender: mpsc::Sender<Brow
                     return;
                 }
             }
-            let login_state = browser.status().await.ok().map(|status| status.login_state);
-            let required = login_state == Some(LoginState::Required);
+            let status = browser.status().await.ok();
+            let required = status
+                .as_ref()
+                .is_some_and(|status| status.login_state == LoginState::Required);
             if required {
                 let first_seen = *login_since.get_or_insert_with(tokio::time::Instant::now);
                 if first_seen.elapsed() >= config.login_grace && !login_announced {
@@ -109,7 +111,11 @@ async fn run(browser: Browser, config: WatchdogConfig, sender: mpsc::Sender<Brow
                 login_since = None;
                 login_announced = false;
             }
-            if login_state == Some(LoginState::Unknown) {
+            let missing_app_tab = status.as_ref().is_some_and(|status| {
+                status.login_state != LoginState::Required
+                    && !status.tabs.iter().any(|tab| tab.app.is_some())
+            });
+            if missing_app_tab {
                 let first_seen = *no_tab_since.get_or_insert_with(tokio::time::Instant::now);
                 if first_seen.elapsed() >= config.login_grace {
                     no_tab_since = None;
