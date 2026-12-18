@@ -2827,10 +2827,11 @@ fn shared_channel_messages(
                 false,
             ),
             &format!(
-                "[{},{},{},{}]",
+                "[{},{},{},{},{}]",
                 reference("parser.rs", 640),
                 reference("Dockerfile.dev", 380),
                 reference("README.md", 1_200),
+                reference("report.html", 1_450),
                 reference("tool.exe", 5_242_880)
             ),
         ),
@@ -2905,6 +2906,40 @@ pub fn demo_picture_file(name: &str) -> Vec<u8> {
 
 /// The text the viewer shows for the demo file `parser.rs`.
 pub const DEMO_FILE_TEXT: &str = "use std::collections::HashMap;\n\n/// Counts the words in `text`. This comment is long on purpose, so that the viewer has a line to wrap over several rows.\nfn count_words(text: &str) -> HashMap<&str, usize> {\n    let mut counts = HashMap::new();\n    for word in text.split_whitespace() {\n        *counts.entry(word).or_insert(0) += 1;\n    }\n    counts\n}\n\nfn main() {\n    let counts = count_words(\"to be or not to be\");\n    println!(\"{} distinct words\", counts.len());\n}\n";
+
+/// The HTML document the viewer renders for the demo file `report.html`.
+pub const DEMO_HTML_TEXT: &str = r#"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Export Service Report</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; margin: 24px; color: #1f2937; background: #ffffff; }
+    h1 { margin-top: 0; font-size: 20px; }
+    .card { border: 1px solid #e5e7eb; border-radius: 8px; padding: 16px; max-width: 520px; }
+    button { background: #4f46e5; color: #fff; border: 0; border-radius: 6px; padding: 8px 14px; cursor: pointer; font-size: 14px; }
+    button:hover { background: #4338ca; }
+    .count { font-weight: 700; color: #4f46e5; }
+  </style>
+</head>
+<body>
+  <h1>Export Service Interactive Report</h1>
+  <div class="card">
+    <p>JavaScript status: <strong id="js-status">not run</strong></p>
+    <p>Clicks: <span id="counter" class="count">0</span></p>
+    <button id="increment" type="button">Increment</button>
+  </div>
+  <script>
+    document.getElementById('js-status').textContent = 'running';
+    let count = 0;
+    document.getElementById('increment').addEventListener('click', () => {
+      count += 1;
+      document.getElementById('counter').textContent = String(count);
+    });
+  </script>
+</body>
+</html>
+"#;
 
 fn crc32(bytes: &[u8]) -> u32 {
     let mut crc = 0xffff_ffffu32;

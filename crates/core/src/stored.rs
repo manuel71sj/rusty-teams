@@ -1135,6 +1135,8 @@ mod tests {
         assert_eq!(preview_language("main.RS"), Some("rust"));
         assert_eq!(preview_language("tool.py"), Some("python"));
         assert_eq!(preview_language("README.md"), Some("markdown"));
+        assert_eq!(preview_language("report.html"), Some("html"));
+        assert_eq!(preview_language("index.HTM"), Some("html"));
         assert_eq!(preview_language("notes.txt"), Some(crate::PLAIN_LANGUAGE));
         assert_eq!(preview_language("run.sh"), Some("bash"));
         for name in [

@@ -409,7 +409,7 @@ impl Render for PreviewToggle {
             let state = viewer.read(cx);
             (
                 matches!(state.phase, Phase::Ready(_)),
-                state.preview.showing,
+                state.preview_showing(),
             )
         };
         div().children(ready.then(|| {

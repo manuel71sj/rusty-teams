@@ -74,6 +74,7 @@ const ALIASES: &[(&str, &str)] = &[
     ("bat", "dos"),
     ("cmd", "dos"),
     ("golang", "go"),
+    ("htm", "html"),
     ("js", "javascript"),
     ("kt", "kotlin"),
     ("tex", "latex"),

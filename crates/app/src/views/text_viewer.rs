@@ -13,14 +13,16 @@ use gpui_kit::component::{WindowExt as _, h_flex, v_flex};
 use gpui_kit::*;
 use teams_core::{FileCard, FileKind, preview_language};
 
+mod html_preview;
 mod markdown_preview;
 
+use self::html_preview::HtmlPreview;
 use self::markdown_preview::{MarkdownPreview, PreviewToggle, Source};
 use super::attachments::file_badge;
 use crate::app_state::AppState;
 use crate::backend::Engine;
 use crate::channel_files::DownloadSource;
-use crate::demo::{DEMO_FILE_TEXT, DEMO_MARKDOWN_TEXT};
+use crate::demo::{DEMO_FILE_TEXT, DEMO_HTML_TEXT, DEMO_MARKDOWN_TEXT};
 use crate::i18n::{tr, tr_with};
 use crate::notice::short_error;
 use crate::runtime;
@@ -148,6 +150,7 @@ struct TextViewer {
     focus: FocusHandle,
     _load: Option<Task<()>>,
     preview: MarkdownPreview,
+    html_preview: HtmlPreview,
 }
 
 impl Drop for TextViewer {
@@ -157,6 +160,7 @@ impl Drop for TextViewer {
             abort.abort();
         }
         self.preview.cancel();
+        self.html_preview.close();
     }
 }
 
@@ -312,7 +316,7 @@ fn show(
     cx: &mut App,
 ) {
     let focus = viewer.read(cx).focus.clone();
-    let toggle = viewer.read(cx).preview.enabled.then(|| {
+    let toggle = viewer.read(cx).preview_enabled().then(|| {
         cx.new(|cx| {
             cx.observe(&viewer, |_, _, cx| cx.notify()).detach();
             PreviewToggle {
@@ -339,13 +343,17 @@ fn show(
                     .child(name.clone()),
             )
             .children(toggle.clone())
-            .child(
+            .child({
+                let viewer = viewer.clone();
                 Button::new("text-viewer-close")
                     .debug_selector(|| TEXT_VIEWER_CLOSE_TAG.into())
                     .ghost()
                     .label(tr("common.close"))
-                    .on_click(|_, window, cx| window.close_dialog(cx)),
-            );
+                    .on_click(move |_, window, cx| {
+                        viewer.update(cx, |this, _| this.html_preview.close());
+                        window.close_dialog(cx);
+                    })
+            });
         // The dialog caps its height to the window, minus its own margin.
         dialog
             .title(header)
@@ -380,12 +388,24 @@ impl TextViewer {
             focus,
             _load: None,
             preview: MarkdownPreview::new(),
+            html_preview: HtmlPreview::new(),
         }
     }
 
-    /// Switches between the source and the rendered Markdown.
+    fn preview_enabled(&self) -> bool {
+        self.preview.enabled || self.html_preview.enabled
+    }
+
+    pub(super) fn preview_showing(&self) -> bool {
+        self.preview.showing || self.html_preview.showing
+    }
+
+    /// Switches between the source and the rendered preview (Markdown or HTML).
     fn toggle_preview(&mut self, cx: &mut Context<Self>) {
-        if self.preview.showing {
+        if self.html_preview.enabled {
+            let next = !self.html_preview.showing;
+            self.html_preview.set_showing(next);
+        } else if self.preview.showing {
             self.preview.showing = false;
         } else if let Phase::Ready(lines) = &self.phase {
             self.preview.show(|| Line::file_text(lines), cx);
@@ -407,6 +427,8 @@ impl TextViewer {
         };
         let mut viewer = TextViewer::loading(download, card.open_url.clone(), cx.focus_handle());
         viewer.preview.enabled = language == "markdown";
+        viewer.html_preview.enabled = language == "html" && HtmlPreview::supported();
+        viewer.html_preview.showing = viewer.html_preview.enabled;
         viewer.preview.source = if demo {
             Source::Demo
         } else {
@@ -419,9 +441,11 @@ impl TextViewer {
             viewer.set_phase(Phase::TooLarge);
         } else if demo {
             // shortcut: every demo file shows this Rust text, Dockerfile.dev too, only the
-            // Markdown file has its own; key it by file name if demo screenshots need more.
+            // Markdown and HTML files have their own; key it by file name if demo screenshots need more.
             let text = if viewer.preview.enabled {
                 DEMO_MARKDOWN_TEXT
+            } else if language == "html" {
+                DEMO_HTML_TEXT
             } else {
                 DEMO_FILE_TEXT
             };
@@ -546,7 +570,7 @@ impl TextViewer {
     }
 
     fn select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
-        if self.preview.showing {
+        if self.preview_showing() {
             return;
         }
         if let Phase::Ready(lines) = &self.phase {
@@ -556,7 +580,7 @@ impl TextViewer {
     }
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.preview.showing
+        if !self.preview_showing()
             && let Phase::Ready(lines) = &self.phase
             && let Some(selection) = self.selection.filter(|(anchor, focus)| anchor != focus)
         {
@@ -568,6 +592,11 @@ impl TextViewer {
         if let Phase::Ready(lines) = &phase {
             self.list.reset(lines.len());
             self.selection = None;
+            if self.html_preview.enabled {
+                self.html_preview.set_html(Line::file_text(lines));
+            }
+        } else {
+            self.html_preview.close();
         }
         self.phase = phase;
     }
@@ -622,6 +651,7 @@ impl Render for TextViewer {
             }
         }
         let body = match &self.phase {
+            Phase::Ready(_) if self.html_preview.showing => self.html_preview.body(),
             Phase::Ready(_) if self.preview.showing => self.preview.body(window, cx),
             Phase::Loading => v_flex()
                 .size_full()
