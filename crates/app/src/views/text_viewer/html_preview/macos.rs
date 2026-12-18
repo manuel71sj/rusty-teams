@@ -4,7 +4,7 @@ use block2::DynBlock;
 use gpui_kit::{Bounds, Pixels, Size, Window};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, NSObject};
-use objc2::{class, define_class, msg_send, AnyThread};
+use objc2::{AnyThread, class, define_class, msg_send};
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString, NSURL};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
@@ -160,6 +160,21 @@ fn view_frame(
     )
 }
 
+/// Restores AppKit's `firstResponder` to the host GPUI view when the web view is
+/// hidden or removed. Clicking inside `WKWebView` moves `firstResponder` into
+/// WebKit; once the subview is hidden or detached, AppKit resets `firstResponder`
+/// to the `NSWindow` instead of the GPUI view, leaving the app unable to receive
+/// keyboard input.
+unsafe fn restore_first_responder(ns_window: *mut AnyObject, host_view: *mut AnyObject) {
+    if ns_window.is_null() || host_view.is_null() {
+        return;
+    }
+    let current: *mut AnyObject = unsafe { msg_send![ns_window, firstResponder] };
+    if current != host_view {
+        let _: Bool = unsafe { msg_send![ns_window, makeFirstResponder: host_view] };
+    }
+}
+
 pub(super) struct NativeHtmlView {
     parent: *mut AnyObject,
     webview: Retained<AnyObject>,
@@ -256,7 +271,12 @@ impl NativeHtmlView {
         }
         self.visible = visible;
         unsafe {
+            let ns_window: *mut AnyObject = msg_send![&*self.webview, window];
+            let superview: *mut AnyObject = msg_send![&*self.webview, superview];
             let _: () = msg_send![&*self.webview, setHidden: Bool::new(!visible)];
+            if !visible {
+                restore_first_responder(ns_window, superview);
+            }
         }
     }
 
@@ -266,6 +286,8 @@ impl NativeHtmlView {
         }
         self.closed = true;
         unsafe {
+            let ns_window: *mut AnyObject = msg_send![&*self.webview, window];
+            let superview: *mut AnyObject = msg_send![&*self.webview, superview];
             let nil: *const AnyObject = std::ptr::null();
             let nil_url: *const NSURL = std::ptr::null();
             let empty = NSString::from_str("");
@@ -275,6 +297,7 @@ impl NativeHtmlView {
             let _: *mut AnyObject =
                 msg_send![&*self.webview, loadHTMLString: &*empty, baseURL: nil_url];
             let _: () = msg_send![&*self.webview, removeFromSuperview];
+            restore_first_responder(ns_window, superview);
         }
     }
 }
