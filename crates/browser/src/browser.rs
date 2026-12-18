@@ -1413,8 +1413,9 @@ async fn keep_msal_cache_key(devtools: &Devtools) {
 }
 
 /// Whether the browser ignored its command-line start URLs and needs them opened via CDP/BiDi:
-/// either it settled on its own startup page (`chrome://...`), or `START_TAB_WAIT` expired with
-/// no web tab at all (e.g. Vivaldi staying on `about:blank` for a fresh profile).
+/// no web tab (`http`/`https`) opened, and either a browser-internal page (`chrome://...`,
+/// `vivaldi://...`) is showing (even alongside `about:blank`) or `START_TAB_WAIT` expired with
+/// only `about:blank` / no tabs at all.
 fn needs_start_urls_opened(tabs: &[Tab], timed_out: bool) -> bool {
     targets::start_urls_ignored(tabs) || (timed_out && tabs.iter().all(|tab| !tab.web))
 }
@@ -1536,5 +1537,11 @@ mod tests {
 
         let startup = vec![crate::targets::tab_from_url("3".into(), "chrome://newtab/")];
         assert!(needs_start_urls_opened(&startup, false));
+
+        let mixed_internal_and_blank = vec![
+            crate::targets::tab_from_url("3".into(), "chrome://vivaldi-webui/startpage"),
+            crate::targets::tab_from_url("4".into(), "about:blank"),
+        ];
+        assert!(needs_start_urls_opened(&mixed_internal_and_blank, false));
     }
 }

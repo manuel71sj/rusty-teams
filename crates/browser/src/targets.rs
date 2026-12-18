@@ -207,10 +207,11 @@ pub(crate) fn tab_from_url(id: String, url: &str) -> Tab {
 }
 
 /// The browser opened its own page instead of the start URLs: Brave Origin shows
-/// `chrome://brave-origin-startup/` and ignores the URLs on its command line. `about:blank`
-/// does not count, it can be a start tab that has not navigated yet.
+/// `chrome://brave-origin-startup/`, and Vivaldi can show its own start page alongside
+/// `about:blank`, while ignoring the URLs on its command line. `about:blank` alone does
+/// not count, since it can be a start tab that has not navigated yet.
 pub(crate) fn start_urls_ignored(tabs: &[Tab]) -> bool {
-    !tabs.is_empty() && tabs.iter().all(|tab| !tab.web && tab.host.is_some())
+    !tabs.is_empty() && tabs.iter().all(|tab| !tab.web) && tabs.iter().any(|tab| tab.host.is_some())
 }
 
 /// The browser shows something other than undecided tabs: a web page or one of its own pages.
