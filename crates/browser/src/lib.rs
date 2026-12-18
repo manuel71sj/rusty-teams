@@ -26,8 +26,9 @@ pub use bidi_transport::{BidiTransport, session_transport};
 pub use broker_sso::broker_sso;
 pub use browser::{Browser, RendererState, Status, Timeouts, tenant_start_url};
 pub use config::{
-    Config, ConfigInputs, DEBUG_PORT_ENV, DEFAULT_PORT, Engine, FIREFOX_PROFILE_NAME, PROFILE_NAME,
-    Platform, flatpak_profile_folders, requested_debug_port, windows_path_to_wsl,
+    Config, ConfigInputs, DEBUG_PORT_ENV, DEFAULT_PORT, Engine, FIREFOX_PROFILE_NAME,
+    MACOS_CHROMIUM_FORK_PROFILE_NAMES, PROFILE_NAME, Platform, flatpak_profile_folders,
+    requested_debug_port, windows_path_to_wsl,
 };
 pub use error::BrowserError;
 pub use launch::{

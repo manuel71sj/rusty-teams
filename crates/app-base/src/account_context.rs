@@ -32,10 +32,21 @@ fn work_profile_markers(profile_root: &Path, _account: Option<&str>) -> Vec<Path
 
 #[cfg(not(windows))]
 fn work_profile_markers(profile_root: &Path, account: Option<&str>) -> Vec<PathBuf> {
-    vec![
+    let mut markers = vec![
         profile_root.join(&*store::account::scoped_for(WORK_CHROME_PROFILE, account)),
         profile_root.join(&*store::account::scoped_for(WORK_FIREFOX_PROFILE, account)),
-    ]
+    ];
+    #[cfg(target_os = "macos")]
+    for fork in [
+        "rusty-teams-chromium",
+        "rusty-teams-edge",
+        "rusty-teams-brave",
+        "rusty-teams-helium",
+        "rusty-teams-vivaldi",
+    ] {
+        markers.push(profile_root.join(&*store::account::scoped_for(fork, account)));
+    }
+    markers
 }
 
 fn has_work_profile(profile_root: &Path, account: Option<&str>) -> bool {

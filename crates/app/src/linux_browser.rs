@@ -831,11 +831,11 @@ fn account_config(
     account: &Account,
     context: TeamsContext,
 ) -> browser::Config {
-    let name = match config.engine {
-        browser::Engine::Chromium => context.chrome_profile_name(),
-        browser::Engine::Firefox => context.firefox_profile_name(),
-    };
-    config.with_profile_name(&account.scoped(name))
+    let name = config.profile_name_for(
+        context.chrome_profile_name(),
+        context.firefox_profile_name(),
+    );
+    config.with_profile_name(&account.scoped(&name))
 }
 
 fn with_own_port(

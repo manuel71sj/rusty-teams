@@ -242,13 +242,20 @@ pub(crate) fn major_from_directory_names<'a>(names: impl Iterator<Item = &'a str
         .max()
 }
 
+/// Lowest Chromium major accepted from `--version`. Forks such as Vivaldi (`Vivaldi 8.3.4191.59`)
+/// print only their own product version instead of the underlying Chromium version; using that as
+/// `Chrome/8.0.0.0` causes Teams and Microsoft Entra sign-in to reject or break the session.
+const MIN_CHROMIUM_MAJOR: u32 = 100;
+
 /// The Chromium major from `--version`. Forks print their own version first, as in
-/// "Helium 0.21.3.1 (Chromium 157.0.8103.78)", so the highest major wins.
+/// "Helium 0.21.3.1 (Chromium 157.0.8103.78)", so the highest major wins; app-only versions below
+/// [`MIN_CHROMIUM_MAJOR`] are ignored so callers fall back to [`FALLBACK_MAJOR`].
 pub(crate) fn major_from_version_output(output: &str) -> Option<u32> {
     output
         .split(|character: char| character.is_whitespace() || character == '(' || character == ')')
         .filter(|word| word.contains('.'))
         .filter_map(|word| word.split('.').next()?.parse::<u32>().ok())
+        .filter(|&major| major >= MIN_CHROMIUM_MAJOR)
         .max()
 }
 
@@ -983,6 +990,7 @@ mod tests {
             major_from_version_output("Helium 0.21.3.1 (Chromium 157.0.8103.78)\n"),
             Some(157)
         );
+        assert_eq!(major_from_version_output("Vivaldi 8.3.4191.59 \n"), None);
         assert_eq!(major_from_version_output("nothing"), None);
     }
 

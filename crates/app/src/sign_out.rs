@@ -369,24 +369,33 @@ fn browser_profiles(account: &Account) -> Vec<PathBuf> {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn profile_paths(account: &Account, parent: &Path, flatpak_folders: &[PathBuf]) -> Vec<PathBuf> {
     use app_base::account_context::TeamsContext;
-    [
+    let mut base_names: Vec<String> = [
         TeamsContext::Work.chrome_profile_name(),
         TeamsContext::Work.firefox_profile_name(),
         TeamsContext::Personal.chrome_profile_name(),
         TeamsContext::Personal.firefox_profile_name(),
     ]
     .into_iter()
-    .map(|name| account.scoped(name).into_owned())
-    .flat_map(|name| {
-        let mut paths = vec![
-            parent.join(&name),
-            parent.join(format!("{name}.mode")),
-            parent.join(format!("{name}.mcas")),
-        ];
-        paths.extend(flatpak_folders.iter().map(|folder| folder.join(&name)));
-        paths
-    })
-    .collect()
+    .map(str::to_owned)
+    .collect();
+    #[cfg(target_os = "macos")]
+    for fork in browser::MACOS_CHROMIUM_FORK_PROFILE_NAMES {
+        base_names.push(fork.to_owned());
+        base_names.push(format!("{fork}-personal"));
+    }
+    base_names
+        .into_iter()
+        .map(|name| account.scoped(&name).into_owned())
+        .flat_map(|name| {
+            let mut paths = vec![
+                parent.join(&name),
+                parent.join(format!("{name}.mode")),
+                parent.join(format!("{name}.mcas")),
+            ];
+            paths.extend(flatpak_folders.iter().map(|folder| folder.join(&name)));
+            paths
+        })
+        .collect()
 }
 
 /// The previous process stops its browser when it quits. A browser still running on the
@@ -542,13 +551,22 @@ mod tests {
         .iter()
         .map(|path| path.display().to_string())
         .collect();
-        let mut expected = Vec::new();
-        for name in [
+        let mut base_names: Vec<String> = [
             "rusty-teams-chrome",
             "rusty-teams-firefox",
             "rusty-teams-chrome-personal",
             "rusty-teams-firefox-personal",
-        ] {
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        #[cfg(target_os = "macos")]
+        for fork in browser::MACOS_CHROMIUM_FORK_PROFILE_NAMES {
+            base_names.push(fork.to_owned());
+            base_names.push(format!("{fork}-personal"));
+        }
+        let mut expected = Vec::new();
+        for name in base_names {
             expected.extend([
                 format!("/data/{name}"),
                 format!("/data/{name}.mode"),

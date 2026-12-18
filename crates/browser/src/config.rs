@@ -6,6 +6,29 @@ use crate::error::BrowserError;
 
 pub const PROFILE_NAME: &str = "rusty-teams-chrome";
 pub const FIREFOX_PROFILE_NAME: &str = "rusty-teams-firefox";
+/// Per-browser profile folder names for non-Chrome Chromium forks on macOS.
+/// Each Chromium-based browser on macOS encrypts its cookie database with its own Keychain item
+/// (`Chrome Safe Storage`, `Vivaldi Safe Storage`, `Brave Safe Storage`, etc.), so sharing
+/// `rusty-teams-chrome` across browsers breaks cookie decryption and forces repeated sign-in.
+pub const MACOS_CHROMIUM_FORK_PROFILE_NAMES: [&str; 5] = [
+    "rusty-teams-chromium",
+    "rusty-teams-edge",
+    "rusty-teams-brave",
+    "rusty-teams-helium",
+    "rusty-teams-vivaldi",
+];
+
+fn macos_chromium_fork_profile(path: &Path) -> Option<&'static str> {
+    let name = path.file_name()?.to_str()?;
+    match name.to_ascii_lowercase().as_str() {
+        "chromium" => Some("rusty-teams-chromium"),
+        "microsoft edge" => Some("rusty-teams-edge"),
+        "brave browser" => Some("rusty-teams-brave"),
+        "helium" => Some("rusty-teams-helium"),
+        "vivaldi" => Some("rusty-teams-vivaldi"),
+        _ => None,
+    }
+}
 pub const DEFAULT_PORT: u16 = 9222;
 /// Brings back the loopback debugging port of a Chromium sign-in browser for developer tools:
 /// `1` for [`DEFAULT_PORT`], or a port number.
@@ -182,6 +205,9 @@ pub struct Config {
     /// Set by [`Config::with_debug_port`]: a Chromium browser listens on `port` instead of the
     /// private debugging pipe, for developer tools that attach to it.
     debug_port_forced: bool,
+    /// On macOS, non-Chrome Chromium forks get their own profile folder so they do not share
+    /// Keychain-encrypted cookies with Google Chrome.
+    chromium_profile_override: Option<&'static str>,
 }
 
 pub struct ConfigInputs<'a> {
@@ -257,10 +283,26 @@ impl Config {
         firefox_profile: &str,
     ) -> Result<Config, BrowserError> {
         let config = Config::detect()?;
-        Ok(match config.engine {
-            Engine::Firefox => config.with_profile_name(firefox_profile),
-            Engine::Chromium => config.with_profile_name(chrome_profile),
-        })
+        let name = config.profile_name_for(chrome_profile, firefox_profile);
+        Ok(config.with_profile_name(&name))
+    }
+
+    /// Resolves the profile folder name for `self.engine` and (on macOS) the selected Chromium
+    /// fork so browsers with distinct Keychain encryption keys never share a cookie store.
+    pub fn profile_name_for(&self, chrome_profile: &str, firefox_profile: &str) -> String {
+        match self.engine {
+            Engine::Firefox => firefox_profile.to_owned(),
+            Engine::Chromium => match self.chromium_profile_override {
+                Some(fork_base) => {
+                    if let Some(suffix) = chrome_profile.strip_prefix(PROFILE_NAME) {
+                        format!("{fork_base}{suffix}")
+                    } else {
+                        chrome_profile.to_owned()
+                    }
+                }
+                None => chrome_profile.to_owned(),
+            },
+        }
     }
 
     /// Uses `chosen` as the sign-in browser, else the first Chromium browser, else the first
@@ -280,6 +322,9 @@ impl Config {
         let chosen = chosen.filter(|path| flatpak_browser(path).is_none() || home_dir.is_some());
         if let Some(path) = chosen {
             self.engine = Engine::of_executable(&path);
+            if self.platform == Platform::Macos && self.engine == Engine::Chromium {
+                self.chromium_profile_override = macos_chromium_fork_profile(&path);
+            }
             if !app_in_flatpak
                 && let Some(home) = home_dir
                 && let Some((app_id, _)) = flatpak_browser(&path)
@@ -297,6 +342,8 @@ impl Config {
         }
         if self.engine == Engine::Firefox {
             self = self.with_profile_name(FIREFOX_PROFILE_NAME);
+        } else if let Some(profile_name) = self.chromium_profile_override {
+            self = self.with_profile_name(profile_name);
         }
         self
     }
@@ -319,6 +366,7 @@ impl Config {
                     engine: Engine::Chromium,
                     port,
                     debug_port_forced: false,
+                    chromium_profile_override: None,
                     // Built with the platform's '/' like with_profile_name, not the
                     // host's separator: the string is a Linux path whoever builds it.
                     profile: format!("{}/{}", path_text(&data_dir), PROFILE_NAME),
@@ -345,6 +393,7 @@ impl Config {
                     engine: Engine::Chromium,
                     port,
                     debug_port_forced: false,
+                    chromium_profile_override: None,
                     profile: format!("{}/{}", path_text(&data_dir), PROFILE_NAME),
                     mode_file: data_dir.join(format!("{PROFILE_NAME}.mode")),
                     profile_parent: path_text(&data_dir),
@@ -373,6 +422,7 @@ impl Config {
                     engine: Engine::Chromium,
                     port,
                     debug_port_forced: false,
+                    chromium_profile_override: None,
                     profile: format!("{local}\\{PROFILE_NAME}"),
                     mode_file: PathBuf::from(to_local(&format!("{local}\\{PROFILE_NAME}.mode"))),
                     profile_parent: local.clone(),
@@ -889,6 +939,54 @@ mod tests {
         };
         assert_eq!(files, &[PathBuf::from("/opt/zen/zen")]);
         assert_eq!(select(&[], Some(helium)).engine, Engine::Chromium);
+    }
+
+    #[test]
+    fn macos_chromium_forks_get_distinct_profiles() {
+        let chrome = select(
+            &[],
+            Some("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+        );
+        assert_eq!(
+            chrome.profile,
+            "/Users/joe/Library/Application Support/rusty-teams-chrome"
+        );
+        assert_eq!(
+            chrome.profile_name_for(
+                "rusty-teams-chrome-personal",
+                "rusty-teams-firefox-personal"
+            ),
+            "rusty-teams-chrome-personal"
+        );
+
+        let vivaldi = select(
+            &[],
+            Some("/Applications/Vivaldi.app/Contents/MacOS/Vivaldi"),
+        );
+        assert_eq!(
+            vivaldi.profile,
+            "/Users/joe/Library/Application Support/rusty-teams-vivaldi"
+        );
+        assert_eq!(
+            vivaldi.profile_name_for("rusty-teams-chrome", "rusty-teams-firefox"),
+            "rusty-teams-vivaldi"
+        );
+        assert_eq!(
+            vivaldi.profile_name_for(
+                "rusty-teams-chrome-personal",
+                "rusty-teams-firefox-personal"
+            ),
+            "rusty-teams-vivaldi-personal"
+        );
+
+        let edge = select(
+            &[],
+            Some("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
+        );
+        assert_eq!(
+            edge.profile,
+            "/Users/joe/Library/Application Support/rusty-teams-edge"
+        );
     }
 
     fn select_on_linux(chosen: &str) -> Config {
