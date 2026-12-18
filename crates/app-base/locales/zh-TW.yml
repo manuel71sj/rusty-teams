@@ -249,6 +249,28 @@ settings:
     up_arrow_detail: 選擇在撰寫方塊開頭按向上鍵時的動作。
     translation_not_loaded: 尚未載入翻譯設定
     translation_title: 翻譯
+    translation_provider: "翻譯提供者"
+    translation_provider_detail: "使用 Teams 翻譯或相容於 OpenAI 的 API 端點"
+    translation_provider_teams: "Microsoft Teams"
+    translation_provider_openai: "相容於 OpenAI 的 API"
+    translation_base_url: "基礎 URL"
+    translation_base_url_detail: "端點根網址，例如 https://api.openai.com/v1 或 http://localhost:11434/v1"
+    translation_api_key: "API 金鑰（選填）"
+    translation_api_key_detail: "儲存於系統鑰匙圈。無須驗證的本機模型請留空。"
+    translation_api_key_kept: "已儲存於鑰匙圈（留空以保留）"
+    translation_api_key_clear: "清除金鑰"
+    translation_api_key_missing: "在系統鑰匙圈中找不到已儲存的翻譯 API 金鑰"
+    translation_model: "模型"
+    translation_model_hint: "輸入模型 ID 或從端點取得可用模型列表"
+    translation_fetch_models: "取得模型"
+    translation_fetched_models: "可用模型"
+    translation_choose_model: "選擇模型"
+    translation_save: "儲存"
+    translation_saved: "翻譯 API 設定已儲存"
+    translation_key_cleared: "翻譯 API 金鑰已移除"
+    translation_invalid_url: "請輸入有效的 http:// 或 https:// 基礎 URL"
+    translation_openai_incomplete: "請在設定 > 一般 > 翻譯中設定基礎 URL 與模型"
+    translation_fallback_detail: "尚未載入 Teams 設定；手動翻譯將使用此本機目標語言。"
     translate_into: 將訊息翻譯成這個語言
     behavior_title: 處理其他語言訊息的方式
     behavior_ask: 翻譯前先詢問我

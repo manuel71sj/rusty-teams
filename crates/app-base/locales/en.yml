@@ -249,6 +249,28 @@ settings:
     up_arrow_detail: Choose what happens when you press Up arrow at the beginning of the compose box.
     translation_not_loaded: Translation settings not loaded yet
     translation_title: Translation
+    translation_provider: "Translation provider"
+    translation_provider_detail: "Use Teams translation or an OpenAI-compatible API endpoint"
+    translation_provider_teams: "Microsoft Teams"
+    translation_provider_openai: "OpenAI-compatible API"
+    translation_base_url: "Base URL"
+    translation_base_url_detail: "Endpoint root, e.g. https://api.openai.com/v1 or http://localhost:11434/v1"
+    translation_api_key: "API Key (optional)"
+    translation_api_key_detail: "Stored in the OS keyring. Leave blank for local models without auth."
+    translation_api_key_kept: "Saved in keyring (leave blank to keep)"
+    translation_api_key_clear: "Clear key"
+    translation_api_key_missing: "Saved translation API key was not found in the OS keyring"
+    translation_model: "Model"
+    translation_model_hint: "Enter a model ID or fetch available models from the endpoint"
+    translation_fetch_models: "Fetch models"
+    translation_fetched_models: "Available models"
+    translation_choose_model: "Select a model"
+    translation_save: "Save"
+    translation_saved: "Translation API settings saved"
+    translation_key_cleared: "Translation API key removed"
+    translation_invalid_url: "Enter a valid http:// or https:// Base URL"
+    translation_openai_incomplete: "Configure Base URL and Model in Settings > General > Translation"
+    translation_fallback_detail: "Teams settings are not loaded; manual translation uses this local target language."
     translate_into: Translate messages into this language
     behavior_title: How to handle messages in other languages
     behavior_ask: Ask me before translating

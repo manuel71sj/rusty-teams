@@ -249,6 +249,28 @@ settings:
     up_arrow_detail: "Scegli cosa succede quando premi freccia SU all'inizio della casella di composizione."
     translation_not_loaded: Impostazioni di traduzione non ancora caricate
     translation_title: Traduzione
+    translation_provider: "Fornitore di traduzione"
+    translation_provider_detail: "Usa la traduzione di Teams o un endpoint API compatibile con OpenAI"
+    translation_provider_teams: "Microsoft Teams"
+    translation_provider_openai: "API compatibile con OpenAI"
+    translation_base_url: "URL di base"
+    translation_base_url_detail: "Radice dell'endpoint, ad es. https://api.openai.com/v1 o http://localhost:11434/v1"
+    translation_api_key: "Chiave API (facoltativa)"
+    translation_api_key_detail: "Salvata nel portachiavi di sistema. Lascia vuoto per modelli locali senza autenticazione."
+    translation_api_key_kept: "Salvata nel portachiavi (lascia vuoto per mantenerla)"
+    translation_api_key_clear: "Cancella chiave"
+    translation_api_key_missing: "La chiave API di traduzione salvata non è stata trovata nel portachiavi di sistema"
+    translation_model: "Modello"
+    translation_model_hint: "Inserisci un ID modello o recupera i modelli disponibili dall'endpoint"
+    translation_fetch_models: "Recupera modelli"
+    translation_fetched_models: "Modelli disponibili"
+    translation_choose_model: "Seleziona un modello"
+    translation_save: "Salva"
+    translation_saved: "Impostazioni API di traduzione salvate"
+    translation_key_cleared: "Chiave API di traduzione rimossa"
+    translation_invalid_url: "Inserisci un URL di base http:// o https:// valido"
+    translation_openai_incomplete: "Configura URL di base e modello in Impostazioni > Generali > Traduzione"
+    translation_fallback_detail: "Impostazioni di Teams non caricate; la traduzione manuale usa questa lingua di destinazione locale."
     translate_into: Traduci i messaggi in questa lingua
     behavior_title: Come gestire i messaggi in altre lingue
     behavior_ask: Chiedi prima di tradurre

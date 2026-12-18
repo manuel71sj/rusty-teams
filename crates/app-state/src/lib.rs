@@ -80,6 +80,7 @@ pub mod support_bundle;
 pub mod task_dialog;
 pub mod team_admin;
 pub mod translation_actions;
+pub mod translation_openai_key;
 pub mod typing;
 pub mod urgent_ack;
 mod warm_chats;

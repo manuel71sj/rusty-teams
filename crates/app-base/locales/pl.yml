@@ -249,6 +249,28 @@ settings:
     up_arrow_detail: Wybierz, co się dzieje po naciśnięciu strzałki w górę na początku pola tworzenia wiadomości.
     translation_not_loaded: Ustawienia tłumaczenia nie są jeszcze wczytane
     translation_title: Tłumaczenie
+    translation_provider: "Dostawca tłumaczenia"
+    translation_provider_detail: "Użyj tłumaczenia Teams lub punktu końcowego API zgodnego z OpenAI"
+    translation_provider_teams: "Microsoft Teams"
+    translation_provider_openai: "API zgodne z OpenAI"
+    translation_base_url: "Bazowy URL"
+    translation_base_url_detail: "Katalog główny punktu końcowego, np. https://api.openai.com/v1 lub http://localhost:11434/v1"
+    translation_api_key: "Klucz API (opcjonalny)"
+    translation_api_key_detail: "Przechowywany w pęku kluczy systemu. Pozostaw puste dla modeli lokalnych bez uwierzytelniania."
+    translation_api_key_kept: "Zapisano w pęku kluczy (pozostaw puste, aby zachować)"
+    translation_api_key_clear: "Usuń klucz"
+    translation_api_key_missing: "Nie znaleziono zapisanego klucza API tłumaczenia w pęku kluczy systemu"
+    translation_model: "Model"
+    translation_model_hint: "Wpisz identyfikator modelu lub pobierz dostępne modele z punktu końcowego"
+    translation_fetch_models: "Pobierz modele"
+    translation_fetched_models: "Dostępne modele"
+    translation_choose_model: "Wybierz model"
+    translation_save: "Zapisz"
+    translation_saved: "Zapisano ustawienia API tłumaczenia"
+    translation_key_cleared: "Usunięto klucz API tłumaczenia"
+    translation_invalid_url: "Wpisz prawidłowy bazowy URL http:// lub https://"
+    translation_openai_incomplete: "Skonfiguruj bazowy URL i model w Ustawienia > Ogólne > Tłumaczenie"
+    translation_fallback_detail: "Ustawienia Teams nie są wczytane; ręczne tłumaczenie używa tego lokalnego języka docelowego."
     translate_into: Tłumacz wiadomości na ten język
     behavior_title: Jak obsługiwać wiadomości w innych językach
     behavior_ask: Pytaj mnie przed tłumaczeniem

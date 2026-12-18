@@ -28,6 +28,7 @@ const KEYS: &[&str] = &[
     "prejoin_options",
     "regional.format",
     "startup.open_in_background",
+    "translation.provider_settings",
     "translation_languages",
     "translation_languages_at",
     "translation_settings",

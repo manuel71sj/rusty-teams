@@ -249,6 +249,28 @@ settings:
     up_arrow_detail: Виберіть, що відбувається, коли ви натискаєте стрілку вгору на початку поля введення.
     translation_not_loaded: Налаштування перекладу ще не завантажено
     translation_title: Переклад
+    translation_provider: "Постачальник перекладу"
+    translation_provider_detail: "Використовуйте переклад Teams або API, сумісне з OpenAI"
+    translation_provider_teams: "Microsoft Teams"
+    translation_provider_openai: "API, сумісне з OpenAI"
+    translation_base_url: "Базова URL-адреса"
+    translation_base_url_detail: "Коренева URL-адреса, напр. https://api.openai.com/v1 або http://localhost:11434/v1"
+    translation_api_key: "Ключ API (необов'язково)"
+    translation_api_key_detail: "Зберігається у системній зв'язці ключів. Залиште порожнім для локальних моделей без автентифікації."
+    translation_api_key_kept: "Збережено у зв'язці ключів (залиште порожнім, щоб зберегти)"
+    translation_api_key_clear: "Очистити ключ"
+    translation_api_key_missing: "Збережений ключ API перекладу не знайдено у системній зв'язці ключів"
+    translation_model: "Модель"
+    translation_model_hint: "Введіть ідентифікатор моделі або отримайте доступні моделі з кінцевої точки"
+    translation_fetch_models: "Отримати моделі"
+    translation_fetched_models: "Доступні моделі"
+    translation_choose_model: "Виберіть модель"
+    translation_save: "Зберегти"
+    translation_saved: "Налаштування API перекладу збережено"
+    translation_key_cleared: "Ключ API перекладу видалено"
+    translation_invalid_url: "Введіть дійсну базову URL-адресу http:// або https://"
+    translation_openai_incomplete: "Налаштуйте базову URL-адресу та модель у Налаштування > Загальні > Переклад"
+    translation_fallback_detail: "Налаштування Teams не завантажено; ручний переклад використовує цю локальну мову призначення."
     translate_into: Перекладати повідомлення цією мовою
     behavior_title: Що робити з повідомленнями іншими мовами
     behavior_ask: Питати мене перед перекладом

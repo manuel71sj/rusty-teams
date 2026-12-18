@@ -13,6 +13,7 @@ use super::help::HelpView;
 use super::mcp::McpView;
 use super::nav::{NavLayout, NavSearch, first_match, label, matches, render_nav};
 use super::rows::ROW_INSET;
+use super::translation_provider_form::TranslationProviderForm;
 use super::{about, appearance, calendar, calls, chats, general, notifications};
 use crate::agents::AgentsSettings;
 use crate::app_state::AppState;
@@ -74,6 +75,7 @@ pub struct SettingsDialog {
     google_client: Option<Entity<GoogleClientForm>>,
     caldav: Option<Entity<CalDavForm>>,
     ics: Option<Entity<IcsForm>>,
+    translation_provider: Option<Entity<TranslationProviderForm>>,
     body_scroll: ScrollHandle,
     focus_handle: FocusHandle,
     search: Entity<InputState>,
@@ -118,6 +120,7 @@ impl SettingsDialog {
             google_client: None,
             caldav: None,
             ics: None,
+            translation_provider: None,
             body_scroll: ScrollHandle::new(),
             focus_handle,
             search,
@@ -161,6 +164,11 @@ impl SettingsDialog {
         if section == SettingsSection::Agents && self.agents.is_none() {
             self.agents = crate::agents::runs_handle(cx)
                 .map(|runs| cx.new(|cx| AgentsSettings::new(runs, cx)));
+        }
+        if section == SettingsSection::General && self.translation_provider.is_none() {
+            let app = self.app.clone();
+            self.translation_provider =
+                Some(cx.new(|cx| TranslationProviderForm::new(app, window, cx)));
         }
         if section == SettingsSection::CalendarAccounts {
             if self.google_client.is_none() {
@@ -218,9 +226,13 @@ impl SettingsDialog {
 
     fn content(&self, cx: &mut Context<Self>) -> AnyElement {
         match self.section {
-            SettingsSection::General => {
-                general::render(&self.center, &self.app, cx).into_any_element()
-            }
+            SettingsSection::General => general::render(
+                &self.center,
+                &self.app,
+                self.translation_provider.as_ref(),
+                cx,
+            )
+            .into_any_element(),
             SettingsSection::Notifications => {
                 notifications::render(&self.center, &self.app, cx).into_any_element()
             }

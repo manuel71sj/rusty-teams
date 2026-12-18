@@ -66,6 +66,9 @@ fn search_terms(section: SettingsSection) -> Vec<String> {
             tr("settings.general.up_arrow"),
             tr("settings.general.spellcheck"),
             tr("settings.general.spellcheck_languages"),
+            tr("settings.general.translation_provider"),
+            tr("settings.general.translation_base_url"),
+            tr("settings.general.translation_model"),
             tr("settings.general.translate_into"),
             tr("settings.general.behavior_title"),
             tr("settings.general.never_translate"),
@@ -426,6 +429,9 @@ mod tests {
                 "settings.general.confirm_quit_in_call",
                 "settings.general.ask_where_to_save",
                 "settings.general.up_arrow",
+                "settings.general.translation_provider",
+                "settings.general.translation_base_url",
+                "settings.general.translation_model",
                 "settings.general.translate_into",
                 "settings.general.behavior_title",
                 "settings.general.never_translate",
@@ -471,6 +477,11 @@ mod tests {
     fn every_search_term_names_a_setting_on_its_page() {
         let _guard = crate::i18n::locale_test_lock();
         apply_locale("en");
+        let general_source = concat!(
+            include_str!("general.rs"),
+            "\n",
+            include_str!("translation_provider_form.rs"),
+        );
         let calendar_accounts_source = concat!(
             include_str!("calendar.rs"),
             "\n",
@@ -479,7 +490,7 @@ mod tests {
             include_str!("google_client_form.rs"),
         );
         let pages = [
-            (SettingsSection::General, include_str!("general.rs")),
+            (SettingsSection::General, general_source),
             (
                 SettingsSection::Notifications,
                 include_str!("notifications.rs"),

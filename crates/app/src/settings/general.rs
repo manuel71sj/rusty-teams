@@ -1,3 +1,4 @@
+use app_base::translation::TranslationProvider;
 use app_base::ui_locale::tr_with;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -12,6 +13,7 @@ use teams_core::{ChatSettingChange, TranslationBehavior};
 
 use super::account::{UP_ARROW, account_select};
 use super::rows::{Choice, caption, control_row, select, toggle_row};
+use super::translation_provider_form::TranslationProviderForm;
 use crate::app_state::AppState;
 use crate::i18n::tr;
 use crate::notify::NotificationCenter;
@@ -57,7 +59,12 @@ fn startup_rows(center: &Entity<NotificationCenter>, cx: &App) -> [Stateful<Div>
     ]
 }
 
-pub fn render(center: &Entity<NotificationCenter>, app: &Entity<AppState>, cx: &App) -> Div {
+pub fn render(
+    center: &Entity<NotificationCenter>,
+    app: &Entity<AppState>,
+    translation_provider: Option<&Entity<TranslationProviderForm>>,
+    cx: &App,
+) -> Div {
     let settings = center.read(cx).settings();
     v_flex()
         .w_full()
@@ -106,7 +113,7 @@ pub fn render(center: &Entity<NotificationCenter>, app: &Entity<AppState>, cx: &
         .child(caption(tr("settings.caption.spellcheck")))
         .children(spellcheck_rows(app, cx))
         .child(caption(tr("settings.caption.translation")))
-        .children(translation_rows(app, cx))
+        .children(translation_rows(app, translation_provider, cx))
 }
 
 fn spellcheck_rows(app: &Entity<AppState>, cx: &App) -> Vec<AnyElement> {
@@ -557,27 +564,102 @@ fn restart_app(cx: &mut App) {
     }
 }
 
-fn translation_rows(app: &Entity<AppState>, cx: &App) -> Vec<AnyElement> {
+fn translation_rows(
+    app: &Entity<AppState>,
+    translation_provider: Option<&Entity<TranslationProviderForm>>,
+    cx: &App,
+) -> Vec<AnyElement> {
     let state = app.read(cx);
-    if state.translation.settings.is_none() {
-        return vec![
-            control_row(
-                tr("settings.general.translation_title"),
-                tr("settings.general.translation_not_loaded"),
-                div(),
-            )
-            .into_any_element(),
-        ];
-    }
     let translation = &state.translation;
+    let provider = translation.provider();
+    let provider_options = [
+        (
+            tr("settings.general.translation_provider_teams"),
+            TranslationProvider::Teams,
+        ),
+        (
+            tr("settings.general.translation_provider_openai"),
+            TranslationProvider::OpenAi,
+        ),
+    ];
+    let provider_label = provider_options
+        .iter()
+        .find(|(_, choice)| *choice == provider)
+        .map_or(String::new(), |(label, _)| label.clone());
+    let providers = provider_options
+        .into_iter()
+        .map(|(label, choice)| {
+            let app = app.clone();
+            Choice::new(label, provider == choice, move |cx| {
+                app.update(cx, |state, cx| state.set_translation_provider(choice, cx))
+            })
+        })
+        .collect();
+    let mut rows = vec![
+        control_row(
+            tr("settings.general.translation_provider"),
+            tr("settings.general.translation_provider_detail"),
+            select(
+                "settings-translation-provider",
+                provider_label,
+                false,
+                providers,
+            ),
+        )
+        .into_any_element(),
+    ];
+    if provider == TranslationProvider::OpenAi
+        && let Some(form) = translation_provider
+    {
+        rows.push(form.clone().into_any_element());
+    }
     let target = translation.target();
+    if state.translation.settings.is_none() {
+        if provider == TranslationProvider::Teams {
+            rows.push(
+                control_row(
+                    tr("settings.general.translation_title"),
+                    tr("settings.general.translation_not_loaded"),
+                    div(),
+                )
+                .into_any_element(),
+            );
+        } else {
+            let targets = translation
+                .available_languages()
+                .into_iter()
+                .map(|language| {
+                    let (app, code) = (app.clone(), language.code.clone());
+                    Choice::new(language.name, language.code == target, move |cx| {
+                        app.update(cx, |state, cx| {
+                            state.set_fallback_translation_target(&code, cx)
+                        })
+                    })
+                })
+                .collect();
+            rows.push(
+                control_row(
+                    tr("settings.general.translate_into"),
+                    tr("settings.general.translation_fallback_detail"),
+                    select(
+                        "settings-translation-target",
+                        translation.language_name(&target),
+                        false,
+                        targets,
+                    ),
+                )
+                .into_any_element(),
+            );
+        }
+        return rows;
+    }
     let behavior = translation.behavior();
     let targets = translation
-        .languages
-        .iter()
+        .available_languages()
+        .into_iter()
         .map(|language| {
             let (app, code) = (app.clone(), language.code.clone());
-            Choice::new(language.name.clone(), language.code == target, move |cx| {
+            Choice::new(language.name, language.code == target, move |cx| {
                 app.update(cx, |state, cx| state.set_translation_target(&code, cx))
             })
         })
@@ -609,7 +691,7 @@ fn translation_rows(app: &Entity<AppState>, cx: &App) -> Vec<AnyElement> {
             })
         })
         .collect();
-    vec![
+    rows.extend([
         control_row(
             tr("settings.general.translate_into"),
             tr("settings.chats.read_from_account"),
@@ -638,7 +720,8 @@ fn translation_rows(app: &Entity<AppState>, cx: &App) -> Vec<AnyElement> {
             never_chips(app, &target, cx),
         )
         .into_any_element(),
-    ]
+    ]);
+    rows
 }
 
 fn never_chips(app: &Entity<AppState>, target: &str, cx: &App) -> Div {

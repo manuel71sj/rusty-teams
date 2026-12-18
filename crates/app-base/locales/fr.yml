@@ -249,6 +249,28 @@ settings:
     up_arrow_detail: Choisissez ce qui se passe lorsque vous appuyez sur Flèche haut au début de la zone de rédaction.
     translation_not_loaded: Les paramètres de traduction ne sont pas encore chargés
     translation_title: Traduction
+    translation_provider: "Fournisseur de traduction"
+    translation_provider_detail: "Utiliser la traduction Teams ou un point de terminaison API compatible OpenAI"
+    translation_provider_teams: "Microsoft Teams"
+    translation_provider_openai: "API compatible OpenAI"
+    translation_base_url: "URL de base"
+    translation_base_url_detail: "Racine du point de terminaison, par ex. https://api.openai.com/v1 ou http://localhost:11434/v1"
+    translation_api_key: "Clé API (facultative)"
+    translation_api_key_detail: "Enregistrée dans le trousseau du système. Laissez vide pour les modèles locaux sans authentification."
+    translation_api_key_kept: "Enregistrée dans le trousseau (laisser vide pour conserver)"
+    translation_api_key_clear: "Effacer la clé"
+    translation_api_key_missing: "La clé API de traduction enregistrée est introuvable dans le trousseau du système"
+    translation_model: "Modèle"
+    translation_model_hint: "Saisissez un identifiant de modèle ou récupérez les modèles disponibles depuis le point de terminaison"
+    translation_fetch_models: "Récupérer les modèles"
+    translation_fetched_models: "Modèles disponibles"
+    translation_choose_model: "Sélectionner un modèle"
+    translation_save: "Enregistrer"
+    translation_saved: "Paramètres de l'API de traduction enregistrés"
+    translation_key_cleared: "Clé API de traduction supprimée"
+    translation_invalid_url: "Saisissez une URL de base http:// ou https:// valide"
+    translation_openai_incomplete: "Configurez l'URL de base et le modèle dans Paramètres > Général > Traduction"
+    translation_fallback_detail: "Les paramètres Teams ne sont pas chargés ; la traduction manuelle utilise cette langue cible locale."
     translate_into: Traduire les messages dans cette langue
     behavior_title: "Que faire des messages dans d'autres langues"
     behavior_ask: Me demander avant de traduire

@@ -249,6 +249,28 @@ settings:
     up_arrow_detail: Yazma kutusunun başında Yukarı ok tuşuna bastığınızda ne olacağını seçin.
     translation_not_loaded: Çeviri ayarları henüz yüklenmedi
     translation_title: Çeviri
+    translation_provider: "Çeviri sağlayıcısı"
+    translation_provider_detail: "Teams çevirisi veya OpenAI uyumlu bir API uç noktası kullanın"
+    translation_provider_teams: "Microsoft Teams"
+    translation_provider_openai: "OpenAI uyumlu API"
+    translation_base_url: "Temel URL"
+    translation_base_url_detail: "Uç nokta kökü, örn. https://api.openai.com/v1 veya http://localhost:11434/v1"
+    translation_api_key: "API Anahtarı (isteğe bağlı)"
+    translation_api_key_detail: "Sistem anahtarlığında saklanır. Kimlik doğrulamasız yerel modeller için boş bırakın."
+    translation_api_key_kept: "Anahtarlıkta kayıtlı (korumak için boş bırakın)"
+    translation_api_key_clear: "Anahtarı temizle"
+    translation_api_key_missing: "Kayıtlı çeviri API anahtarı sistem anahtarlığında bulunamadı"
+    translation_model: "Model"
+    translation_model_hint: "Bir model kimliği girin veya uç noktadan kullanılabilir modelleri alın"
+    translation_fetch_models: "Modelleri getir"
+    translation_fetched_models: "Kullanılabilir modeller"
+    translation_choose_model: "Bir model seçin"
+    translation_save: "Kaydet"
+    translation_saved: "Çeviri API ayarları kaydedildi"
+    translation_key_cleared: "Çeviri API anahtarı kaldırıldı"
+    translation_invalid_url: "Geçerli bir http:// veya https:// temel URL girin"
+    translation_openai_incomplete: "Ayarlar > Genel > Çeviri bölümünden Temel URL ve Modeli yapılandırın"
+    translation_fallback_detail: "Teams ayarları yüklenmedi; el ile çeviri bu yerel hedef dili kullanır."
     translate_into: İletileri bu dile çevir
     behavior_title: Diğer dillerdeki iletiler nasıl işlensin
     behavior_ask: Çevirmeden önce bana sor

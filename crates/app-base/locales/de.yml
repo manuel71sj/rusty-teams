@@ -249,6 +249,28 @@ settings:
     up_arrow_detail: "Legen Sie fest, was passiert, wenn Sie am Anfang des Eingabefelds die Aufwärtspfeil-Taste drücken."
     translation_not_loaded: Übersetzungseinstellungen noch nicht geladen
     translation_title: Übersetzung
+    translation_provider: "Übersetzungsanbieter"
+    translation_provider_detail: "Teams-Übersetzung oder einen OpenAI-kompatiblen API-Endpunkt verwenden"
+    translation_provider_teams: "Microsoft Teams"
+    translation_provider_openai: "OpenAI-kompatible API"
+    translation_base_url: "Basis-URL"
+    translation_base_url_detail: "Endpunkt-Stamm-URL, z. B. https://api.openai.com/v1 oder http://localhost:11434/v1"
+    translation_api_key: "API-Schlüssel (optional)"
+    translation_api_key_detail: "Im OS-Schlüsselbund gespeichert. Für lokale Modelle ohne Authentifizierung leer lassen."
+    translation_api_key_kept: "Im Schlüsselbund gespeichert (zum Behalten leer lassen)"
+    translation_api_key_clear: "Schlüssel löschen"
+    translation_api_key_missing: "Gespeicherter Übersetzungs-API-Schlüssel wurde im OS-Schlüsselbund nicht gefunden"
+    translation_model: "Modell"
+    translation_model_hint: "Modell-ID eingeben oder verfügbare Modelle vom Endpunkt abrufen"
+    translation_fetch_models: "Modelle abrufen"
+    translation_fetched_models: "Verfügbare Modelle"
+    translation_choose_model: "Modell auswählen"
+    translation_save: "Speichern"
+    translation_saved: "Einstellungen für Übersetzungs-API gespeichert"
+    translation_key_cleared: "Übersetzungs-API-Schlüssel entfernt"
+    translation_invalid_url: "Gültige http://- oder https://-Basis-URL eingeben"
+    translation_openai_incomplete: "Basis-URL und Modell unter Einstellungen > Allgemein > Übersetzung konfigurieren"
+    translation_fallback_detail: "Teams-Einstellungen sind nicht geladen; manuelle Übersetzung verwendet diese lokale Zielsprache."
     translate_into: Nachrichten in diese Sprache übersetzen
     behavior_title: Umgang mit Nachrichten in anderen Sprachen
     behavior_ask: Vor dem Übersetzen nachfragen

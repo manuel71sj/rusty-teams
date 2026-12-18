@@ -130,6 +130,11 @@ impl AppState {
             // Another org may have changed the shared pauses while this one was hidden.
             self.weekly_pause = crate::notify::pause::WeeklyPause::load(&self.store);
             self.notifications_paused_until = crate::notify::pause::load(&self.store);
+            let reloaded = crate::translation_actions::load_provider_settings(&self.store);
+            if self.translation.provider_settings != reloaded {
+                self.translation.provider_settings = reloaded;
+                self.translation.clear_cache_and_active();
+            }
             self.save_orgs(&self.orgs);
         }
     }
@@ -200,6 +205,51 @@ mod tests {
                 state.orgs.active = Some(GUEST.into());
                 assert!(!state.org_needs_sign_in(&guest));
             })
+        });
+    }
+
+    #[gpui_kit::test]
+    fn set_shown_reloads_shared_translation_provider_settings(cx: &mut TestAppContext) {
+        use app_base::translation::{TranslationProvider, TranslationProviderSettings};
+
+        cx.update(gpui_kit::init);
+        let home = Arc::new(Store::open_in_memory().unwrap());
+        let guest_store = Arc::new(Store::open_in_memory().unwrap());
+        guest_store.take_app_settings_from(home.clone());
+
+        let home_state = cx.update(|cx| cx.new(|_| AppState::new(home.clone(), Mode::default())));
+        let guest_state =
+            cx.update(|cx| cx.new(|_| AppState::new(guest_store.clone(), Mode::default())));
+
+        cx.update(|cx| {
+            home_state.update(cx, |state, cx| {
+                state.set_translation_provider(TranslationProvider::OpenAi, cx);
+                state
+                    .update_openai_translation_config(
+                        "http://localhost:11434/v1".into(),
+                        "llama3.2".into(),
+                        None,
+                        cx,
+                    )
+                    .unwrap();
+            });
+            guest_state.update(cx, |state, _| {
+                state.translation.start("chat-1", "m1");
+                let gen_before = state.translation.generation();
+                state.set_shown(true);
+                assert_eq!(
+                    state.translation.provider_settings,
+                    TranslationProviderSettings {
+                        provider: TranslationProvider::OpenAi,
+                        base_url: "http://localhost:11434/v1".into(),
+                        model: "llama3.2".into(),
+                        fallback_target: None,
+                        api_key_id: None,
+                    }
+                );
+                assert!(state.translation.generation() > gen_before);
+                assert!(!state.translation.is_pending("chat-1", "m1"));
+            });
         });
     }
 }

@@ -1,11 +1,58 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 use store::MessageRecord;
 use teams_core::{
     FALLBACK_TARGET, Language, LanguageSettings, LanguageStamp, TranslationBehavior,
-    default_target, language_name, offered_language,
+    builtin_languages, default_target, language_code, language_name, offered_language,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TranslationProvider {
+    #[default]
+    Teams,
+    OpenAi,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TranslationProviderSettings {
+    pub provider: TranslationProvider,
+    pub base_url: String,
+    pub model: String,
+    pub fallback_target: Option<String>,
+    pub api_key_id: Option<String>,
+}
+
+impl TranslationProviderSettings {
+    pub fn validate_base_url(raw: &str) -> Result<String, String> {
+        let trimmed = raw.trim();
+        let parsed = url::Url::parse(trimmed)
+            .map_err(|_| crate::ui_locale::tr("settings.general.translation_invalid_url"))?;
+        if !matches!(parsed.scheme(), "http" | "https")
+            || parsed.host_str().is_none_or(str::is_empty)
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
+        {
+            return Err(crate::ui_locale::tr(
+                "settings.general.translation_invalid_url",
+            ));
+        }
+        Ok(trimmed.trim_end_matches('/').to_owned())
+    }
+
+    pub fn is_openai_ready(&self) -> bool {
+        self.provider == TranslationProvider::OpenAi
+            && Self::validate_base_url(&self.base_url).is_ok()
+            && !self.model.trim().is_empty()
+    }
+}
 
 pub type MessageKey = (String, String);
 
@@ -40,6 +87,7 @@ struct CacheKey {
 #[derive(Debug, Clone, Default)]
 pub struct TranslationContext {
     pub enabled: bool,
+    pub suppress_offers: bool,
     pub target: String,
     pub behavior: TranslationBehavior,
     pub never: Vec<String>,
@@ -89,7 +137,7 @@ impl TranslationContext {
         if self.failed.contains(id) {
             return line_only(TranslationLine::Failed);
         }
-        if own || self.behavior != TranslationBehavior::Ask {
+        if own || self.suppress_offers || self.behavior != TranslationBehavior::Ask {
             return RowTranslation::default();
         }
         let offered = self
@@ -116,6 +164,7 @@ fn line_only(line: TranslationLine) -> RowTranslation {
 #[derive(Default)]
 pub struct TranslationState {
     pub settings: Option<LanguageSettings>,
+    pub provider_settings: TranslationProviderSettings,
     pub languages: Vec<Language>,
     pub languages_fetched_at: Option<DateTime<Utc>>,
     pub stamps: HashMap<String, HashMap<String, String>>,
@@ -126,17 +175,64 @@ pub struct TranslationState {
     shown: HashSet<MessageKey>,
     working: HashSet<MessageKey>,
     failed: HashSet<MessageKey>,
+    generation: Arc<AtomicU64>,
 }
 
 impl TranslationState {
+    pub fn provider(&self) -> TranslationProvider {
+        self.provider_settings.provider
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    pub fn generation_token(&self) -> (u64, Arc<AtomicU64>) {
+        (self.generation(), self.generation.clone())
+    }
+
+    pub fn invalidate_active(&mut self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.working.clear();
+        self.failed.clear();
+        self.shown.clear();
+    }
+
+    pub fn clear_cache_and_active(&mut self) {
+        self.cache.clear();
+        self.invalidate_active();
+    }
+
+    pub fn available_languages(&self) -> Vec<Language> {
+        if self.languages.is_empty() {
+            builtin_languages()
+        } else {
+            self.languages.clone()
+        }
+    }
+
     pub fn target(&self) -> String {
-        match &self.settings {
-            Some(settings) => default_target(
+        match (&self.settings, self.provider_settings.provider) {
+            (Some(settings), _) => default_target(
                 settings.target_locale.as_deref(),
                 settings.display_locale.as_deref(),
                 &self.languages,
             ),
-            None => FALLBACK_TARGET.to_owned(),
+            (None, TranslationProvider::Teams) => FALLBACK_TARGET.to_owned(),
+            (None, TranslationProvider::OpenAi) => {
+                if let Some(target) = self
+                    .provider_settings
+                    .fallback_target
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|code| !code.is_empty())
+                {
+                    return language_code(target);
+                }
+                let languages = self.available_languages();
+                let locale = crate::ui_locale::active_language();
+                default_target(None, Some(&locale), &languages)
+            }
         }
     }
 
@@ -173,12 +269,17 @@ impl TranslationState {
 
     pub fn context_for(&self, conversation_id: &str) -> TranslationContext {
         let target = self.target();
+        let enabled = match self.provider_settings.provider {
+            TranslationProvider::Teams => self.settings.is_some(),
+            TranslationProvider::OpenAi => self.provider_settings.is_openai_ready(),
+        };
         let of_conversation = |key: &MessageKey| (key.0 == conversation_id).then(|| key.1.clone());
         TranslationContext {
-            enabled: self.settings.is_some(),
+            enabled,
+            suppress_offers: self.settings.is_none(),
             behavior: self.behavior(),
             never: self.never_codes(),
-            languages: self.languages.clone(),
+            languages: self.available_languages(),
             stamps: self
                 .stamps
                 .get(conversation_id)
@@ -481,5 +582,126 @@ mod tests {
         let stamps = HashMap::from([("m1".to_owned(), FRENCH.to_owned())]);
         assert!(state.merge_stamps("chat", stamps.clone()));
         assert!(!state.merge_stamps("chat", stamps));
+    }
+
+    #[test]
+    fn openai_provider_enables_manual_translation_without_teams_settings() {
+        let _guard = crate::ui_locale::locale_test_lock();
+        crate::ui_locale::apply_locale("ko");
+
+        let mut state = TranslationState::default();
+        assert_eq!(state.target(), "en");
+        assert!(!state.context_for("chat").enabled);
+
+        state.provider_settings = TranslationProviderSettings {
+            provider: TranslationProvider::OpenAi,
+            base_url: "http://localhost:11434/v1".into(),
+            model: "llama3.2".into(),
+            fallback_target: None,
+            api_key_id: None,
+        };
+        assert_eq!(state.target(), "ko");
+
+        state.provider_settings.fallback_target = Some("ja-JP".into());
+        assert_eq!(state.target(), "ja");
+
+        state.merge_stamps(
+            "chat",
+            HashMap::from([("m1".to_owned(), FRENCH.to_owned())]),
+        );
+        let context = state.context_for("chat");
+        assert!(context.enabled);
+        assert!(context.suppress_offers);
+        assert_eq!(
+            context.resolve(&record("m1"), false),
+            RowTranslation::default()
+        );
+
+        state.start("chat", "m1");
+        assert_eq!(
+            state.context_for("chat").resolve(&record("m1"), false).line,
+            Some(TranslationLine::Working)
+        );
+        state.finish("chat", "m1", 0, "ja", "<p>こんにちは</p>".into());
+        assert_eq!(
+            state
+                .context_for("chat")
+                .resolve(&record("m1"), false)
+                .translated_html
+                .as_deref(),
+            Some("<p>こんにちは</p>")
+        );
+    }
+
+    #[test]
+    fn clear_cache_and_active_bumps_generation_and_clears_state() {
+        let mut state = state_with_stamp();
+        let initial_gen = state.generation();
+        state.finish("chat", "m1", 0, "en", "<p>Hello</p>".into());
+        state.start("chat", "m2");
+        state.fail("chat", "m3");
+        assert!(state.is_cached("chat", "m1", 0));
+        assert!(state.is_pending("chat", "m2"));
+        assert!(state.is_failed("chat", "m3"));
+
+        state.clear_cache_and_active();
+        assert_eq!(state.generation(), initial_gen + 1);
+        assert!(!state.is_cached("chat", "m1", 0));
+        assert!(!state.is_pending("chat", "m2"));
+        assert!(!state.is_failed("chat", "m3"));
+        assert!(state.context_for("chat").shown.is_empty());
+    }
+
+    #[test]
+    fn base_url_validation_requires_http_or_https_with_host() {
+        assert_eq!(
+            TranslationProviderSettings::validate_base_url("  http://localhost:11434/v1/  ")
+                .unwrap(),
+            "http://localhost:11434/v1"
+        );
+        assert_eq!(
+            TranslationProviderSettings::validate_base_url("https://api.openai.com///").unwrap(),
+            "https://api.openai.com"
+        );
+        assert!(TranslationProviderSettings::validate_base_url("ftp://example.com/v1").is_err());
+        assert!(TranslationProviderSettings::validate_base_url("http://").is_err());
+        assert!(TranslationProviderSettings::validate_base_url("").is_err());
+        assert!(
+            TranslationProviderSettings::validate_base_url("https://user:pass@api.openai.com/v1")
+                .is_err()
+        );
+        assert!(
+            TranslationProviderSettings::validate_base_url("https://user@api.openai.com/v1")
+                .is_err()
+        );
+        assert!(
+            TranslationProviderSettings::validate_base_url("https://api.openai.com/v1?foo=bar")
+                .is_err()
+        );
+        assert!(
+            TranslationProviderSettings::validate_base_url("https://api.openai.com/v1#frag")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn context_enabled_follows_provider_readiness() {
+        let mut state = TranslationState {
+            settings: Some(LanguageSettings::default()),
+            ..TranslationState::default()
+        };
+        assert!(state.context_for("chat").enabled);
+
+        state.provider_settings.provider = TranslationProvider::OpenAi;
+        assert!(!state.context_for("chat").enabled);
+
+        state.settings = None;
+        assert!(!state.context_for("chat").enabled);
+
+        state.provider_settings.base_url = "http://localhost:11434/v1".into();
+        assert!(!state.context_for("chat").enabled);
+
+        state.provider_settings.model = "llama3.2".into();
+        assert!(state.context_for("chat").enabled);
     }
 }

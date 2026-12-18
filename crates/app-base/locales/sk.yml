@@ -249,6 +249,28 @@ settings:
     up_arrow_detail: Vyberte, čo sa stane po stlačení šípky nahor na začiatku poľa na písanie správy.
     translation_not_loaded: Nastavenia prekladu sa ešte nenačítali
     translation_title: Preklad
+    translation_provider: "Poskytovateľ prekladu"
+    translation_provider_detail: "Použiť preklad Teams alebo koncový bod API kompatibilný s OpenAI"
+    translation_provider_teams: "Microsoft Teams"
+    translation_provider_openai: "API kompatibilné s OpenAI"
+    translation_base_url: "Základná URL"
+    translation_base_url_detail: "Koreň koncového bodu, napr. https://api.openai.com/v1 alebo http://localhost:11434/v1"
+    translation_api_key: "API kľúč (voliteľný)"
+    translation_api_key_detail: "Uložený v systémovej kľúčenke. Pre lokálne modely bez overenia nechajte prázdne."
+    translation_api_key_kept: "Uložené v kľúčenke (nechajte prázdne pre zachovanie)"
+    translation_api_key_clear: "Vymazať kľúč"
+    translation_api_key_missing: "Uložený kľúč prekladového API sa nenašiel v systémovej kľúčenke"
+    translation_model: "Model"
+    translation_model_hint: "Zadajte ID modelu alebo načítajte dostupné modely z koncového bodu"
+    translation_fetch_models: "Načítať modely"
+    translation_fetched_models: "Dostupné modely"
+    translation_choose_model: "Vybrať model"
+    translation_save: "Uložiť"
+    translation_saved: "Nastavenia prekladového API boli uložené"
+    translation_key_cleared: "Kľúč prekladového API bol odstránený"
+    translation_invalid_url: "Zadajte platnú základnú URL adresu http:// alebo https://"
+    translation_openai_incomplete: "Nastavte základnú URL a model v Nastavenia > Všeobecné > Preklad"
+    translation_fallback_detail: "Nastavenia Teams nie sú načítané; ručný preklad používa tento lokálny cieľový jazyk."
     translate_into: Prekladať správy do tohto jazyka
     behavior_title: Ako zaobchádzať so správami v iných jazykoch
     behavior_ask: Pred prekladom sa opýtať

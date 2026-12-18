@@ -203,8 +203,6 @@ fn attempts(marker_text: &str) -> u32 {
 /// Removes the session and the account's files of both contexts. Returns what could not be
 /// removed.
 fn remove_account(account: &Account, data_dir: &Path) -> Vec<String> {
-    #[cfg(windows)]
-    let _ = account;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         let running = stop_sign_in_browsers(account);
@@ -217,7 +215,9 @@ fn remove_account(account: &Account, data_dir: &Path) -> Vec<String> {
                 .collect();
         }
     }
-    remove_calendar_credentials(&account_paths(data_dir));
+    let stored = account_paths(data_dir);
+    remove_calendar_credentials(&stored);
+    remove_translation_credentials(account, &stored);
     // Listed after the caches were read: opening one may have left its journal files.
     let mut targets = account_paths(data_dir);
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -298,6 +298,50 @@ fn remove_calendar_credentials(targets: &[PathBuf]) {
     });
     if receiver.recv_timeout(KEYRING_WAIT).is_err() {
         app_base::diagnostics::record("sign-out: the keyring did not answer, passwords may stay");
+    }
+}
+
+fn translation_key_ids(targets: &[PathBuf]) -> Vec<String> {
+    let mut key_ids: Vec<String> = targets
+        .iter()
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .and_then(cache_suffix)
+                == Some("")
+        })
+        .filter_map(|path| store::Store::open(path).ok())
+        .filter_map(|store| state::translation_actions::load_provider_settings(&store).api_key_id)
+        .filter(|id| !id.trim().is_empty())
+        .collect();
+    key_ids.sort();
+    key_ids.dedup();
+    key_ids
+}
+
+fn remove_translation_credentials(account: &Account, targets: &[PathBuf]) {
+    let key_ids = translation_key_ids(targets);
+    if key_ids.is_empty() {
+        return;
+    }
+    let account = account.clone();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for key_id in key_ids {
+            if let Err(error) =
+                state::translation_openai_key::delete_api_key_blocking(&account, &key_id)
+            {
+                app_base::diagnostics::record(format!(
+                    "sign-out: translation API key not removed: {error}"
+                ));
+            }
+        }
+        let _ = sender.send(());
+    });
+    if receiver.recv_timeout(KEYRING_WAIT).is_err() {
+        app_base::diagnostics::record(
+            "sign-out: the keyring did not answer, translation key may stay",
+        );
     }
 }
 
@@ -572,5 +616,22 @@ mod tests {
         assert!(!free.exists());
         let left: Vec<_> = left.into_iter().map(|(path, _)| path).collect();
         assert_eq!(left, [inside]);
+    }
+
+    #[test]
+    fn collects_translation_api_key_ids_from_account_databases() {
+        let root = tempfile::tempdir().unwrap();
+        let db = root.path().join("cache.sqlite3");
+        {
+            let store = store::Store::open(&db).unwrap();
+            store
+                .set_meta(
+                    "translation.provider_settings",
+                    r#"{"provider":"open_ai","base_url":"https://api.openai.com/v1","model":"gpt-4o-mini","api_key_id":"key-123"}"#,
+                )
+                .unwrap();
+        }
+        let paths = account_paths(root.path());
+        assert_eq!(super::translation_key_ids(&paths), ["key-123"]);
     }
 }

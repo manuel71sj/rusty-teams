@@ -15,6 +15,7 @@ mod nav;
 mod notifications;
 mod regional;
 mod rows;
+mod translation_provider_form;
 
 #[cfg(test)]
 pub use dialog::metrics;

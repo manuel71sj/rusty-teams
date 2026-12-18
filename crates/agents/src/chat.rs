@@ -271,13 +271,36 @@ fn chat_url(base_url: &str) -> String {
 }
 
 fn models_url(base_url: &str) -> String {
-    let base = base_url.trim().trim_end_matches('/');
+    let trimmed = base_url.trim().trim_end_matches('/');
+    if let Ok(mut parsed) = url::Url::parse(trimmed) {
+        let path = parsed.path().trim_end_matches('/');
+        let path = path.strip_suffix("/chat/completions").unwrap_or(path);
+        let next_path = if parsed.port() == Some(11434) {
+            let origin_path = path.strip_suffix("/v1").unwrap_or(path);
+            format!("{origin_path}/api/tags")
+        } else {
+            format!("{path}/models")
+        };
+        parsed.set_path(&next_path);
+        return parsed.into();
+    }
+    let base = trimmed.strip_suffix("/chat/completions").unwrap_or(trimmed);
     if base.contains(":11434") {
         let origin = base.trim_end_matches("/v1");
         format!("{origin}/api/tags")
     } else {
         format!("{base}/models")
     }
+}
+
+fn redact_secret(message: String, secret: &str) -> String {
+    let trimmed = secret.trim();
+    if trimmed.is_empty() {
+        return message;
+    }
+    message
+        .replace(secret, "[redacted]")
+        .replace(trimmed, "[redacted]")
 }
 
 async fn post(profile: &AgentProfile, body: &Value) -> Result<Value, String> {
@@ -289,13 +312,17 @@ async fn post(profile: &AgentProfile, body: &Value) -> Result<Value, String> {
     let client = client(TURN_TIMEOUT)?;
     let mut request = client.post(url).json(&payload);
     request = authorize(request, &key, anthropic);
-    read_json(request).await
+    read_json(request)
+        .await
+        .map_err(|error| redact_secret(error, &key))
 }
 
 async fn get(key: &str, url: &str, anthropic: bool) -> Result<Value, String> {
     let client = client(PROBE_TIMEOUT)?;
     let request = authorize(client.get(url), key, anthropic);
-    read_json(request).await
+    read_json(request)
+        .await
+        .map_err(|error| redact_secret(error, key))
 }
 
 fn endpoint(profile: &AgentProfile) -> Result<(String, String, bool, String), String> {
@@ -554,6 +581,37 @@ mod tests {
         assert_eq!(
             chat_url("http://mac-01.lan:11434"),
             "http://mac-01.lan:11434/v1/chat/completions"
+        );
+    }
+
+    #[test]
+    fn models_url_strips_chat_completions_suffix() {
+        assert_eq!(
+            models_url("http://127.0.0.1:8000/v1/chat/completions"),
+            "http://127.0.0.1:8000/v1/models"
+        );
+        assert_eq!(
+            models_url("http://127.0.0.1:11434/v1/chat/completions"),
+            "http://127.0.0.1:11434/api/tags"
+        );
+        assert_eq!(
+            models_url("https://chat/completions"),
+            "https://chat/completions/models"
+        );
+    }
+
+    #[test]
+    fn redact_secret_replaces_non_empty_api_keys() {
+        assert_eq!(
+            redact_secret(
+                "HTTP 401: invalid key sk-secret-123".to_owned(),
+                "sk-secret-123"
+            ),
+            "HTTP 401: invalid key [redacted]"
+        );
+        assert_eq!(
+            redact_secret("HTTP 500: boom".to_owned(), "   "),
+            "HTTP 500: boom"
         );
     }
 }

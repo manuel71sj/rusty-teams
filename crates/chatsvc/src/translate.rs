@@ -75,7 +75,7 @@ pub fn language_code(locale: &str) -> String {
     if language == "zh" {
         let traditional = rest
             .iter()
-            .any(|part| matches!(*part, "hant" | "hk" | "tw"));
+            .any(|part| matches!(*part, "hant" | "hk" | "tw" | "cht"));
         return if traditional { "zh-cht" } else { "zh-chs" }.to_owned();
     }
     match rest.first() {
@@ -541,5 +541,14 @@ mod tests {
                 .ends_with("/translator/languages?locale=en-gb")
         );
         assert_eq!(header(&requests[0], USE_ACS_HEADER), Some("true"));
+    }
+
+    #[test]
+    fn language_code_preserves_traditional_chinese_tags() {
+        assert_eq!(language_code("zh-cht"), "zh-cht");
+        assert_eq!(language_code("zh-TW"), "zh-cht");
+        assert_eq!(language_code("zh-Hant"), "zh-cht");
+        assert_eq!(language_code("zh-chs"), "zh-chs");
+        assert_eq!(language_code("zh-CN"), "zh-chs");
     }
 }

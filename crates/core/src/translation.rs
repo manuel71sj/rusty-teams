@@ -138,6 +138,16 @@ pub fn default_target(
     }
 }
 
+pub fn builtin_languages() -> Vec<Language> {
+    NAMES
+        .iter()
+        .map(|(code, name)| Language {
+            code: (*code).to_owned(),
+            name: (*name).to_owned(),
+        })
+        .collect()
+}
+
 pub fn language_name(code: &str, languages: &[Language]) -> String {
     let code = language_code(code);
     if let Some(language) = languages
