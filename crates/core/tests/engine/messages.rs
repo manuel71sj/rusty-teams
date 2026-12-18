@@ -1185,7 +1185,7 @@ async fn channel_translation_groups_messages_by_thread_root() {
     assert_eq!(translations.len(), 1);
     assert_eq!(
         *fake.translate_calls.lock().unwrap(),
-        [format!("channel team-1 {CHANNEL} {root_id} fr 1")]
+        [format!("channel {CHANNEL} {CHANNEL} {root_id} fr 1")]
     );
 }
 #[tokio::test]

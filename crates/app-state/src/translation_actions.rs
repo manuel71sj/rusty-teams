@@ -624,6 +624,11 @@ impl AppState {
         }
         let request_gen = self.translation.generation();
         let target = self.translation.target();
+        app_base::diagnostics::record(format!(
+            "translation: start (provider={:?}, target={target}, count={})",
+            self.translation.provider(),
+            items.len()
+        ));
         if self.translation.provider() == TranslationProvider::OpenAi {
             self.request_openai_translation(
                 conversation_id,
@@ -661,7 +666,12 @@ impl AppState {
         cx.spawn(async move |this, cx| {
             let outcome = match receiver.await {
                 Ok(Ok(translations)) => Ok(translations),
-                Ok(Err(error)) => Err(short_error(&error)),
+                Ok(Err(error)) => {
+                    app_base::diagnostics::record(format!(
+                        "translation(teams): request failed (target={target}): {error}"
+                    ));
+                    Err(short_error(&error))
+                }
                 Err(_) => Err(app_base::ui_locale::tr("state.cancelled")),
             };
             this.update(cx, |state, cx| {
@@ -732,7 +742,12 @@ impl AppState {
                     work_items.push((message_id.clone(), html.to_owned()));
                     work_pairs.push((message_id, version));
                 }
-                None => self.translation.fail(conversation_id, &message_id),
+                None => {
+                    app_base::diagnostics::record(format!(
+                        "translation(openai): empty body_html for message (target={target})"
+                    ));
+                    self.translation.fail(conversation_id, &message_id);
+                }
             }
         }
         self.translation_changed(cx);
@@ -747,6 +762,7 @@ impl AppState {
         let store = self.store.clone();
         let teams_account = self.account.clone();
         let conversation_id = conversation_id.to_owned();
+        let log_target = target.clone();
         let receiver = runtime::spawn(async move {
             if live_gen.load(Ordering::Acquire) != expected_gen
                 || load_provider_settings(&store) != expected_settings
@@ -758,7 +774,12 @@ impl AppState {
                     .await
                 {
                     Ok(key) => key,
-                    Err(error) => return (Err(error.clone()), Some(error)),
+                    Err(error) => {
+                        app_base::diagnostics::record(format!(
+                            "translation(openai): key load failed (target={log_target}): {error}"
+                        ));
+                        return (Err(error.clone()), Some(error));
+                    }
                 }
             } else {
                 String::new()
@@ -810,6 +831,9 @@ impl AppState {
                         title: None,
                     }),
                     Err(error) => {
+                        app_base::diagnostics::record(format!(
+                            "translation(openai): request failed (target={log_target}): {error}"
+                        ));
                         if first_error.is_none() {
                             first_error = Some(error);
                         }
@@ -862,19 +886,31 @@ impl AppState {
         }
         let answered = outcome.unwrap_or_default();
         for (message_id, version) in items {
-            let html = answered
+            let entry = answered
                 .iter()
-                .find(|translation| {
-                    translation.message_id == *message_id
-                        && translation.status == TranslationStatus::Done
-                })
+                .find(|translation| translation.message_id == *message_id);
+            let html = entry
+                .filter(|translation| translation.status == TranslationStatus::Done)
                 .and_then(|translation| translation.content_html.clone());
             match html {
                 Some(html) => {
                     self.translation
                         .finish(conversation_id, message_id, *version, target, html)
                 }
-                None => self.translation.fail(conversation_id, message_id),
+                None => {
+                    match entry {
+                        Some(entry) => app_base::diagnostics::record(format!(
+                            "translation: skipped or failed (target={target}, status={:?}, has_html={})",
+                            entry.status,
+                            entry.content_html.is_some()
+                        )),
+                        None => app_base::diagnostics::record(format!(
+                            "translation: no matching result (target={target}, answered_count={})",
+                            answered.len()
+                        )),
+                    }
+                    self.translation.fail(conversation_id, message_id);
+                }
             }
         }
         self.translation_changed(cx);
