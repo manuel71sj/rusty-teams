@@ -188,7 +188,7 @@ impl Drop for HtmlPreview {
 
 #[cfg(test)]
 mod tests {
-    use gpui_kit::{point, px, size, Bounds};
+    use gpui_kit::{Bounds, point, px, size};
 
     use super::native_frame;
 
