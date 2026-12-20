@@ -4,10 +4,68 @@
 name: Test
 
 # Tests gate pushes to main and pull requests; releases build from tags in build.yml.
+# Root README.md is intentionally not ignored because vendor/gpui-base tests include_str! it,
+# and .github/scripts/** is tested by the pr-gate job below.
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - 'site/**'
+      - 'Casks/**'
+      - 'packaging/**'
+      - 'spikes/**'
+      - 'AGENTS.md'
+      - 'CLAUDE.md'
+      - 'CONTRIBUTING.md'
+      - 'GUARDRAILS.md'
+      - 'ROADMAP.md'
+      - 'SECURITY.md'
+      - 'LICENSE'
+      - 'cliff.toml'
+      - 'flake.nix'
+      - 'flake.lock'
+      - '.gitignore'
+      - '.gitattributes'
+      - '.coderabbit.yaml'
+      - 'paseo.json'
+      - '.pi/**'
+      - '.github/ISSUE_TEMPLATE/**'
+      - '.github/pull_request_template.md'
+      - '.github/FUNDING.yml'
+      - '.github/dependabot.yml'
+      - '.github/app-demo.png'
+      - '.github/workflows/**'
+      - '!.github/workflows/test.yml'
   pull_request:
+    paths-ignore:
+      - 'docs/**'
+      - 'site/**'
+      - 'Casks/**'
+      - 'packaging/**'
+      - 'spikes/**'
+      - 'AGENTS.md'
+      - 'CLAUDE.md'
+      - 'CONTRIBUTING.md'
+      - 'GUARDRAILS.md'
+      - 'ROADMAP.md'
+      - 'SECURITY.md'
+      - 'LICENSE'
+      - 'cliff.toml'
+      - 'flake.nix'
+      - 'flake.lock'
+      - '.gitignore'
+      - '.gitattributes'
+      - '.coderabbit.yaml'
+      - 'paseo.json'
+      - '.pi/**'
+      - '.github/ISSUE_TEMPLATE/**'
+      - '.github/pull_request_template.md'
+      - '.github/FUNDING.yml'
+      - '.github/dependabot.yml'
+      - '.github/app-demo.png'
+      - '.github/workflows/**'
+      - '!.github/workflows/test.yml'
   workflow_dispatch:
 
 permissions:

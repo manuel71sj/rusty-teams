@@ -11,6 +11,33 @@ on:
   push:
     branches: [main]
     tags: ['*']
+    # Path filters apply to branch pushes only (ignored for tag pushes), so doc/site-only
+    # commits to main skip the full cross-platform build while release tags still always run.
+    paths-ignore:
+      - 'docs/**'
+      - 'site/**'
+      - 'Casks/**'
+      - 'spikes/**'
+      - '*.md'
+      - 'LICENSE'
+      - 'cliff.toml'
+      - 'flake.nix'
+      - 'flake.lock'
+      - '.gitignore'
+      - '.gitattributes'
+      - '.coderabbit.yaml'
+      - 'paseo.json'
+      - '.pi/**'
+      - '.github/ISSUE_TEMPLATE/**'
+      - '.github/pull_request_template.md'
+      - '.github/FUNDING.yml'
+      - '.github/dependabot.yml'
+      - '.github/app-demo.png'
+      - '.github/workflows/**'
+      - '!.github/workflows/build.yml'
+      - '.github/scripts/**'
+      - '!.github/scripts/main_changelog.py'
+      - '!.github/scripts/release_notes.sh'
   workflow_dispatch:
 
 permissions:
