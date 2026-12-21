@@ -420,10 +420,15 @@ impl AppState {
             };
             this.update(cx, |state, cx| {
                 let previous_target = state.translation.target();
-                if let Ok(settings) = settings {
-                    state.translation.settings = Some(settings);
-                    state.apply_regional_format();
-                    state.save_translation_settings();
+                match settings {
+                    Ok(settings) => {
+                        state.translation.settings = Some(settings);
+                        state.apply_regional_format();
+                        state.save_translation_settings();
+                    }
+                    Err(error) => app_base::diagnostics::record(format!(
+                        "translation settings: read failed: {error}"
+                    )),
                 }
                 if state.translation.target() != previous_target {
                     state.translation.invalidate_active();
@@ -665,7 +670,20 @@ impl AppState {
         });
         cx.spawn(async move |this, cx| {
             let outcome = match receiver.await {
-                Ok(Ok(translations)) => Ok(translations),
+                Ok(Ok(translations)) => {
+                    for translation in &translations {
+                        if !matches!(
+                            translation.status,
+                            TranslationStatus::Done | TranslationStatus::NotNeeded
+                        ) {
+                            app_base::diagnostics::record(format!(
+                                "translation: message not translated: {:?}",
+                                translation.status
+                            ));
+                        }
+                    }
+                    Ok(translations)
+                }
                 Ok(Err(error)) => {
                     app_base::diagnostics::record(format!(
                         "translation(teams): request failed (target={target}): {error}"
