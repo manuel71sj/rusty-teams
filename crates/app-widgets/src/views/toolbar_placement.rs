@@ -62,13 +62,23 @@ fn toolbar_offset(anchor: Bounds<Pixels>, viewport: Option<Bounds<Pixels>>) -> P
     }
 }
 
+#[derive(Clone, Copy)]
+pub enum ToolbarEdge {
+    AnchorRight(f32),
+    ViewportRight(f32),
+}
+
 fn toolbar_horizontal_offset(
     anchor: Bounds<Pixels>,
     bar_width: Pixels,
     viewport: Option<Bounds<Pixels>>,
-    right_inset: Pixels,
+    edge: ToolbarEdge,
 ) -> Pixels {
-    let default_left = anchor.right() - right_inset - bar_width;
+    let right = match edge {
+        ToolbarEdge::AnchorRight(inset) => anchor.right() - px(inset),
+        ToolbarEdge::ViewportRight(inset) => viewport.unwrap_or(anchor).right() - px(inset),
+    };
+    let default_left = right - bar_width;
     let clamped_left = match viewport {
         Some(viewport) => default_left
             .max(viewport.left())
@@ -81,11 +91,11 @@ fn toolbar_horizontal_offset(
 pub fn placed_toolbar(
     toolbar: impl IntoElement,
     timeline: TimelineBounds,
-    right_inset: f32,
+    edge: ToolbarEdge,
 ) -> impl IntoElement {
     PlacedToolbar {
         timeline,
-        right_inset,
+        edge,
         bar: div()
             .flex_none()
             .top(px(-SLOT_HEIGHT))
@@ -96,7 +106,7 @@ pub fn placed_toolbar(
 
 struct PlacedToolbar {
     timeline: TimelineBounds,
-    right_inset: f32,
+    edge: ToolbarEdge,
     bar: AnyElement,
 }
 
@@ -123,6 +133,9 @@ impl Element for PlacedToolbar {
         let mut style = Style::default();
         style.position = Position::Absolute;
         style.inset = Edges::all(px(0.).into());
+        // A block parent stretches the measured wrapper to the bubble's width.
+        style.display = Display::Flex;
+        style.flex_direction = FlexDirection::Column;
         style.align_items = Some(AlignItems::FlexStart);
         (window.request_layout(style, [bar_layout], cx), bar_layout)
     }
@@ -138,7 +151,7 @@ impl Element for PlacedToolbar {
     ) {
         let bar_width = window.layout_bounds(*bar_layout).size.width;
         let viewport = self.timeline.get();
-        let dx = toolbar_horizontal_offset(bounds, bar_width, viewport, px(self.right_inset));
+        let dx = toolbar_horizontal_offset(bounds, bar_width, viewport, self.edge);
         let dy = toolbar_offset(bounds, viewport);
         window.with_element_offset(point(dx, dy), |window| self.bar.prepaint(window, cx));
     }
@@ -168,8 +181,8 @@ impl IntoElement for PlacedToolbar {
 #[cfg(test)]
 mod tests {
     use super::{
-        SLOT_HEIGHT, TOOLBAR_GAP, ToolbarSide, toolbar_horizontal_offset, toolbar_offset,
-        toolbar_side,
+        SLOT_HEIGHT, TOOLBAR_GAP, ToolbarEdge, ToolbarSide, toolbar_horizontal_offset,
+        toolbar_offset, toolbar_side,
     };
     use gpui_kit::{Bounds, point, px, size};
 
@@ -218,15 +231,30 @@ mod tests {
         let viewport = Bounds::new(point(px(300.), px(100.)), size(px(800.), px(500.)));
         let narrow_left_bubble = Bounds::new(point(px(356.), px(200.)), size(px(64.), px(36.)));
         let bar_width = px(260.);
-        let dx = toolbar_horizontal_offset(narrow_left_bubble, bar_width, Some(viewport), px(0.));
+        let edge = ToolbarEdge::AnchorRight(0.);
+        let dx = toolbar_horizontal_offset(narrow_left_bubble, bar_width, Some(viewport), edge);
         assert_eq!(narrow_left_bubble.left() + dx, viewport.left());
 
         let wide_left_bubble = Bounds::new(point(px(356.), px(200.)), size(px(500.), px(36.)));
-        let dx_wide =
-            toolbar_horizontal_offset(wide_left_bubble, bar_width, Some(viewport), px(0.));
+        let dx_wide = toolbar_horizontal_offset(wide_left_bubble, bar_width, Some(viewport), edge);
         assert_eq!(
             wide_left_bubble.left() + dx_wide + bar_width,
             wide_left_bubble.right()
         );
+    }
+
+    #[test]
+    fn aligns_toolbar_to_viewport_right_unless_it_would_overflow_left() {
+        let message = Bounds::new(point(px(120.), px(200.)), size(px(64.), px(36.)));
+        let bar_width = px(260.);
+        let inset = 20.;
+        let edge = ToolbarEdge::ViewportRight(inset);
+        for (width, expected_left) in [(800., 620.), (320., 140.), (256., 100.)] {
+            let viewport = Bounds::new(point(px(100.), px(100.)), size(px(width), px(500.)));
+            let dx = toolbar_horizontal_offset(message, bar_width, Some(viewport), edge);
+            assert_eq!(message.left() + dx, px(expected_left));
+        }
+        let dx = toolbar_horizontal_offset(message, bar_width, None, edge);
+        assert_eq!(message.left() + dx + bar_width, message.right() - px(inset));
     }
 }

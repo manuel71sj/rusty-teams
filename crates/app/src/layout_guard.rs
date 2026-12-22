@@ -226,8 +226,7 @@ pub(crate) mod frames {
     };
     use crate::views::message_actions::MESSAGE_TOOLBAR_TAG;
     use crate::views::message_row::{
-        BUBBLE_META_TAGS, BUBBLE_TAGS, IMPORTANCE_LABEL_TAG, TOOLBAR_RIGHT_INSET, bubble_padding_y,
-        select_box_selector,
+        BUBBLE_META_TAGS, BUBBLE_TAGS, IMPORTANCE_LABEL_TAG, bubble_padding_y, select_box_selector,
     };
     use crate::views::pin_banner::{BANNER_INSET, PIN_BANNER_TAG};
     use crate::views::post_card::{
@@ -7007,16 +7006,11 @@ pub(crate) mod frames {
             .expect("comfy own hover toolbar");
         let comfy_timeline = visual.debug_bounds(TIMELINE_TAG).expect("timeline");
         assert!(
-            (f32::from(comfy_toolbar.right())
-                - (f32::from(comfy[0].right()) - TOOLBAR_RIGHT_INSET))
-                .abs()
-                <= TOLERANCE
+            (comfy_toolbar.right() - (comfy_timeline.right() - px(ROW_PADDING))).abs()
+                <= px(TOLERANCE)
                 && comfy_toolbar.left() >= comfy_timeline.left() - px(TOLERANCE)
                 && comfy_toolbar.right() <= comfy_timeline.right() + px(TOLERANCE),
-            "comfy own toolbar keeps its right edge flush inside timeline: toolbar {:?} bubble {:?} timeline {:?}",
-            comfy_toolbar,
-            comfy[0],
-            comfy_timeline
+            "comfy own toolbar aligns with the timeline's right gutter: toolbar {comfy_toolbar:?} timeline {comfy_timeline:?}"
         );
 
         visual.update(|_, cx| {
@@ -7057,11 +7051,21 @@ pub(crate) mod frames {
             .debug_bounds(MESSAGE_TOOLBAR_TAG)
             .expect("compact own hover toolbar");
         assert!(
-            compact_toolbar.left() >= timeline.left() - px(TOLERANCE)
-                && compact_toolbar.right() <= timeline.right() + px(TOLERANCE),
-            "compact own toolbar stays clamped inside timeline: toolbar {:?} timeline {:?}",
-            compact_toolbar,
-            timeline
+            (compact_toolbar.right() - (timeline.right() - px(ROW_PADDING))).abs() <= px(TOLERANCE)
+                && compact_toolbar.left() > compact[0].right()
+                && (compact_toolbar.size.width - comfy_toolbar.size.width).abs() <= px(TOLERANCE),
+            "short compact bubble keeps the same button-width toolbar at the right gutter: toolbar {compact_toolbar:?} bubble {:?} timeline {timeline:?}",
+            compact[0]
+        );
+        let beside_message = point(compact_toolbar.center().x, compact[0].center().y);
+        visual.simulate_mouse_move(beside_message, None, Default::default());
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(500));
+        collect(&mut visual, Some(TIMELINE_TAG));
+        assert_eq!(
+            visual.debug_bounds(MESSAGE_TOOLBAR_TAG),
+            Some(compact_toolbar),
+            "moving from the bubble toward the right-aligned controls keeps its toolbar visible"
         );
         let found: Vec<String> = violations(&tags, window, &GUARDED)
             .into_iter()

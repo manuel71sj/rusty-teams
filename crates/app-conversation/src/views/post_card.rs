@@ -19,7 +19,7 @@ use super::profile_card::opens_profile;
 use super::reaction_pills::{PILL_HEIGHT, reaction_pills};
 use super::reaction_proposal_pill::reaction_pill;
 use super::scheduled_toolbar::scheduled_toolbar;
-use super::toolbar_placement::placed_toolbar;
+use super::toolbar_placement::{ToolbarEdge, placed_toolbar};
 use super::translation_line::translation_line;
 use super::widgets::{icon, symbol};
 use crate::agents::run_chip;
@@ -381,14 +381,14 @@ fn message_block(
             block.child(placed_toolbar(
                 message_toolbar(menu, cx),
                 timeline.clone(),
-                TOOLBAR_RIGHT_INSET,
+                ToolbarEdge::AnchorRight(TOOLBAR_RIGHT_INSET),
             ))
         })
         .when_some(scheduled_menu, |block, menu| {
             block.child(placed_toolbar(
                 scheduled_toolbar(menu),
                 timeline.clone(),
-                TOOLBAR_RIGHT_INSET,
+                ToolbarEdge::AnchorRight(TOOLBAR_RIGHT_INSET),
             ))
         })
 }

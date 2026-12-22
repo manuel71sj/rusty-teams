@@ -21,7 +21,7 @@ use super::reaction_picker::PickHandler;
 use super::reaction_pills::{ReactionControls, reaction_pills};
 use super::reaction_proposal_pill::{ReactionPill, reaction_pill};
 use super::scheduled_toolbar::{ScheduledMenu, scheduled_toolbar};
-use super::toolbar_placement::{HoverChange, TimelineBounds, placed_toolbar};
+use super::toolbar_placement::{HoverChange, TimelineBounds, ToolbarEdge, placed_toolbar};
 use super::translation_line::{TranslationActions, translation_line};
 use super::widgets::{icon, symbol};
 use crate::agents::{AgentRun, run_chip};
@@ -267,8 +267,6 @@ pub fn bubble_padding_y(compact: bool) -> f32 {
         BUBBLE_PADDING_Y
     }
 }
-
-pub const TOOLBAR_RIGHT_INSET: f32 = 0.;
 
 fn separator_pill(label: &str, fill: Hsla, text_color: Hsla) -> Div {
     h_flex()
@@ -572,14 +570,14 @@ fn bubble(
         element = element.child(placed_toolbar(
             message_toolbar(menu, cx),
             extras.timeline.clone(),
-            TOOLBAR_RIGHT_INSET,
+            ToolbarEdge::ViewportRight(ROW_PADDING),
         ));
     }
     if let Some(menu) = extras.scheduled_menu {
         element = element.child(placed_toolbar(
             scheduled_toolbar(menu),
             extras.timeline.clone(),
-            TOOLBAR_RIGHT_INSET,
+            ToolbarEdge::AnchorRight(0.),
         ));
     }
     element
@@ -1052,8 +1050,14 @@ pub fn render_message_row(
         compact,
         appear: appear_kind,
     } = actions;
+    // Keep the toolbar reachable from a short bubble across the rest of its row.
+    let (row_hover, bubble_hover) = if matches!(row.delivery, Delivery::Scheduled(_)) {
+        (None, hovered)
+    } else {
+        (hovered, None)
+    };
     let extras = BubbleExtras {
-        hover: hovered,
+        hover: bubble_hover,
         menu,
         scheduled_menu,
         react,
@@ -1099,6 +1103,9 @@ pub fn render_message_row(
                 .mx(px(-ROW_PADDING))
                 .px(px(ROW_PADDING))
                 .pt(spacing)
+                .when_some(row_hover, |element, hover| {
+                    element.on_hover(move |is_hovered, _, cx| hover(*is_hovered, cx))
+                })
                 .when(checked && !highlighted, |element| {
                     element.bg(theme::accent().opacity(SELECTED_TINT))
                 })
