@@ -1,5 +1,6 @@
 use std::rc::Rc;
 
+use app_widgets::views::pulsing::PULSE_PERIOD;
 use gpui_kit::component::h_flex;
 use gpui_kit::*;
 
@@ -63,7 +64,20 @@ pub fn translation_line(
                     )
                 })
             })),
-        TranslationLine::Working => base.child(tr("translation.working")),
+        TranslationLine::Working => {
+            return Some(
+                base.child(tr("translation.working"))
+                    .with_animation(
+                        ElementId::NamedInteger("translation-working".into(), index as u64),
+                        Animation::new(PULSE_PERIOD).repeat().with_max_fps(30.0),
+                        |label, delta| {
+                            let wave = 1. - (delta * 2. - 1.).abs();
+                            label.opacity(1. - 0.25 * wave)
+                        },
+                    )
+                    .into_any_element(),
+            );
+        }
         TranslationLine::Failed => {
             base.child(tr("translation.failed"))
                 .children(actions.map(|actions| {
