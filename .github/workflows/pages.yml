@@ -21,6 +21,8 @@ concurrency:
 
 jobs:
   deploy:
+    # Forks: complete the Pages setup above and set the repository Actions variable ENABLE_GITHUB_PAGES to true.
+    if: github.repository == 'danieldaeschle/rusty-teams' || vars.ENABLE_GITHUB_PAGES == 'true'
     runs-on: ubuntu-latest
     environment:
       name: github-pages

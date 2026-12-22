@@ -251,6 +251,28 @@ settings:
     up_arrow_detail: 选择在撰写框开头按向上键时执行的操作。
     translation_not_loaded: 尚未加载翻译设置
     translation_title: 翻译
+    translation_provider: "翻译服务"
+    translation_provider_detail: "使用 Teams 翻译或兼容 OpenAI 的 API 端点"
+    translation_provider_teams: "Microsoft Teams"
+    translation_provider_openai: "兼容 OpenAI 的 API"
+    translation_base_url: "基础 URL"
+    translation_base_url_detail: "API 端点的根地址，例如 https://api.openai.com/v1 或 http://localhost:11434/v1"
+    translation_api_key: "API 密钥（可选）"
+    translation_api_key_detail: "保存在操作系统的密钥环中。使用无需身份验证的本地模型时可留空。"
+    translation_api_key_kept: "已保存在密钥环中（留空以保留）"
+    translation_api_key_clear: "清除密钥"
+    translation_api_key_missing: "在操作系统的密钥环中找不到已保存的翻译 API 密钥"
+    translation_model: "模型"
+    translation_model_hint: "输入模型 ID，或从 API 端点获取可用模型"
+    translation_fetch_models: "获取模型"
+    translation_fetched_models: "可用模型"
+    translation_choose_model: "选择模型"
+    translation_save: "保存"
+    translation_saved: "已保存翻译 API 设置"
+    translation_key_cleared: "已移除翻译 API 密钥"
+    translation_invalid_url: "请输入以 http:// 或 https:// 开头的有效基础 URL"
+    translation_openai_incomplete: "请在“设置 > 常规 > 翻译”中设置基础 URL 和模型"
+    translation_fallback_detail: "尚未加载 Teams 设置；手动翻译将使用这里设置的目标语言。"
     translate_into: 将消息翻译为此语言
     behavior_title: 如何处理其他语言的消息
     behavior_ask: 翻译前询问我

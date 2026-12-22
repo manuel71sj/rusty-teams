@@ -21,7 +21,11 @@
 #include <dlfcn.h>
 #include <pipewire/pipewire.h>
 #include <spa/buffer/meta.h>
+#if __has_include(<spa/param/buffers.h>)
 #include <spa/param/buffers.h>
+#else
+#include <spa/param/param.h>
+#endif
 #include <spa/param/video/format-utils.h>
 #include <spa/pod/builder.h>
 #include <spa/pod/iter.h>
@@ -850,10 +854,9 @@ struct PipeWireDmaBufStream::Impl
     const struct spa_pod_prop* mod_prop =
         spa_pod_find_prop(param, nullptr, SPA_FORMAT_VIDEO_modifier);
     const bool has_modifier = (mod_prop != nullptr);
+    // Newer SPA derives its raw-video fixation flag from this POD flag.
     const bool needs_fixation =
-        has_modifier &&
-        ((mod_prop->flags & SPA_POD_PROP_FLAG_DONT_FIXATE) != 0 ||
-         (info.flags & SPA_VIDEO_FLAG_MODIFIER_FIXATION_REQUIRED) != 0);
+        has_modifier && (mod_prop->flags & SPA_POD_PROP_FLAG_DONT_FIXATE) != 0;
 
     if (needs_fixation) {
       if (self->force_memfd) {
@@ -911,11 +914,11 @@ struct PipeWireDmaBufStream::Impl
       return;
     }
 
+    const uint64_t modifier = static_cast<uint64_t>(info.modifier);
     const bool has_valid_modifier =
         !self->force_memfd && has_modifier &&
-        info.modifier != livekit::kDrmFormatModInvalid;
-    if (has_valid_modifier &&
-        self->blacklisted_modifiers.count(info.modifier) != 0) {
+        modifier != livekit::kDrmFormatModInvalid;
+    if (has_valid_modifier && self->blacklisted_modifiers.count(modifier) != 0) {
       if (!self->HasRemainingDmaBufModifiersLocked()) {
         self->SwitchToMemFdFallbackLocked(
             "negotiated modifier already blacklisted");
@@ -932,7 +935,7 @@ struct PipeWireDmaBufStream::Impl
     self->negotiated_height = info.size.height;
     self->negotiated_has_modifier = has_valid_modifier;
     self->negotiated_modifier =
-        has_valid_modifier ? info.modifier : livekit::kDrmFormatModInvalid;
+        has_valid_modifier ? modifier : livekit::kDrmFormatModInvalid;
 
     self->UpdateBufferAndMetaParamsLocked();
   }
@@ -1287,7 +1290,6 @@ std::unique_ptr<PipeWireDmaBufStream> PipeWireDmaBufStream::Start(
       .bound_id = nullptr,
       .add_mem = nullptr,
       .remove_mem = nullptr,
-      .bound_props = nullptr,
   };
 
   static const struct pw_stream_events kStreamEvents = {

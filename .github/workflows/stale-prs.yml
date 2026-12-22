@@ -23,10 +23,6 @@ concurrency:
   group: stale-prs
   cancel-in-progress: false
 
-concurrency:
-  group: stale-prs
-  cancel-in-progress: true
-
 jobs:
   stale:
     name: Warn and close
