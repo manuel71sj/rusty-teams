@@ -6718,6 +6718,7 @@ pub(crate) mod frames {
                         .apply(CallUpdate::Cameras(vec![calling::CameraDevice {
                             key: "0".into(),
                             name: "Guard Camera".into(),
+                            dshow_alias: None,
                         }]));
                 }
                 cx.notify();
@@ -6790,6 +6791,7 @@ pub(crate) mod frames {
                             .map(|index| calling::CameraDevice {
                                 key: index.to_string(),
                                 name: format!("Guard Camera {index}"),
+                                dshow_alias: None,
                             })
                             .collect(),
                     ));
@@ -6816,6 +6818,7 @@ pub(crate) mod frames {
                         .apply(CallUpdate::Cameras(vec![calling::CameraDevice {
                             key: "0".into(),
                             name: "Guard Camera".into(),
+                            dshow_alias: None,
                         }]));
                 }
                 cx.notify();
