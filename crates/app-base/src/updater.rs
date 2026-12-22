@@ -57,6 +57,11 @@ pub fn update_is_ready(running: &str, published: Option<&str>, update_exe_exists
     update_exe_exists
         && published.is_some_and(|version| {
             let version = version.trim();
+            if crate::release_feed::main_tag(running).is_some()
+                || crate::release_feed::main_tag(version).is_some()
+            {
+                return crate::release_feed::is_newer(version, running);
+            }
             !version.is_empty() && version != running
         })
 }
@@ -190,12 +195,24 @@ pub fn check(paths: &UpdatePaths) -> bool {
     if updates_disabled() {
         return false;
     }
-    let published = std::fs::read_to_string(&paths.version_file).ok();
-    update_is_ready(
-        running_version(),
-        published.as_deref(),
-        paths.update_exe.exists(),
-    ) && crate::release_signature::verify_file(&paths.update_exe).is_ok()
+    verify_staged(paths).is_ok()
+}
+
+fn verify_staged(paths: &UpdatePaths) -> Result<(), String> {
+    let published =
+        std::fs::read_to_string(&paths.version_file).map_err(|error| error.to_string())?;
+    let published = published.trim();
+    let running = crate::version::release_tag()
+        .and_then(crate::release_feed::main_tag)
+        .unwrap_or_else(running_version);
+    if !update_is_ready(running, Some(published), paths.update_exe.is_file()) {
+        return Err("staged update is not eligible for this build".to_owned());
+    }
+    let bound_tag = crate::release_feed::main_tag(published);
+    if bound_tag.is_some() && !self_update_allowed() {
+        return Err("this install cannot replace itself from a release".to_owned());
+    }
+    crate::release_signature::verify_file(&paths.update_exe, bound_tag)
 }
 
 pub fn current_paths() -> Option<UpdatePaths> {
@@ -206,7 +223,7 @@ pub fn current_paths() -> Option<UpdatePaths> {
 
 /// `open_link` is a message link still waiting for its chat; the new version opens it.
 pub fn install_and_relaunch(paths: &UpdatePaths, open_link: Option<&str>) -> Result<(), String> {
-    crate::release_signature::verify_file(&paths.update_exe)?;
+    verify_staged(paths)?;
     let files = RealFileSystem;
     let completed = apply_plan(&files, &swap_plan(paths))?;
     // A message link still waiting for its chat opens in the new version.
@@ -371,6 +388,22 @@ mod tests {
         assert!(!update_is_ready("a-1", Some("b-2"), false));
         assert!(!update_is_ready("a-1", None, true));
         assert!(!update_is_ready("a-1", Some("  \n"), true));
+    }
+
+    #[test]
+    fn local_main_updates_must_advance_on_the_same_channel() {
+        let running = "v0.5.0-main.9";
+        assert!(update_is_ready(running, Some("v0.5.0-main.10\n"), true));
+        for stale_or_wrong in [
+            "v0.5.0-main.8",
+            running,
+            "v0.6.0",
+            "v0.6.0-nightly.1",
+            "b-2",
+        ] {
+            assert!(!update_is_ready(running, Some(stale_or_wrong), true));
+        }
+        assert!(!update_is_ready("v0.4.0", Some(running), true));
     }
 
     #[test]

@@ -18,8 +18,22 @@ use crate::updater::UpdatePaths;
 
 pub const FIRST_CHECK_DELAY: Duration = Duration::from_secs(60);
 pub const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
-const RELEASES_URL: &str =
-    "https://api.github.com/repos/danieldaeschle/rusty-teams/releases?per_page=10";
+
+const UPSTREAM_REPOSITORY: &str = "danieldaeschle/rusty-teams";
+
+fn release_repository() -> &'static str {
+    option_env!("TEAMS_RELEASE_REPOSITORY")
+        .filter(|repository| !repository.is_empty())
+        .unwrap_or(UPSTREAM_REPOSITORY)
+}
+
+static RELEASES_URL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    format!(
+        "https://api.github.com/repos/{}/releases?per_page=10",
+        release_repository()
+    )
+});
+
 /// The release asset this platform installs, and the magic bytes it must start with.
 #[cfg(test)]
 fn asset_suffix_for(os: &str, arch: &str) -> &'static str {
@@ -127,19 +141,28 @@ impl PartialOrd for ReleaseVersion {
     }
 }
 
-/// Whether release `tag` is newer than `running_tag`.
+/// Only the fork's `-main.<decimal run>` tags form a separate update channel.
+pub(crate) fn main_tag(tag: &str) -> Option<&str> {
+    let (_, pre) = tag.strip_prefix('v')?.split_once('-')?;
+    let run = pre.strip_prefix("main.")?;
+    (!run.is_empty() && run.bytes().all(|byte| byte.is_ascii_digit())).then_some(tag)
+}
+
+/// Whether release `tag` is a newer version on the running build's channel.
 pub fn is_newer(tag: &str, running_tag: &str) -> bool {
     matches!(
         (parse_version(tag), parse_version(running_tag)),
-        (Some(tag), Some(running)) if tag > running
+        (Some(candidate), Some(running))
+            if main_tag(tag).is_some() == main_tag(running_tag).is_some() && candidate > running
     )
 }
 
-const RELEASE_PAGE: &str = "https://github.com/danieldaeschle/rusty-teams/releases/tag/";
-
 /// The GitHub page for one tag. Installs that must not replace themselves open this.
 pub fn release_page_url(tag: &str) -> String {
-    format!("{RELEASE_PAGE}{tag}")
+    format!(
+        "https://github.com/{}/releases/tag/{tag}",
+        release_repository()
+    )
 }
 
 /// A newer tag, even when this platform has no installable asset.
@@ -148,39 +171,69 @@ pub struct TaggedRelease {
     pub tag: String,
 }
 
+fn legacy_main_tag(tag: &str) -> bool {
+    let Some((date, commit)) = tag
+        .split_once('-')
+        .and_then(|(_, suffix)| suffix.split_once('-'))
+    else {
+        return false;
+    };
+    date.len() == 8
+        && date.bytes().all(|byte| byte.is_ascii_digit())
+        && commit.len() == 7
+        && commit.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn newer_releases<'a>(
+    running_tag: &str,
+    releases: &'a [Release],
+    repository: &str,
+) -> Option<impl Iterator<Item = (ReleaseVersion, &'a Release)>> {
+    let running = parse_version(running_tag)?;
+    let main = main_tag(running_tag).is_some();
+    let exclude_legacy_main = repository != UPSTREAM_REPOSITORY;
+    Some(releases.iter().filter_map(move |release| {
+        // Older workflows mark tag-triggered releases with a suffix as prereleases.
+        if release.draft
+            || (release.prerelease && (main || running.pre_release.is_empty()))
+            || main_tag(&release.tag_name).is_some() != main
+            || (exclude_legacy_main && legacy_main_tag(&release.tag_name))
+        {
+            return None;
+        }
+        let candidate = parse_version(&release.tag_name)?;
+        (candidate > running).then_some((candidate, release))
+    }))
+}
+
 /// The newest release newer than `running_tag`, ignoring whether an asset exists.
 pub fn newest_release<'a>(running_tag: &str, releases: &'a [Release]) -> Option<&'a Release> {
-    let running = parse_version(running_tag)?;
-    let follows_pre_releases = !running.pre_release.is_empty();
-    releases
-        .iter()
-        .filter(|release| !release.draft && (follows_pre_releases || !release.prerelease))
-        .filter_map(|release| {
-            let version = parse_version(&release.tag_name).filter(|version| *version > running)?;
-            Some((version, release))
-        })
+    newer_releases(running_tag, releases, release_repository())?
         .max_by(|left, right| left.0.cmp(&right.0))
         .map(|(_, release)| release)
 }
 
 /// Pre-releases are offered only to a build that runs a pre-release itself.
+/// On fork main, an incomplete latest release holds updates for this platform.
 pub fn newest_update<'a>(
     running_tag: &str,
     releases: &'a [Release],
 ) -> Option<(&'a Release, &'a ReleaseAsset)> {
-    let running = parse_version(running_tag)?;
-    let follows_pre_releases = !running.pre_release.is_empty();
-    releases
-        .iter()
-        .filter(|release| !release.draft && (follows_pre_releases || !release.prerelease))
-        .filter_map(|release| {
-            let version = parse_version(&release.tag_name).filter(|version| *version > running)?;
-            let asset = release
-                .assets
-                .iter()
-                .find(|asset| asset.name.ends_with(ASSET_SUFFIX))?;
-            Some((version, release, asset))
-        })
+    let platform_asset = |release: &'a Release| {
+        release
+            .assets
+            .iter()
+            .find(|asset| asset.name.ends_with(ASSET_SUFFIX))
+    };
+    if main_tag(running_tag).is_some() {
+        let release = newest_release(running_tag, releases)?;
+        let asset = platform_asset(release)?;
+        signature_asset(release, asset, release_signature::SIGNATURE_SUFFIX)?;
+        signature_asset(release, asset, release_signature::TAG_SIGNATURE_SUFFIX)?;
+        return Some((release, asset));
+    }
+    newer_releases(running_tag, releases, release_repository())?
+        .filter_map(|(version, release)| Some((version, release, platform_asset(release)?)))
         .max_by(|left, right| left.0.cmp(&right.0))
         .map(|(_, release, asset)| (release, asset))
 }
@@ -216,7 +269,9 @@ fn partial_path(path: &std::path::Path) -> std::path::PathBuf {
 }
 
 fn already_staged(paths: &UpdatePaths, tag: &str) -> bool {
-    already_staged_with_verifier(paths, tag, release_signature::verify_file)
+    already_staged_with_verifier(paths, tag, |file| {
+        release_signature::verify_file(file, main_tag(tag))
+    })
 }
 
 fn already_staged_with_verifier(
@@ -229,20 +284,23 @@ fn already_staged_with_verifier(
         && verify(&paths.update_exe).is_ok()
 }
 
-fn signature_asset(release: &Release, asset: &ReleaseAsset, suffix: &str) -> Option<String> {
-    let name = format!("{}{suffix}", asset.name);
+fn signature_asset<'a>(
+    release: &'a Release,
+    asset: &ReleaseAsset,
+    suffix: &str,
+) -> Option<&'a str> {
     release
         .assets
         .iter()
-        .find(|candidate| candidate.name == name)
-        .map(|candidate| candidate.browser_download_url.clone())
+        .find(|candidate| candidate.name.strip_suffix(suffix) == Some(asset.name.as_str()))
+        .map(|candidate| candidate.browser_download_url.as_str())
 }
 
 async fn download_verified(
     client: &HttpClient,
     update: &AvailableUpdate,
     progress: Option<&AtomicU64>,
-) -> Result<(Vec<u8>, Option<String>), String> {
+) -> Result<(Vec<u8>, String, String), String> {
     if !release_signature::required() {
         return Err("this build has no release verification key; use the release page".to_owned());
     }
@@ -262,14 +320,15 @@ async fn download_verified(
     let tag_signature = String::from_utf8(get(client, url, None).await?)
         .map_err(|_| "release version signature is not text".to_owned())?;
     release_signature::verify_tag(&update.tag, &bytes, &tag_signature)?;
-    Ok((bytes, Some(signature)))
+    Ok((bytes, signature, tag_signature))
 }
 
 fn stage(
     paths: &UpdatePaths,
     tag: &str,
     bytes: &[u8],
-    signature: Option<&str>,
+    signature: &str,
+    tag_signature: &str,
 ) -> Result<(), String> {
     let directory = paths
         .update_exe
@@ -285,11 +344,16 @@ fn stage(
         fs::set_permissions(&partial, fs::Permissions::from_mode(0o755))
             .map_err(|error| error.to_string())?;
     }
-    let signature_file = release_signature::signature_path(&paths.update_exe);
-    let _ = fs::remove_file(&signature_file);
     fs::rename(&partial, &paths.update_exe).map_err(|error| error.to_string())?;
-    if let Some(signature) = signature {
-        fs::write(&signature_file, signature).map_err(|error| error.to_string())?;
+    let sidecar = |suffix| release_signature::signature_path(&paths.update_exe, suffix);
+    fs::write(sidecar(release_signature::SIGNATURE_SUFFIX), signature)
+        .map_err(|error| error.to_string())?;
+    if main_tag(tag).is_some() {
+        fs::write(
+            sidecar(release_signature::TAG_SIGNATURE_SUFFIX),
+            tag_signature,
+        )
+        .map_err(|error| error.to_string())?;
     }
     fs::write(&paths.version_file, tag).map_err(|error| error.to_string())
 }
@@ -344,7 +408,7 @@ pub fn find_release(
     let client = cx.http_client();
     cx.background_executor().spawn(async move {
         let releases: Vec<Release> =
-            serde_json::from_slice(&get(&client, RELEASES_URL, None).await?)
+            serde_json::from_slice(&get(&client, &RELEASES_URL, None).await?)
                 .map_err(|error| error.to_string())?;
         Ok(
             newest_release(running_tag, &releases).map(|release| TaggedRelease {
@@ -362,18 +426,20 @@ pub fn find_update(
     let client = cx.http_client();
     cx.background_executor().spawn(async move {
         let releases: Vec<Release> =
-            serde_json::from_slice(&get(&client, RELEASES_URL, None).await?)
+            serde_json::from_slice(&get(&client, &RELEASES_URL, None).await?)
                 .map_err(|error| error.to_string())?;
         Ok(
             newest_update(running_tag, &releases).map(|(release, asset)| AvailableUpdate {
                 tag: release.tag_name.clone(),
                 asset: asset.clone(),
-                signature_url: signature_asset(release, asset, release_signature::SIGNATURE_SUFFIX),
+                signature_url: signature_asset(release, asset, release_signature::SIGNATURE_SUFFIX)
+                    .map(str::to_owned),
                 tag_signature_url: signature_asset(
                     release,
                     asset,
                     release_signature::TAG_SIGNATURE_SUFFIX,
-                ),
+                )
+                .map(str::to_owned),
             }),
         )
     })
@@ -392,8 +458,9 @@ pub fn download_update(
             progress.store(update.asset.size, AtomicOrdering::Relaxed);
             return Ok(());
         }
-        let (bytes, signature) = download_verified(&client, &update, Some(&progress)).await?;
-        stage(&paths, &update.tag, &bytes, signature.as_deref())
+        let (bytes, signature, tag_signature) =
+            download_verified(&client, &update, Some(&progress)).await?;
+        stage(&paths, &update.tag, &bytes, &signature, &tag_signature)
     })
 }
 
@@ -412,8 +479,8 @@ pub fn fetch_update(
         if already_staged(&paths, &update.tag) {
             return Ok(None);
         }
-        let (bytes, signature) = download_verified(&client, &update, None).await?;
-        stage(&paths, &update.tag, &bytes, signature.as_deref())?;
+        let (bytes, signature, tag_signature) = download_verified(&client, &update, None).await?;
+        stage(&paths, &update.tag, &bytes, &signature, &tag_signature)?;
         Ok(Some(update.tag))
     })
 }
@@ -500,6 +567,82 @@ mod tests {
     }
 
     #[test]
+    fn main_updates_need_a_newer_run_and_both_signatures_for_the_platform_binary() {
+        let running = "v0.5.0-main.9";
+        let newer = "v0.5.0-main.10";
+        let mut releases = [
+            release(running, true),
+            release("v0.5.0-main.8", true),
+            release("v0.6.0", false),
+            release("v0.7.0-nightly.1", true),
+            release("v0.8.0-main.latest", true),
+            release(newer, false),
+        ];
+        assert_eq!(newest_release(running, &releases).unwrap().tag_name, newer);
+        assert!(newest_release(newer, &releases).is_none());
+        let candidate = releases.last_mut().unwrap();
+        let binary = candidate.assets.pop().unwrap();
+        let sidecar = |suffix| ReleaseAsset {
+            name: format!("{}{suffix}", binary.name),
+            ..binary.clone()
+        };
+        let sig = sidecar(".sig");
+        let tag_sig = sidecar(".tag.sig");
+        for incomplete in [
+            vec![binary.clone()],
+            vec![binary.clone(), sig.clone()],
+            vec![binary.clone(), tag_sig.clone()],
+            vec![sig.clone(), tag_sig.clone()],
+            vec![binary.clone(), sig.clone(), sidecar(".other.tag.sig")],
+        ] {
+            candidate.assets = incomplete;
+            assert!(newest_update(running, std::slice::from_ref(candidate)).is_none());
+        }
+        candidate.assets = vec![tag_sig, sig, binary];
+        let main_only = std::slice::from_ref(candidate);
+        for other in ["v0.4.0", "v0.4.0-nightly.1"] {
+            assert!(newest_release(other, main_only).is_none());
+            assert!(newest_update(other, main_only).is_none());
+        }
+        assert_eq!(newest_update(running, &releases).unwrap().0.tag_name, newer);
+        assert!(newest_update(newer, &releases).is_none());
+
+        let mut tagged = release("v0.5.0-main.11", true);
+        let tagged_binary = tagged.assets[0].clone();
+        for suffix in [".sig", ".tag.sig"] {
+            tagged.assets.push(ReleaseAsset {
+                name: format!("{}{suffix}", tagged_binary.name),
+                ..tagged_binary.clone()
+            });
+        }
+        let mut releases = [releases.last().unwrap().clone(), tagged];
+        assert_eq!(newest_release(running, &releases).unwrap().tag_name, newer);
+        assert_eq!(newest_update(running, &releases).unwrap().0.tag_name, newer);
+        releases[1].prerelease = false;
+        releases[1].assets.pop();
+        assert!(newest_update(running, &releases).is_none());
+        releases[1].assets.clear();
+        assert!(newest_update(running, &releases).is_none());
+    }
+
+    #[test]
+    fn date_and_commit_releases_remain_outside_fork_tag_updates() {
+        let legacy = "v0.11.0-20261220-abcdef1";
+        let stable = "v0.10.1";
+        let releases = [release(legacy, false), release(stable, false)];
+        let newest = |repository, running| {
+            newer_releases(running, &releases, repository)
+                .unwrap()
+                .max_by(|left, right| left.0.cmp(&right.0))
+                .map(|(_, release)| release.tag_name.as_str())
+        };
+        for running in ["v0.10.0", "v0.10.0-nightly.1"] {
+            assert_eq!(newest("manuel71sj/rusty-teams", running), Some(stable));
+            assert_eq!(newest(UPSTREAM_REPOSITORY, running), Some(legacy));
+        }
+    }
+
+    #[test]
     fn a_release_without_a_windows_exe_or_a_dev_build_gets_nothing() {
         let mut bare = release("v0.2.0", false);
         bare.assets.clear();
@@ -515,7 +658,10 @@ mod tests {
     fn the_release_page_is_the_tag_url() {
         assert_eq!(
             release_page_url("v0.5.0"),
-            "https://github.com/danieldaeschle/rusty-teams/releases/tag/v0.5.0"
+            format!(
+                "https://github.com/{}/releases/tag/v0.5.0",
+                release_repository()
+            )
         );
     }
 
@@ -570,13 +716,25 @@ mod tests {
             base64::engine::general_purpose::STANDARD.encode(pair.sign(EXECUTABLE_MAGIC).as_ref());
         let directory = tempfile::tempdir().unwrap();
         let paths = UpdatePaths::beside(&directory.path().join("teams"));
-        stage(&paths, "v0.2.0", EXECUTABLE_MAGIC, Some(&signature)).unwrap();
-        let verify =
-            |file: &std::path::Path| release_signature::verify_file_with_keys(file, &[key]);
-        assert!(already_staged_with_verifier(&paths, "v0.2.0", verify));
-        assert!(!already_staged_with_verifier(&paths, "v0.3.0", verify));
+        let tag = "v0.2.0-main.9";
+        let tag_signature = base64::engine::general_purpose::STANDARD.encode(
+            pair.sign(&release_signature::tag_message(tag, EXECUTABLE_MAGIC))
+                .as_ref(),
+        );
+        stage(&paths, tag, EXECUTABLE_MAGIC, &signature, &tag_signature).unwrap();
+        let staged = |expected| {
+            already_staged_with_verifier(&paths, expected, |file| {
+                release_signature::verify_file_with_keys(file, &[key], main_tag(expected))
+            })
+        };
+        assert!(staged(tag));
+        assert!(!already_staged(&paths, tag)); // A keyless main build cannot trust local staging.
+        let relabelled = "v0.2.0-main.10";
+        fs::write(&paths.version_file, relabelled).unwrap();
+        assert!(!staged(relabelled));
+        fs::write(&paths.version_file, tag).unwrap();
         fs::write(&paths.update_exe, b"tampered").unwrap();
-        assert!(!already_staged_with_verifier(&paths, "v0.2.0", verify));
+        assert!(!staged(tag));
     }
 
     #[gpui_kit::test]
@@ -598,7 +756,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let paths = UpdatePaths::beside(&directory.path().join("teams"));
         assert!(!already_staged(&paths, "v0.2.0"));
-        stage(&paths, "v0.2.0", EXECUTABLE_MAGIC, None).unwrap();
+        stage(&paths, "v0.2.0", EXECUTABLE_MAGIC, "", "").unwrap();
         assert_eq!(fs::read(&paths.update_exe).unwrap(), EXECUTABLE_MAGIC);
         #[cfg(unix)]
         {
@@ -612,7 +770,7 @@ mod tests {
         assert!(!release_signature::required());
         assert!(already_staged(&paths, "v0.2.0"));
         assert!(!already_staged_with_verifier(&paths, "v0.2.0", |file| {
-            release_signature::verify_file_with_keys(file, &[[1; 32]])
+            release_signature::verify_file_with_keys(file, &[[1; 32]], None)
         }));
         assert!(!already_staged(&paths, "v0.3.0"));
         assert!(!partial_path(&paths.update_exe).exists());

@@ -25,6 +25,10 @@ A release-tagged build looks for a newer GitHub tag when Settings > General > Up
 - Flatpak (`FLATPAK_ID`) does not check and hides the settings row.
 - A build without a release tag does not check.
 
+A fork's `main` releases use the fork's GitHub feed and a separate `v<version>-main.<run number>` channel. The run number orders builds with the same workspace version and does not change on a retry. CI uses the same tag in the app, release, and version signature. Upstream builds do not follow this channel. A missing platform asset or signature on the latest release prevents a new download. An already verified download remains installable offline if its signed tag is still newer than the running build on the same channel.
+
+Install the first channel-aware release manually; older fork builds do not know the fork's feed. Automatic installation needs the fork's `RELEASE_PUBLIC_KEY` repository variable and its matching `RELEASE_SIGNING_KEY` secret in the `release` environment. Without them, the app can still open the release page. Package-managed installations remain owned by their package managers.
+
 Not now holds for this run. Check now runs the same path on demand.
 
 ## Consequences

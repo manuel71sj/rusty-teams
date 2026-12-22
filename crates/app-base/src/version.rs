@@ -13,10 +13,12 @@ pub fn build_version() -> &'static str {
 static RELEASE_TAG: OnceLock<&'static str> = OnceLock::new();
 
 pub fn set_release_tag(tag: &'static str) {
-    let _ = RELEASE_TAG.set(tag);
+    if !tag.is_empty() {
+        let _ = RELEASE_TAG.set(tag);
+    }
 }
 
-/// Set only in builds of a `v*` tag, so local and deployed dev builds never pull a GitHub release.
+/// The published tag for release builds. Local and deployed dev builds do not check GitHub.
 pub fn release_tag() -> Option<&'static str> {
     RELEASE_TAG.get().copied()
 }

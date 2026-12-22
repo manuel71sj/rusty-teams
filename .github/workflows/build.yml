@@ -4,9 +4,8 @@
 # artifacts.
 name: Build
 
-# Builds run for tags (the release assets); pushes are tested in test.yml.
-# A `v*` tag also publishes a GitHub release; a tag with `-` (v0.2.0-rc.1) is a pre-release.
-# nightly.yml starts it with workflow_dispatch on a nightly tag.
+# Main pushes and `v*` tags publish a GitHub release. A tagged version with `-`
+# (v0.2.0-rc.1) is a pre-release. nightly.yml dispatches a build on a nightly tag.
 on:
   push:
     branches: [main]
@@ -37,6 +36,7 @@ on:
       - '!.github/workflows/build.yml'
       - '.github/scripts/**'
       - '!.github/scripts/main_changelog.py'
+      - '!.github/scripts/release_metadata.sh'
       - '!.github/scripts/release_notes.sh'
   workflow_dispatch:
 
@@ -55,8 +55,25 @@ env:
   TEAMS_RELEASE_PUBLIC_KEY: ${{ vars.RELEASE_PUBLIC_KEY }}
 
 jobs:
+  metadata:
+    name: Release metadata
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      compile_tag: ${{ steps.resolve.outputs.compile_tag }}
+      repository: ${{ steps.resolve.outputs.repository }}
+      is_main_release: ${{ steps.resolve.outputs.is_main_release }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Resolve release metadata
+        id: resolve
+        run: bash .github/scripts/release_metadata.sh
+
   linux:
     name: Linux
+    needs: metadata
     # The oldest supported Ubuntu LTS: the binary needs the glibc it was built
     # against, so building here lets it, the AppImage and the deb/rpm run on
     # glibc 2.35 and newer.
@@ -71,6 +88,8 @@ jobs:
       CC: clang-21
       CXX: clang++-21
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang-21
+      TEAMS_RELEASE_TAG: ${{ needs.metadata.outputs.compile_tag }}
+      TEAMS_RELEASE_REPOSITORY: ${{ needs.metadata.outputs.repository }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -169,8 +188,12 @@ jobs:
 
   windows:
     name: Windows
+    needs: metadata
     runs-on: windows-latest
     timeout-minutes: 90
+    env:
+      TEAMS_RELEASE_TAG: ${{ needs.metadata.outputs.compile_tag }}
+      TEAMS_RELEASE_REPOSITORY: ${{ needs.metadata.outputs.repository }}
     defaults:
       run:
         shell: bash
@@ -201,8 +224,12 @@ jobs:
 
   windows-arm:
     name: Windows ARM64
+    needs: metadata
     runs-on: windows-11-arm
     timeout-minutes: 90
+    env:
+      TEAMS_RELEASE_TAG: ${{ needs.metadata.outputs.compile_tag }}
+      TEAMS_RELEASE_REPOSITORY: ${{ needs.metadata.outputs.repository }}
     defaults:
       run:
         shell: bash
@@ -231,8 +258,12 @@ jobs:
 
   macos:
     name: macOS
+    needs: metadata
     runs-on: macos-latest
     timeout-minutes: 90
+    env:
+      TEAMS_RELEASE_TAG: ${{ needs.metadata.outputs.compile_tag }}
+      TEAMS_RELEASE_REPOSITORY: ${{ needs.metadata.outputs.repository }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -257,13 +288,17 @@ jobs:
 
   release:
     name: Release
-    needs: [linux, windows, windows-arm, macos]
+    needs: [metadata, linux, windows, windows-arm, macos]
     # A failed platform must not hide the artifacts the other jobs already uploaded.
     # The job stays red afterwards when an expected asset is missing.
-    if: always() && !cancelled() && (startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main')
+    if: >-
+      always() && !cancelled() && needs.metadata.result == 'success' &&
+      (startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
-    # Only v* tags may deploy here; RELEASE_SIGNING_KEY lives in this environment.
+    # RELEASE_SIGNING_KEY is scoped to this environment.
     environment: release
+    env:
+      TAG: ${{ needs.metadata.outputs.tag }}
     permissions:
       contents: write
       id-token: write
@@ -274,25 +309,6 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Resolve release tag
-        id: meta
-        run: |
-          set -euo pipefail
-          if [[ "${{ github.ref_type }}" == "tag" ]]; then
-            echo "tag=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
-            echo "is_main_release=false" >> "$GITHUB_OUTPUT"
-          else
-            ver="$(awk '
-              /^\[/ { in_pkg = ($0 == "[workspace.package]"); next }
-              in_pkg && $1 == "version" { gsub(/[" ]/, "", $3); print $3; exit }
-            ' Cargo.toml)"
-            [[ -n "$ver" ]] || { echo "could not read version from Cargo.toml" >&2; exit 1; }
-            date_utc="$(date -u +%Y%m%d)"
-            short_sha="$(git rev-parse --short=7 HEAD)"
-            echo "tag=v${ver}-${date_utc}-${short_sha}" >> "$GITHUB_OUTPUT"
-            echo "is_main_release=true" >> "$GITHUB_OUTPUT"
-          fi
-
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
@@ -300,8 +316,7 @@ jobs:
       # Format and rules in .github/scripts/release_notes.sh (tag) or main_changelog.py (main push).
       - name: Release notes
         env:
-          TAG: ${{ steps.meta.outputs.tag }}
-          IS_MAIN_RELEASE: ${{ steps.meta.outputs.is_main_release }}
+          IS_MAIN_RELEASE: ${{ needs.metadata.outputs.is_main_release }}
           GITHUB_TOKEN: ${{ github.token }}
           GH_TOKEN: ${{ github.token }}
           GIT_CLIFF_VERSION: 2.14.2
@@ -329,8 +344,6 @@ jobs:
       # Asset names use the version without the leading v (rusty-teams-0.5.0-…).
       - name: Package
         id: package
-        env:
-          TAG: ${{ steps.meta.outputs.tag }}
         run: |
           set -euo pipefail
           ver="${TAG#v}"
@@ -395,7 +408,6 @@ jobs:
         if: steps.package.outputs.publish == 'true' && vars.RELEASE_PUBLIC_KEY != ''
         env:
           RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
-          TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           test -n "$RELEASE_SIGNING_KEY"
@@ -442,17 +454,15 @@ jobs:
       - uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         if: steps.package.outputs.publish == 'true'
         with:
-          tag_name: ${{ steps.meta.outputs.tag }}
+          tag_name: ${{ needs.metadata.outputs.tag }}
           target_commitish: ${{ github.sha }}
           files: release/*
           body_path: ${{ runner.temp }}/notes.md
-          prerelease: ${{ steps.meta.outputs.is_main_release != 'true' && contains(steps.meta.outputs.tag, '-') }}
+          prerelease: ${{ needs.metadata.outputs.is_main_release != 'true' && contains(needs.metadata.outputs.tag, '-') }}
 
       # Points the Homebrew cask (Casks/rusty-teams.rb) at a stable release. Never moves it back.
       - name: Update Homebrew cask
-        if: steps.package.outputs.publish == 'true' && steps.meta.outputs.is_main_release != 'true' && !contains(steps.meta.outputs.tag, '-')
-        env:
-          TAG: ${{ steps.meta.outputs.tag }}
+        if: steps.package.outputs.publish == 'true' && needs.metadata.outputs.is_main_release != 'true' && !contains(needs.metadata.outputs.tag, '-')
         run: |
           set -euo pipefail
           ver="${TAG#v}"

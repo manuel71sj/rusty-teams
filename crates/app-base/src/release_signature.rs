@@ -40,9 +40,9 @@ fn decode_public_key(encoded: &str) -> Result<[u8; PUBLIC_KEY_BYTES], String> {
         .map_err(|_| "release public key is not 32 bytes".to_owned())
 }
 
-pub fn signature_path(file: &Path) -> PathBuf {
+pub(crate) fn signature_path(file: &Path, suffix: &str) -> PathBuf {
     let mut name = file.file_name().unwrap_or_default().to_owned();
-    name.push(SIGNATURE_SUFFIX);
+    name.push(suffix);
     file.with_file_name(name)
 }
 
@@ -90,9 +90,10 @@ pub fn verify_tag(tag: &str, bytes: &[u8], signature: &str) -> Result<(), String
 
 /// Checks a staged update when keys are configured. Keyless development builds trust
 /// local staging: anyone who can write the update folder can also replace the executable.
-pub fn verify_file(file: &Path) -> Result<(), String> {
+pub(crate) fn verify_file(file: &Path, bound_tag: Option<&str>) -> Result<(), String> {
     match PUBLIC_KEYS.get() {
-        Some(keys) => verify_file_with_keys(file, keys),
+        Some(keys) => verify_file_with_keys(file, keys, bound_tag),
+        None if bound_tag.is_some() => Err("this build has no release verification key".to_owned()),
         None => Ok(()),
     }
 }
@@ -100,11 +101,19 @@ pub fn verify_file(file: &Path) -> Result<(), String> {
 pub(crate) fn verify_file_with_keys(
     file: &Path,
     keys: &[[u8; PUBLIC_KEY_BYTES]],
+    bound_tag: Option<&str>,
 ) -> Result<(), String> {
-    let signature = std::fs::read_to_string(signature_path(file))
+    let signature = std::fs::read_to_string(signature_path(file, SIGNATURE_SUFFIX))
         .map_err(|_| "staged update has no signature".to_owned())?;
     let bytes = std::fs::read(file).map_err(|error| error.to_string())?;
-    verify_with_any(keys, &bytes, &signature)
+    verify_with_any(keys, &bytes, &signature)?;
+    if let Some(tag) = bound_tag {
+        let signature = std::fs::read_to_string(signature_path(file, TAG_SIGNATURE_SUFFIX))
+            .map_err(|_| "staged update has no version signature".to_owned())?;
+        verify_with_any(keys, &tag_message(tag, &bytes), &signature)
+            .map_err(|_| "update signature does not match its version".to_owned())?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -141,11 +150,11 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let file = directory.path().join("teams");
         std::fs::write(&file, b"MZ release").unwrap();
-        std::fs::write(signature_path(&file), "").unwrap();
-        assert!(verify_file(&file).is_ok());
-        assert!(verify_file_with_keys(&file, &[[1; 32]]).is_err());
-        std::fs::remove_file(signature_path(&file)).unwrap();
-        assert!(verify_file_with_keys(&file, &[[1; 32]]).is_err());
+        std::fs::write(signature_path(&file, SIGNATURE_SUFFIX), "").unwrap();
+        assert!(verify_file(&file, None).is_ok());
+        assert!(verify_file_with_keys(&file, &[[1; 32]], None).is_err());
+        std::fs::remove_file(signature_path(&file, SIGNATURE_SUFFIX)).unwrap();
+        assert!(verify_file_with_keys(&file, &[[1; 32]], None).is_err());
         assert!(!crate::updater::self_update_allowed());
     }
 
@@ -197,7 +206,7 @@ mod tests {
     #[test]
     fn the_signature_sits_beside_the_file() {
         assert_eq!(
-            signature_path(Path::new("update/teams.exe")),
+            signature_path(Path::new("update/teams.exe"), SIGNATURE_SUFFIX),
             PathBuf::from("update/teams.exe.sig")
         );
     }
