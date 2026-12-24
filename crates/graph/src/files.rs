@@ -351,12 +351,16 @@ impl Graph {
                     progress(percent_done(offset, total).min(99));
                 }
                 Err(error) => {
-                    failures += 1;
-                    if failures > MAX_CHUNK_RETRIES {
+                    if !can_resume_upload(&error) || failures == MAX_CHUNK_RETRIES {
                         return Err(error.into());
                     }
+                    failures += 1;
                     if let Some(next) = resume_offset(session, &upload_url, &scope).await {
-                        offset = next.min(total);
+                        let next = next.min(total);
+                        if next > offset {
+                            progress(percent_done(next, total).min(99));
+                        }
+                        offset = next;
                     }
                 }
             }
@@ -531,6 +535,18 @@ pub(crate) fn finished_item(body: Value) -> Result<UploadedFile> {
     })
 }
 
+fn can_resume_upload(error: &session::Error) -> bool {
+    matches!(
+        error,
+        // 416 can mean the server already accepted the fragment before we lost its reply.
+        session::Error::Api {
+            status: 0 | 408 | 416 | 500..=599,
+            ..
+        } | session::Error::Cdp(_)
+            | session::Error::WriteInterrupted(_)
+    )
+}
+
 async fn resume_offset(session: &Session, upload_url: &str, scope: &Scope) -> Option<u64> {
     let request = Request {
         anonymous: true,
@@ -686,6 +702,187 @@ mod tests {
             None
         );
         assert_eq!(next_expected_start(&json!({})), None);
+    }
+
+    async fn upload_graph(tab: &session::TabChannel) -> Graph {
+        struct UploadTransport(session::TabControl);
+
+        impl session::Transport for UploadTransport {
+            fn check(&self) -> session::BoxFuture<'_, session::Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn open(
+                &self,
+                _: session::App,
+                _: bool,
+            ) -> session::BoxFuture<'_, session::Result<Option<session::OpenedTab>>> {
+                Box::pin(async { Ok(Some((self.0.clone(), None))) })
+            }
+
+            fn wake(&self, _: session::App) -> session::BoxFuture<'_, session::Result<()>> {
+                panic!("unexpected tab wake during upload")
+            }
+
+            fn diagnose(
+                &self,
+                _: &'static [session::App],
+            ) -> session::BoxFuture<'_, session::Result<session::Diagnosis>> {
+                panic!("unexpected tab diagnosis during upload")
+            }
+        }
+
+        let session = Session::with_transport(
+            std::sync::Arc::new(UploadTransport(tab.control.clone())),
+            session::SessionConfig::default(),
+        )
+        .await
+        .unwrap();
+        Graph::new(session)
+    }
+
+    async fn answer_upload_request(
+        tab: &mut session::TabChannel,
+        method: &str,
+        url: &str,
+        range: Option<&str>,
+        status: u16,
+        body: Value,
+    ) {
+        let mut command =
+            tokio::time::timeout(std::time::Duration::from_secs(2), tab.commands.recv())
+                .await
+                .expect("upload request")
+                .unwrap();
+        assert!(command.begin_dispatch());
+        assert_eq!(command.method, "Runtime.evaluate");
+        let expression = command.params["expression"].as_str().unwrap();
+        let (_, payload) = expression.rsplit_once(")(").unwrap();
+        let payload: Value = serde_json::from_str(payload.strip_suffix(')').unwrap()).unwrap();
+        let request = &payload["requests"][0];
+        assert_eq!(request["method"], method);
+        assert_eq!(request["url"], url);
+        assert_eq!(request["headers"]["Content-Range"].as_str(), range);
+        command.respond(Ok(json!({"result": {"value": {
+            "results": [{"status": status, "body": body}]
+        }}})));
+    }
+
+    #[tokio::test]
+    async fn upload_reports_the_bytes_recovered_after_a_lost_response() {
+        use std::sync::Mutex;
+
+        let folder = DriveFolder {
+            drive_id: "drive".into(),
+            item_id: "folder".into(),
+        };
+        let name = "test.txt";
+        for (destination, lookup_url, create_url) in [
+            (
+                UploadDestination::ChatFiles,
+                urls::chat_files_item(name),
+                urls::chat_files_upload_session(name),
+            ),
+            (
+                UploadDestination::Folder(folder),
+                urls::folder_item("drive", "folder", name),
+                urls::folder_upload_session("drive", "folder", name),
+            ),
+        ] {
+            let mut tab = session::TabChannel::new(false);
+            let graph = upload_graph(&tab).await;
+            let upload_url = "https://upload.example.test/session";
+            let total = UPLOAD_CHUNK_BYTES + 1;
+            let bytes = vec![1; total as usize];
+            let progress = Mutex::new(Vec::new());
+            let on_progress = |percent| progress.lock().unwrap().push(percent);
+            let (uploaded, ()) = tokio::join!(
+                graph.upload_file(&destination, name, &bytes, &on_progress),
+                async {
+                    answer_upload_request(&mut tab, "GET", &lookup_url, None, 404, Value::Null)
+                        .await;
+                    answer_upload_request(
+                        &mut tab,
+                        "POST",
+                        &create_url,
+                        None,
+                        200,
+                        json!({"uploadUrl": upload_url}),
+                    )
+                    .await;
+                    answer_upload_request(
+                        &mut tab,
+                        "PUT",
+                        upload_url,
+                        Some(&content_range(0, UPLOAD_CHUNK_BYTES - 1, total)),
+                        0,
+                        json!("first response lost"),
+                    )
+                    .await;
+                    answer_upload_request(
+                        &mut tab,
+                        "GET",
+                        upload_url,
+                        None,
+                        200,
+                        json!({"nextExpectedRanges": [format!("{UPLOAD_CHUNK_BYTES}-")]}),
+                    )
+                    .await;
+                    let range = content_range(UPLOAD_CHUNK_BYTES, UPLOAD_CHUNK_BYTES, total);
+                    answer_upload_request(
+                        &mut tab, "PUT", upload_url, Some(&range), 201,
+                        json!({"id": "item", "name": name, "parentReference": {"driveId": "drive"}}),
+                    ).await;
+                }
+            );
+            assert_eq!(uploaded.unwrap().item_id, "item");
+            assert_eq!(progress.into_inner().unwrap(), [0, 99, 100]);
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_upload_is_cancelled_without_retrying_the_fragment() {
+        let mut tab = session::TabChannel::new(false);
+        let graph = upload_graph(&tab).await;
+        let name = "test.txt";
+        let upload_url = "https://upload.example.test/session";
+        let (uploaded, ()) = tokio::join!(
+            graph.upload_file(&UploadDestination::ChatFiles, name, b"a", &|_| {}),
+            async {
+                answer_upload_request(
+                    &mut tab,
+                    "GET",
+                    &urls::chat_files_item(name),
+                    None,
+                    404,
+                    Value::Null,
+                )
+                .await;
+                answer_upload_request(
+                    &mut tab,
+                    "POST",
+                    &urls::chat_files_upload_session(name),
+                    None,
+                    200,
+                    json!({"uploadUrl": upload_url}),
+                )
+                .await;
+                answer_upload_request(
+                    &mut tab,
+                    "PUT",
+                    upload_url,
+                    Some("bytes 0-0/1"),
+                    403,
+                    Value::Null,
+                )
+                .await;
+                answer_upload_request(&mut tab, "DELETE", upload_url, None, 204, Value::Null).await;
+            },
+        );
+        assert!(matches!(
+            uploaded,
+            Err(Error::Session(session::Error::Api { status: 403, .. }))
+        ));
     }
 
     #[test]
