@@ -115,6 +115,9 @@ impl Global for LoadedOrgsHandle {}
 
 /// Holds the home org's state and shows the guest org the window showed last time, if any.
 pub fn install(home: Entity<AppState>, setup: GuestSetup, cx: &mut App) -> Entity<LoadedOrgs> {
+    // The mailbox settings it reads also set the date format, so it does not wait for its tab.
+    app_calendar_state::calendar(&home, cx);
+    crate::agent_api::watch(&home, cx);
     let start = setup.start_org.clone();
     let orgs = cx.new(|cx| LoadedOrgs {
         setup,
@@ -138,6 +141,16 @@ pub fn call_holder(cx: &App) -> Option<Entity<AppState>> {
         .states()
         .into_iter()
         .find(|state| state.read(cx).call.is_some())
+}
+
+/// Whether any loaded org has a call, also one on hold or still connecting.
+pub fn any_in_call(cx: &App) -> bool {
+    handle(cx).is_some_and(|orgs| {
+        orgs.read(cx)
+            .states()
+            .iter()
+            .any(|state| state.read(cx).in_call())
+    })
 }
 
 /// The org a quit or a sign-out asks about: the one that holds the call, else the shown one.
@@ -220,11 +233,11 @@ impl LoadedOrgs {
         if target != self.shown {
             let previous = std::mem::replace(&mut self.shown, target.clone());
             previous.update(cx, |state, cx| {
-                state.set_shown(false);
+                state.set_shown(false, cx);
                 cx.notify();
             });
             target.update(cx, |state, cx| {
-                state.set_shown(true);
+                state.set_shown(true, cx);
                 cx.emit(AppEvent::Status);
                 cx.notify();
             });
@@ -244,6 +257,8 @@ impl LoadedOrgs {
             state.org_live_blocked.remove(&org.id);
         });
         let state = self.setup.open_state(org, &self.home, cx);
+        app_calendar_state::calendar(&state, cx);
+        crate::agent_api::watch(&state, cx);
         if self.setup.mode.demo {
             crate::demo::start_guest_session(&state, cx);
         }
@@ -386,7 +401,7 @@ impl LoadedOrgs {
             self.show_state(self.home.clone(), None, cx);
         }
         if let Some(center) = crate::views::shell::notification_center(cx) {
-            center.update(cx, |center, _| center.forget_org(&guest.state));
+            center.update(cx, |center, cx| center.forget_org(&guest.state, cx));
         }
         cx.emit(LoadedOrgsEvent::Closed(guest.state.clone()));
         crate::views::shell::forget_org_parts(&guest.state, cx);
