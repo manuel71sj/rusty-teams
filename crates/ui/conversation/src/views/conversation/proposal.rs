@@ -1,3 +1,4 @@
+use crate::sidebar_model::ChannelKind;
 use std::collections::HashSet;
 use std::rc::Rc;
 
@@ -5,15 +6,18 @@ use chrono::Utc;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::*;
 use mcp::{MessageAction, Outcome, ReactionOutcome};
+use store::MessageImportance;
 use teams_core::MentionInput;
 
 use super::{ConversationView, ReactionAttempt, ReactionChange};
+use crate::active_locale::localized_input;
 use crate::agent_api::{self, ProposalEntry};
-use crate::agent_direct::files_refusal;
+use crate::agent_direct::{files_refusal, urgent_refusal};
 use crate::i18n::tr;
+use crate::outbox::new_outbox_id;
 use crate::rows::reaction_glyph;
 use crate::views::attachment_tray::Destination;
-use crate::views::composer::ComposerEvent;
+use crate::views::composer::{ComposerEvent, ReplyPreview};
 use crate::views::proposal_card::{self, CardActions, FeedbackField, needs_upload, outgoing_for};
 use crate::views::proposal_parts::{CardAction, mentions, picture_files};
 
@@ -72,7 +76,9 @@ impl ConversationView {
             .reply_to_message_id
             .as_deref()
             .and_then(|message_id| self.reply_target(message_id, cx))
-            .map(|(_, preview)| {
+            .map(|(_, preview)| preview)
+            .or_else(|| self.forwarded_preview(&entry.proposal, cx))
+            .map(|preview| {
                 let excerpt: String = preview.excerpt.chars().take(QUOTE_CHARS).collect();
                 format!("{}: {excerpt}", preview.author)
             });
@@ -201,10 +207,11 @@ impl ConversationView {
         if self.load_draft(
             &revision.original_text,
             &mentions,
-            (pictures, &files),
+            (pictures, &files, revision.gif.as_ref()),
             (
                 revision.reply_to_message_id.as_deref(),
                 revision.subject.as_deref(),
+                MessageImportance::from_stored(revision.importance.as_deref()),
             ),
             window,
             cx,
@@ -218,9 +225,10 @@ impl ConversationView {
             return;
         };
         let agent = agent_api::agent_label(entry.proposal.agent.as_deref());
-        let placeholder =
-            crate::i18n::tr_with("proposal.request_changes_placeholder", &[("agent", agent)]);
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+        let placeholder = move || {
+            crate::i18n::tr_with("proposal.request_changes_placeholder", &[("agent", agent)])
+        };
+        let input = localized_input(placeholder, window, cx);
         input.update(cx, |state, cx| state.focus(window, cx));
         let subscription = cx.subscribe_in(&input, window, Self::on_feedback_event);
         self.feedback = Some(Feedback {
@@ -279,8 +287,9 @@ impl ConversationView {
         let Some((conversation_id, entry)) = self.pending_proposal(cx) else {
             return;
         };
-        agent_api::allow_free_writing(&conversation_id, minutes, &entry.proposal, cx);
-        self.send_proposal(window, cx);
+        if self.try_send_proposal(window, cx) {
+            agent_api::allow_free_writing(&conversation_id, minutes, &entry.proposal, cx);
+        }
     }
 
     pub(super) fn report_composer_activity(&self, event: &ComposerEvent, cx: &App) {
@@ -288,7 +297,7 @@ impl ConversationView {
             return;
         };
         match event {
-            ComposerEvent::Typing(true) => agent_api::user_typing(&conversation_id, cx),
+            ComposerEvent::Typing => agent_api::user_typing(&conversation_id, cx),
             ComposerEvent::Submit(_) => agent_api::user_sent(&conversation_id, cx),
             _ => {}
         }
@@ -300,9 +309,28 @@ impl ConversationView {
         Some((conversation_id, entry))
     }
 
+    /// What a draft forwards, from the chat it comes from.
+    fn forwarded_preview(&self, proposal: &mcp::Proposal, cx: &App) -> Option<ReplyPreview> {
+        let from = proposal.forward.as_ref()?;
+        let state = self.app.read(cx);
+        let record = state.message_record(&from.conversation_id, &from.message_id)?;
+        Some(ReplyPreview {
+            message_id: record.message_id.clone(),
+            author: record
+                .sender_name
+                .clone()
+                .unwrap_or_else(|| tr("common.unknown")),
+            excerpt: crate::rows::reply_excerpt(&record),
+        })
+    }
+
     fn send_proposal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.try_send_proposal(window, cx);
+    }
+
+    fn try_send_proposal(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some((conversation_id, entry)) = self.pending_proposal(cx) else {
-            return;
+            return false;
         };
         let state = self.app.read(cx);
         let destination = Destination::of(Some(&conversation_id), &state.store);
@@ -315,16 +343,27 @@ impl ConversationView {
         };
         if let Some(reason) = refusal {
             agent_api::fail_proposal(&conversation_id, reason, cx);
-            return;
+            return false;
         }
         if needs_upload(&entry, destination) {
             self.show_notice(&crate::i18n::tr("conversation.notice.large_images"), cx);
             self.edit_proposal(window, cx);
-            return;
+            return false;
         }
-        if !entry.proposal.files.is_empty() {
-            crate::agent_direct::send_message(&self.app, entry, cx);
-            return;
+        if entry
+            .proposal
+            .send_at
+            .is_some_and(|send_at| send_at <= Utc::now())
+        {
+            agent_api::fail_proposal(&conversation_id, tr("base.schedule.past"), cx);
+            return false;
+        }
+        if let Some(reason) = urgent_refusal(self.app.read(cx), &entry.proposal) {
+            agent_api::fail_proposal(&conversation_id, reason, cx);
+            return false;
+        }
+        if !entry.proposal.files.is_empty() || entry.proposal.goes_as_it_is() {
+            return crate::agent_direct::send_message(&self.app, entry, cx);
         }
         let target = entry
             .proposal
@@ -344,11 +383,14 @@ impl ConversationView {
             .filter(|(record, _)| !self.in_feed() || record.reply_to_id.is_some())
             .map(|(_, preview)| preview);
         let outgoing = outgoing_for(&entry, quote, destination);
-        match thread_root {
-            Some(root_id) => self.send_in_thread(root_id, outgoing, window, cx),
-            None => self.send(outgoing, window, cx),
+        let outbox_id = new_outbox_id();
+        agent_api::expect_delivery(&entry.proposal.id, &outbox_id, cx);
+        if thread_root.is_none() {
+            self.leave_detached(cx);
         }
+        self.send_as(outbox_id, outgoing, thread_root, window, cx);
         agent_api::resolve_proposal(&conversation_id, Outcome::Sent, cx);
+        true
     }
 
     /// The composer uploads right away and replaces what it holds.
@@ -380,7 +422,7 @@ impl ConversationView {
             return Err(tr("agent_run.message_gone"));
         }
         let root = answered.map(|(record, _)| record.reply_to_id.unwrap_or(record.message_id));
-        if let Some(open) = self.open_thread_root()
+        if let Some(open) = self.mode_thread_root()
             && root.as_ref() != Some(&open)
         {
             return Err(tr("proposal.return_to_posts"));
@@ -388,12 +430,34 @@ impl ConversationView {
         let composer = if self.in_feed()
             && let Some(root) = &root
         {
-            if self.reply_root.as_ref() != Some(root) && self.reply_drafts.contains_key(root) {
-                return Err(tr("proposal.composer_busy"));
+            if self.channel_kind(cx) == ChannelKind::Threads {
+                // The answer to a thread is written in the pane, which may hold a draft already,
+                // also while it is closed.
+                if self.pane_root() != Some(root.as_str()) {
+                    if self.keeps_pane(root) {
+                        return Err(tr("proposal.composer_busy"));
+                    }
+                    let key = format!(
+                        "{};messageid={root}",
+                        self.conversation_id().unwrap_or_default()
+                    );
+                    if self.app.read(cx).store.draft(&key).ok().flatten().is_some() {
+                        return Err(tr("proposal.composer_busy"));
+                    }
+                }
+                self.pane_root()
+                    .filter(|open| open == root)
+                    .and_then(|_| self.pane_composer(cx))
+            } else {
+                if self.has_kept_reply(root) {
+                    return Err(tr("proposal.composer_busy"));
+                }
+                self.reply_composer()
+                    .filter(|_| self.reply_root() == Some(root))
+                    .cloned()
             }
-            self.reply_composer.as_ref()
         } else {
-            Some(&self.composer)
+            Some(self.composer.clone())
         };
         let begun_post = self.in_feed()
             && root.is_none()
@@ -413,7 +477,7 @@ impl ConversationView {
         let Some((conversation_id, entry)) = self.pending_proposal(cx) else {
             return;
         };
-        if entry.status == agent_api::ProposalStatus::Uploading {
+        if entry.status == agent_api::ProposalStatus::Uploading || entry.proposal.goes_as_it_is() {
             return;
         }
         let reply_to = entry.proposal.reply_to_message_id.as_deref();
@@ -438,8 +502,12 @@ impl ConversationView {
         let loaded = self.load_draft(
             &entry.proposal.text,
             &mentions,
-            (pictures, &entry.proposal.files),
-            (reply_to, entry.proposal.subject.as_deref()),
+            (pictures, &entry.proposal.files, entry.proposal.gif.as_ref()),
+            (
+                reply_to,
+                entry.proposal.subject.as_deref(),
+                entry.proposal.importance,
+            ),
             window,
             cx,
         );
@@ -448,18 +516,36 @@ impl ConversationView {
         }
     }
 
-    fn load_draft(
+    pub(super) fn load_draft(
         &mut self,
         text: &str,
         mentions: &[MentionInput],
-        (pictures, files): (Vec<(String, Vec<u8>)>, &[mcp::ProposalFile]),
-        (reply_to, subject): (Option<&str>, Option<&str>),
+        (pictures, files, gif): (
+            Vec<(String, Vec<u8>)>,
+            &[mcp::ProposalFile],
+            Option<&store::GifRecord>,
+        ),
+        (reply_to, subject, importance): (Option<&str>, Option<&str>, MessageImportance),
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        let in_pane =
+            reply_to.is_some() && self.in_feed() && self.channel_kind(cx) == ChannelKind::Threads;
         if let Some(message_id) = reply_to {
-            if self.reply_target(message_id, cx).is_none() {
+            let Some((record, _)) = self.reply_target(message_id, cx) else {
                 return false;
+            };
+            if in_pane {
+                // The pane may hold a draft of that thread: leave it alone, quotes included.
+                let root_id = record.reply_to_id.unwrap_or(record.message_id);
+                self.open_thread(root_id, window, cx);
+                if self
+                    .pane_composer(cx)
+                    .is_none_or(|pane| !pane.read(cx).is_empty(cx))
+                {
+                    self.show_notice(&tr("proposal.composer_busy"), cx);
+                    return false;
+                }
             }
             // `begin_reply` still cancels an edit and restores the previous draft. Leave
             // edit mode first so a reply takeover does not mix that draft back in.
@@ -475,21 +561,36 @@ impl ConversationView {
             self.open_new_post(window, cx);
             self.restore_subject(subject, window, cx);
         }
-        let composer = match self.reply_composer.clone() {
+        let composer = match self.reply_composer().cloned() {
             Some(reply_composer) if self.in_feed() && reply_to.is_some() => reply_composer,
-            _ => self.composer.clone(),
+            _ => match self.pane_composer(cx) {
+                Some(pane) if in_pane => pane,
+                _ => self.composer.clone(),
+            },
         };
+        let quoted = reply_to
+            .and_then(|message_id| self.reply_target(message_id, cx))
+            .map(|(_, preview)| preview);
         composer.update(cx, |composer, cx| {
-            if reply_to.is_none() {
-                composer.set_reply(None, cx);
+            // A proposal answers its own message only.
+            composer.retain_replies(|_| false, cx);
+            if let Some(quoted) = quoted {
+                composer.add_reply(quoted, cx);
             }
             // A revision is dismissed once loaded: keep it unless everything fits.
-            if !composer.has_room_for_proposal(pictures.len() + files.len(), cx) {
+            if !composer.has_room_for_proposal(
+                pictures.len() + files.len() + usize::from(gif.is_some()),
+                cx,
+            ) {
                 return false;
             }
             let loaded = composer.load_proposal(text, mentions, pictures, window, cx);
             // A draft with files left the agent already: keep them even if a picture is missing.
             composer.add_proposal_files(files, cx);
+            composer.set_importance(importance);
+            if let Some(gif) = gif {
+                composer.insert_remote_image(proposal_card::remote_gif(gif), window, cx);
+            }
             if !loaded || !composer.save_draft_now(cx) {
                 return false;
             }
@@ -762,7 +863,7 @@ mod tests {
                     draft: Draft::plain(""),
                     subject: None,
                     mentions: Vec::new(),
-                    reply: None,
+                    replies: Vec::new(),
                     edit: None,
                     images: Vec::new(),
                     files: Vec::new(),

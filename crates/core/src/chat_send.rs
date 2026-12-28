@@ -30,10 +30,10 @@ impl<R: Remote> SyncEngine<R> {
         html: &str,
         mentions: &[OutgoingMention],
         extras: &MessageExtras,
-        quote: Option<&TeamsQuote>,
+        quotes: &[TeamsQuote],
     ) -> Result<ChatsvcSent> {
         let properties = message_properties(
-            quote,
+            quotes,
             mentions,
             extras.importance,
             &files_property(&extras.files),
@@ -55,7 +55,7 @@ impl<R: Remote> SyncEngine<R> {
             );
         }
         let body = with_ams_images(html, &uploaded);
-        let quote_html = quote.map(|quote| quote.html.as_str()).unwrap_or_default();
+        let quote_html: String = quotes.iter().map(|quote| quote.html.as_str()).collect();
         let content = format!("{quote_html}{}", chatsvc_mention_html(&body, mentions));
         let message_id = self
             .remote
@@ -133,7 +133,7 @@ fn image_tag_around(html: &str, source: &str) -> Option<(usize, usize)> {
 }
 
 /// The `files` property Teams writes for a shared OneDrive or SharePoint file.
-fn files_property(files: &[FileReference]) -> Value {
+pub(crate) fn files_property(files: &[FileReference]) -> Value {
     Value::Array(
         files
             .iter()

@@ -1,4 +1,6 @@
 use agents::{AgentAction, AgentBackend, AgentProfile, Environment, OutputFormat};
+use app_agents_state::agents::raise_notice;
+use app_ui_kit::settings_controls::{Choice, MenuEntry, PAGE_PADDING, dropdown, section_header};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
@@ -11,7 +13,6 @@ use gpui_kit::*;
 
 use super::environment_label;
 use super::runs::AgentRuns;
-use super::settings_controls::{Choice, MenuEntry, PAGE_PADDING, dropdown, section_header};
 use super::settings_forms::{link_dropdown, resume_toggle};
 use crate::i18n::{tr, tr_args, tr_with};
 use crate::runtime;
@@ -522,12 +523,16 @@ impl AgentsSettings {
             return;
         };
         self.go_back(cx);
+        let mut heir = None;
         self.runs.update(cx, |runs, cx| {
-            runs.update_settings(
-                |settings| settings.agents.retain(|agent| agent.id != id),
-                cx,
-            )
+            runs.update_settings(|settings| heir = settings.remove_agent(&id), cx)
         });
+        if let Some(name) = heir {
+            raise_notice(
+                tr_with("agents.settings.actions_moved", &[("name", name.as_str())]),
+                cx,
+            );
+        }
     }
 
     fn open_folder(
@@ -741,6 +746,7 @@ fn agent_presets() -> Vec<Preset> {
             ("Claude Code (WSL)", AgentProfile::claude_wsl),
             ("Claude Code (Windows)", AgentProfile::claude_host),
             ("Copilot CLI (WSL)", AgentProfile::copilot_wsl),
+            ("OpenCode", AgentProfile::opencode_host),
         ]
     } else {
         vec![
@@ -749,6 +755,7 @@ fn agent_presets() -> Vec<Preset> {
             ("Codex CLI", AgentProfile::codex_host),
             ("DeepSeek Harness", AgentProfile::dsh_host),
             ("Hermes Agent", AgentProfile::hermes_host),
+            ("OpenCode", AgentProfile::opencode_host),
         ]
     };
     presets.extend([

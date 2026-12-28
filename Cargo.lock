@@ -297,10 +297,12 @@ dependencies = [
  "app-ui-kit",
  "app-viewers",
  "app-widgets",
+ "block2 0.6.2",
  "browser",
  "calling",
  "chatsvc",
  "chrono",
+ "command-line",
  "directories",
  "embed-resource",
  "gpui-kit",
@@ -345,6 +347,7 @@ dependencies = [
  "app-base",
  "app-state",
  "app-ui-kit",
+ "calling",
  "chatsvc",
  "chrono",
  "futures-util",
@@ -354,6 +357,7 @@ dependencies = [
  "mcp",
  "serde",
  "serde_json",
+ "session",
  "store",
  "teams-core",
  "tempfile",
@@ -393,12 +397,15 @@ dependencies = [
  "sys-locale",
  "tempfile",
  "tokio",
+ "unicode-general-category",
+ "unicode-normalization",
  "url",
  "wayland-client",
  "wayland-protocols",
  "windows 0.62.2",
  "wl-clipboard-rs",
  "zbus 5.19.0",
+ "zip",
 ]
 
 [[package]]
@@ -412,6 +419,7 @@ dependencies = [
  "app-state",
  "app-ui-kit",
  "app-widgets",
+ "calling",
  "chatsvc",
  "chrono",
  "chrono-tz",
@@ -474,6 +482,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "gpui-kit",
+ "gpui-pre-wgpu",
  "image",
  "log",
  "regex",
@@ -517,11 +526,13 @@ dependencies = [
  "arboard",
  "chatsvc",
  "chrono",
+ "futures-util",
  "gpui-kit",
  "graph",
  "image",
  "log",
  "mcp",
+ "resvg 0.46.0",
  "serde",
  "serde_json",
  "session",
@@ -621,6 +632,7 @@ version = "0.12.0"
 dependencies = [
  "app-agents-state",
  "app-base",
+ "app-calendar-state",
  "app-desktop",
  "app-state",
  "app-ui-kit",
@@ -643,6 +655,7 @@ dependencies = [
  "app-state",
  "app-ui-kit",
  "app-widgets",
+ "calling",
  "chatsvc",
  "chrono",
  "gpui-kit",
@@ -724,8 +737,11 @@ dependencies = [
  "image",
  "keyring",
  "log",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
  "regex",
  "reqwest 0.13.5",
+ "rusqlite",
  "serde",
  "serde_json",
  "session",
@@ -761,6 +777,7 @@ dependencies = [
  "store",
  "teams-core",
  "tempfile",
+ "toml_edit 0.22.27",
  "unicode-bidi",
  "unicode-segmentation",
  "windows 0.62.2",
@@ -807,6 +824,7 @@ dependencies = [
  "gpui-pre-linux",
  "image",
  "mcp",
+ "serde_json",
  "store",
  "teams-core",
  "tempfile",
@@ -1636,6 +1654,7 @@ name = "calling"
 version = "0.12.0"
 dependencies = [
  "base64 0.22.1",
+ "cc",
  "chatsvc",
  "chrono",
  "cpal",
@@ -1654,8 +1673,10 @@ dependencies = [
  "objc2-core-foundation",
  "objc2-foundation 0.3.2",
  "ort",
+ "pkg-config",
  "pollster 0.2.5",
  "realfft",
+ "rusty_aac",
  "serde",
  "serde_json",
  "session",
@@ -1670,6 +1691,7 @@ dependencies = [
  "wgpu",
  "windows 0.62.2",
  "windows-core 0.62.2",
+ "x11rb",
  "zbus 5.19.0",
  "zune-core 0.5.5",
  "zune-jpeg 0.5.17",
@@ -1826,6 +1848,8 @@ dependencies = [
  "rand 0.9.5",
  "reqwest 0.13.5",
  "rrule",
+ "rustls",
+ "rustls-platform-verifier",
  "serde",
  "serde_json",
  "session",
@@ -1903,6 +1927,16 @@ dependencies = [
  "anstyle",
  "clap_lex",
  "strsim",
+ "terminal_size",
+]
+
+[[package]]
+name = "clap_complete"
+version = "4.6.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a35200383f20018d41c14d1ab19c1727c697f544492143f7d93aa39f0187848"
+dependencies = [
+ "clap",
 ]
 
 [[package]]
@@ -1922,20 +1956,6 @@ name = "clap_lex"
 version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1c133bc6a41be0d194c306b5506d15e6feeea7b1d6604bd3f8310dfb2ca96486"
-
-[[package]]
-name = "cli"
-version = "0.12.0"
-dependencies = [
- "chatsvc",
- "chrono",
- "clap",
- "graph",
- "session",
- "store",
- "teams-core",
- "tokio",
-]
 
 [[package]]
 name = "clipboard-win"
@@ -2060,6 +2080,22 @@ checksum = "cfc320937d09e6de266b31b9afb480f197d7a861be86be7cb2ea7e5d1bfffc5e"
 dependencies = [
  "bytes",
  "memchr",
+]
+
+[[package]]
+name = "command-line"
+version = "0.12.0"
+dependencies = [
+ "chrono",
+ "clap",
+ "clap_complete",
+ "mcp",
+ "reqwest 0.13.5",
+ "serde_json",
+ "store",
+ "teams-core",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -6153,6 +6189,7 @@ dependencies = [
  "sha2 0.10.9",
  "store",
  "subtle",
+ "teams-core",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -8940,6 +8977,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "rusty_aac"
+version = "2.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ad17919c00d7ccf33302170fb417709c4090fd76d4c9e842a94043ca371aa33e"
+
+[[package]]
 name = "rustybuzz"
 version = "0.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9318,6 +9361,7 @@ name = "session"
 version = "0.12.0"
 dependencies = [
  "base64 0.22.1",
+ "flate2",
  "futures-util",
  "log",
  "reqwest 0.13.5",
@@ -9612,6 +9656,7 @@ version = "0.12.0"
 dependencies = [
  "chrono",
  "directories",
+ "flate2",
  "keyring",
  "log",
  "rusqlite",
@@ -9835,7 +9880,9 @@ checksum = "5773a4c030a19d9bfaa090f49746ff35c75dfddfa700df7a5939d5e076a57039"
 dependencies = [
  "lazy_static",
  "symphonia-bundle-mp3",
+ "symphonia-codec-aac",
  "symphonia-core",
+ "symphonia-format-isomp4",
  "symphonia-metadata",
 ]
 
@@ -9852,6 +9899,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "symphonia-codec-aac"
+version = "0.5.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4c263845aa86881416849c1729a54c7f55164f8b96111dba59de46849e73a790"
+dependencies = [
+ "lazy_static",
+ "log",
+ "symphonia-core",
+]
+
+[[package]]
 name = "symphonia-core"
 version = "0.5.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9865,6 +9923,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "symphonia-format-isomp4"
+version = "0.5.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "243739585d11f81daf8dac8d9f3d18cc7898f6c09a259675fc364b382c30e0a5"
+dependencies = [
+ "encoding_rs",
+ "log",
+ "symphonia-core",
+ "symphonia-metadata",
+ "symphonia-utils-xiph",
+]
+
+[[package]]
 name = "symphonia-metadata"
 version = "0.5.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9874,6 +9945,16 @@ dependencies = [
  "lazy_static",
  "log",
  "symphonia-core",
+]
+
+[[package]]
+name = "symphonia-utils-xiph"
+version = "0.5.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ee27c85ab799a338446b68eec77abf42e1a6f1bb490656e121c6e27bfbab9f16"
+dependencies = [
+ "symphonia-core",
+ "symphonia-metadata",
 ]
 
 [[package]]
@@ -10114,6 +10195,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "06794f8f6c5c898b3275aebefa6b8a1cb24cd2c6c79397ab15774837a0bc5755"
 dependencies = [
  "winapi-util",
+]
+
+[[package]]
+name = "terminal_size"
+version = "0.4.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "230a1b821ccbd75b185820a1f1ff7b14d21da1e442e22c0863ea5f08771a8874"
+dependencies = [
+ "rustix 1.1.5",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

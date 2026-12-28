@@ -63,6 +63,7 @@ Statuses: `proposed`, `accepted`, `superseded`.
 | [0046](0046-capture-hook-runs-gain-and-noise-suppression.md) | The capture hook runs gain control and noise suppression |
 | [0047](0047-meeting-media-recovery.md) | Recover meeting media within the existing call |
 | [0048](0048-switching-meetings.md) | Wait for local media hold before switching meetings |
+| [0049](0049-prejoin-roster-lifetime.md) | Tie the meeting preview roster to the pending join |
 | [0072](0072-editing-a-meeting-sends-only-the-changes.md) | Editing a meeting sends only the changes |
 | [0050](0050-firefox-profile-exempts-teams-from-tracking-protection.md) | The Firefox profile exempts the Teams sites from tracking protection |
 | [0051](0051-downloads-dialog-and-history.md) | Downloads dialog and saved-file history |
@@ -94,5 +95,31 @@ Statuses: `proposed`, `accepted`, `superseded`.
 | [0084](0084-notifications-inside-the-app-window.md) | Notifications inside the app window |
 | [0085](0085-one-end-for-every-screen-share.md) | Every screen share ends the same way |
 | [0086](0086-call-video-is-requested-at-the-drawn-tile-size.md) | Call video is requested at the size of the drawn tile |
+| [0087](0087-mcp-get-file-saves-attached-files.md) | MCP `get_file` saves attached files in a folder of the app |
+| [0088](0088-a-guest-org-whose-cache-does-not-open.md) | A guest org whose cache does not open leaves the window as it is |
+| [0089](0089-repeating-a-new-meeting.md) | How a new meeting repeats |
+| [0090](0090-mcp-wait-quiet-seconds.md) | Quiet waiting in `wait_for_event` |
+| [0091](0091-mcp-read-receipts.md) | Read receipts in `read_messages` |
+| [0092](0092-dragging-a-meeting.md) | Dragging a meeting saves it like an edit |
+| [0093](0093-mcp-image-path.md) | MCP `write_message.images` accepts a local file path |
+| [0094](0094-printing-through-the-browser.md) | Printing goes through the browser |
+| [0095](0095-mcp-presence.md) | Presence for members of an allowed chat |
+| [0096](0096-the-teams-command.md) | The app's own executable is also a command line client |
+| [0097](0097-mcp-scheduled-send.md) | Scheduled send through `write_message` |
+| [0098](0098-mcp-follow-up.md) | Follow up after no reply through `follow_up` |
+| [0099](0099-changes-of-group-chats-wait-for-the-user.md) | Changes of group chats by the command always wait for the user |
+| [0100](0100-week-numbers.md) | The first day of the week picks how weeks are numbered |
+| [0101](0101-second-time-zone.md) | One strip shows a second time zone for the whole week |
+| [0102](0102-linux-pipewire-cameras-via-portal.md) | Linux PipeWire cameras via the XDG Camera portal |
+| [0103](0103-headless-mode.md) | A start without a window for a computer that is always on |
+| [0104](0104-reverse-proxy-host.md) | One extra host for the user's own proxy in front of MCP |
+| [0105](0105-the-command-reads-while-the-app-is-closed.md) | The `teams` command reads what the app stored while it is closed |
+| [0106](0106-appearance-settings-toml.md) | Appearance settings in one `settings.toml` for all accounts |
+| [0107](0107-macos-typing-aids.md) | The compose box follows the typing aids of macOS |
+| [0108](0108-chat-files-keep-their-name.md) | A chat file keeps its name when the name is taken |
+| [0109](0109-voice-messages-from-the-compose-box.md) | Voice messages are recorded in the compose box |
+| [0110](0110-threads-in-chats.md) | Threads in chats use the thread pane of the channels |
+| [0111](0111-windows-setup-program.md) | Windows gets a setup program per user, made with Inno Setup |
+| [0112](0112-meeting-options-before-the-meeting-exists.md) | Options of a new meeting are set right after it is created |
 
 Records `0001` to `0021` are the decisions already shipped. `0024` to `0031` and `0033` are proposed. `0027` supersedes `0006`. `0041` is proposed to supersede `0017`. `0032` replaces the "no rename" line of `0013`. `0042` extends `0022` to macOS. `0059` stops the idle managed browser after parking. `0045` changes how `0003` talks to a Chromium browser. `0046` replaces the device track processing of `0027`. `0053` is proposed to supersede `0036`. `0001` follows Daniel's call-window note in `GUARDRAILS.md`. `0025` and `0031` are proposed for [#169](https://github.com/danieldaeschle/rusty-teams/issues/169).

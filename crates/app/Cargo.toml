@@ -28,6 +28,7 @@ rustc-hash = "2"
 [dependencies]
 app-agents-state.workspace = true
 app-agents.workspace = true
+command-line.workspace = true
 app-base.workspace = true
 app-calendar-state.workspace = true
 app-calendar.workspace = true
@@ -70,7 +71,8 @@ webview.workspace = true
 browser.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
 browser.workspace = true
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSMenu", "NSMenuItem", "NSResponder"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSMenu", "NSMenuItem", "NSResponder", "NSWindow"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "NSDictionary", "NSNotification", "NSObject", "NSOperation", "NSString", "NSUserDefaults", "NSValue"] }

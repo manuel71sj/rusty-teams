@@ -48,12 +48,16 @@ impl Composer {
         allowed_importance(self.importance, self.urgent_availability(cx))
     }
 
+    pub fn set_importance(&mut self, importance: MessageImportance) {
+        self.importance = importance;
+    }
+
     pub(super) fn reset_importance(&mut self) {
         self.importance = MessageImportance::Normal;
         self.delivery_menu = false;
     }
 
-    fn choose_importance(
+    pub(super) fn choose_importance(
         &mut self,
         importance: MessageImportance,
         window: &mut Window,
@@ -61,6 +65,7 @@ impl Composer {
     ) {
         self.importance = importance;
         self.delivery_menu = false;
+        self.schedule_draft_save(cx);
         self.focus(window, cx);
         cx.notify();
     }

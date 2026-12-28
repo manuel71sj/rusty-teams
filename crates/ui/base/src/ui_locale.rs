@@ -16,6 +16,14 @@ pub enum LocalePreference {
     Fixed(&'static str),
 }
 
+/// Set again on every language change, so views and state can observe it.
+#[derive(Default)]
+pub struct ActiveLocale {
+    pub preference: LocalePreference,
+}
+
+impl gpui_kit::Global for ActiveLocale {}
+
 impl LocalePreference {
     pub fn key(self) -> &'static str {
         match self {
@@ -224,8 +232,40 @@ pub fn tr_with(key: &str, args: &[(&str, &str)]) -> String {
     rust_i18n::replace_patterns(&tr(key), &patterns, &values)
 }
 
+/// [`tr`] for a text that names a shortcut with Ctrl, which is on Cmd on a Mac.
+pub fn tr_shortcut(key: &str) -> String {
+    platform_keys(&tr(key))
+}
+
+/// A text with the names of the keys that this computer has.
+pub fn platform_keys(text: &str) -> String {
+    if cfg!(target_os = "macos") {
+        with_mac_keys(text)
+    } else {
+        text.to_owned()
+    }
+}
+
+fn with_mac_keys(text: &str) -> String {
+    text.replace("Ctrl", "Cmd").replace("Strg", "Cmd")
+}
+
 /// Separator between an i18n key and a detail payload in `CallUpdate::Notice`.
 pub const NOTICE_DETAIL_SEP: char = '\u{1f}';
+
+/// The code of Windows for "access denied", as its errors end with it.
+const WINDOWS_ACCESS_DENIED: &str = "0x80070005";
+const CAMERA_NOTICES: &str = "calls.notice.camera_";
+
+/// Why a camera does not start. When Windows blocks cameras for desktop apps, its error only says
+/// "Access is denied", so this says where to allow it.
+pub fn camera_failure(reason: &str) -> String {
+    if reason.contains(WINDOWS_ACCESS_DENIED) {
+        tr("calls.camera_blocked_by_windows")
+    } else {
+        reason.to_owned()
+    }
+}
 
 /// Resolve a call/UI notice payload: a bare key, or a key with up to two details (`%{detail}`,
 /// `%{detail2}`) after [`NOTICE_DETAIL_SEP`]. A detail that is itself a `calls.notice.` key is
@@ -237,6 +277,8 @@ pub fn localize_notice(payload: &str) -> String {
         .map(|detail| {
             if detail.starts_with("calls.notice.") && !detail.contains(' ') {
                 tr(detail)
+            } else if key.starts_with(CAMERA_NOTICES) {
+                camera_failure(detail)
             } else {
                 detail.to_owned()
             }
@@ -390,6 +432,39 @@ mod tests {
         names
     }
 
+    /// The texts that `tr_shortcut` and `platform_keys` change.
+    #[test]
+    fn a_mac_reads_cmd_in_every_language() {
+        const KEYS: [&str; 11] = [
+            "sidebar.new_chat_shortcut",
+            "sidebar.filter.show_shortcut",
+            "composer.format.bold",
+            "composer.format.italic",
+            "composer.format.underline",
+            "composer.format.link",
+            "image_viewer.zoom_in",
+            "image_viewer.zoom_out",
+            "image_viewer.copy_image",
+            "image_viewer.save_as",
+            "settings.account.enter_new_line",
+        ];
+        let catalogs = catalogs();
+        for key in KEYS {
+            assert!(catalogs["en"].contains_key(key), "{key}");
+            for (code, text) in catalogs
+                .iter()
+                .filter_map(|(code, c)| Some((code, c.get(key)?)))
+            {
+                let shown = with_mac_keys(text);
+                assert!(shown.contains("Cmd"), "{code}: {shown}");
+                assert!(
+                    !shown.contains("Ctrl") && !shown.contains("Strg"),
+                    "{code}: {shown}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn calendar_strings_exist_in_english_and_german() {
         const PREFIXES: [&str; 5] = [
@@ -462,7 +537,7 @@ mod tests {
 
     fn literal_tr_keys(source: &str) -> Vec<String> {
         let mut keys = Vec::new();
-        for call in ["tr(", "tr_with(", "tr_args("] {
+        for call in ["tr(", "tr_with(", "tr_args(", "tr_shortcut("] {
             for (start, _) in source.match_indices(call) {
                 let preceded_by_identifier = source[..start]
                     .chars()
@@ -768,6 +843,18 @@ mod tests {
             format!("Sharing could not start: {}", tr("calls.notice.on_hold"))
         );
         assert_eq!(localize_notice("Plain text. Stays."), "Plain text. Stays.");
+        let blocked = "Could not open device 0: Access is denied. (0x80070005)";
+        assert_eq!(
+            localize_notice(&format!("calls.notice.camera_start\u{1f}{blocked}")),
+            format!(
+                "Camera could not start: {}",
+                tr("calls.camera_blocked_by_windows")
+            )
+        );
+        assert!(
+            localize_notice(&format!("calls.notice.sharing_start\u{1f}{blocked}"))
+                .contains("Access is denied")
+        );
     }
 
     #[test]

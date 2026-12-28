@@ -2,10 +2,13 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use chatsvc::{ChatApp, ConversationState, TrouterEndpoint};
+use chatsvc::{ChatApp, ConversationRef, ConversationState, TrouterEndpoint};
 use chrono::{DateTime, Duration, Utc};
 use graph::{DriveFolder, Graph, MESSAGE_PAGE_SIZE, Message};
-use store::{ImageFileCache, MessageImportance, MessageRecord, Sidebar, Store, SyncState};
+use store::{
+    ChatRecord, ImageFileCache, MessageChanges, MessageImportance, MessageRecord, Sidebar, Store,
+    SyncState,
+};
 use tokio::sync::{OnceCell, broadcast};
 
 use crate::chat_paging::ChatPaging;
@@ -36,12 +39,23 @@ const META_TENANT_ID: &str = "me_home_tenant_id";
 const META_DISPLAY_NAME: &str = "me_display_name";
 const META_EMAIL: &str = "me_email";
 const META_UPN: &str = "me_upn";
+/// Older pages one [`SyncEngine::fill_channel`] loads: two are enough unless many of their posts
+/// are events, which are not stored.
+const MAX_FILL_PAGES: usize = 5;
+
+/// The user whose chats `store` holds; `None` before the first sync.
+pub fn cached_user_id(store: &Store) -> Option<String> {
+    store.meta(META_USER_ID).ok().flatten()
+}
 
 #[derive(Debug, Clone)]
 pub struct SyncConfig {
     pub chat_limit: usize,
     pub chat_page_size: usize,
     pub page_size: usize,
+    /// Posts asked for when a channel that was never read is opened: the answer carries all their
+    /// replies, so a smaller page shows sooner.
+    pub channel_first_page_size: usize,
     pub open_limit: usize,
     pub max_catch_up_pages: usize,
     pub max_delta_pages: usize,
@@ -56,6 +70,7 @@ impl Default for SyncConfig {
             chat_limit: 200,
             chat_page_size: 50,
             page_size: MESSAGE_PAGE_SIZE,
+            channel_first_page_size: 20,
             open_limit: MESSAGE_PAGE_SIZE,
             max_catch_up_pages: 10,
             max_delta_pages: 20,
@@ -152,7 +167,7 @@ pub struct SyncEngine<R: Remote = Graph> {
     /// Apart from the chats: their listing is another request and may lag behind chatsvc.
     pub(crate) confirmed_channel_reads: Mutex<crate::confirmed_reads::ConfirmedReads>,
     pub(crate) images_in_flight: Mutex<HashSet<String>>,
-    pub(crate) image_files: Option<ImageFileCache>,
+    pub(crate) image_files: Option<Arc<ImageFileCache>>,
     pub(crate) directory_cache: Mutex<DirectoryCache>,
     pub(crate) mention_cache: MentionCache,
     preview_changed: AtomicBool,
@@ -175,6 +190,10 @@ pub struct SyncEngine<R: Remote = Graph> {
     pub(crate) departure_tries_lock: Mutex<()>,
     pub(crate) mark_all_channels_lock: tokio::sync::Mutex<()>,
     pub(crate) activity: Mutex<crate::activity_sync::ActivityState>,
+    /// The last feed fetch for a tag mention: when it started and what it found. Held while one
+    /// runs, so the lookups share it.
+    pub(crate) tag_mention_fetch:
+        tokio::sync::Mutex<Option<(tokio::time::Instant, Vec<chatsvc::MentionActivity>)>>,
     pub(crate) chat_paging: Mutex<ChatPaging>,
     pub(crate) locally_hidden_lock: Mutex<()>,
     pub(crate) bot_partners: Mutex<crate::bot_partners::BotPartners>,
@@ -245,6 +264,7 @@ impl<R: Remote> SyncEngine<R> {
             departure_tries_lock: Mutex::default(),
             mark_all_channels_lock: tokio::sync::Mutex::new(()),
             activity: Mutex::new(crate::activity_sync::ActivityState::default()),
+            tag_mention_fetch: tokio::sync::Mutex::new(None),
             folder_chat_paging: Mutex::new(chat_paging.clone()),
             chat_paging: Mutex::new(chat_paging),
             locally_hidden_lock: Mutex::new(()),
@@ -286,6 +306,45 @@ impl<R: Remote> SyncEngine<R> {
     }
 
     pub async fn fetch_newer(&self, conversation_id: &str) -> Result<Delta> {
+        self.fetch_newer_sized(conversation_id, self.config.page_size)
+            .await
+    }
+
+    /// [`Self::fetch_newer`] for a conversation on screen: a channel that was never read starts
+    /// with a small page. Call [`Self::fill_channel`] afterwards.
+    pub async fn fetch_newer_for_view(&self, conversation_id: &str) -> Result<Delta> {
+        self.fetch_newer_sized(conversation_id, self.config.channel_first_page_size)
+            .await
+    }
+
+    /// Loads older posts until a channel has at least those of a full page: agents and the local
+    /// search read only what is cached. Goes on where an interrupted call stopped.
+    pub async fn fill_channel(&self, conversation_id: &str) -> Result<()> {
+        if self.store.channel(conversation_id)?.is_none() {
+            return Ok(());
+        }
+        let mut loaded = Vec::new();
+        for _ in 0..MAX_FILL_PAGES {
+            if self.store.post_count(conversation_id)? >= self.config.page_size {
+                break;
+            }
+            let page = self.load_older(conversation_id).await?;
+            if page.is_empty() {
+                break;
+            }
+            loaded.extend(page);
+        }
+        let mut records: Vec<_> = loaded.iter_mut().collect();
+        let changed = self.attach_links(conversation_id, &mut records).await;
+        self.announce(conversation_id, changed);
+        Ok(())
+    }
+
+    async fn fetch_newer_sized(
+        &self,
+        conversation_id: &str,
+        first_channel_page: usize,
+    ) -> Result<Delta> {
         let heal = async {
             if self.heal_forwards(conversation_id).await {
                 self.announce(conversation_id, true);
@@ -295,7 +354,8 @@ impl<R: Remote> SyncEngine<R> {
             Ok::<_, Error>(match self.resolve(conversation_id).await? {
                 Conversation::Chat => self.fetch_newer_chat(conversation_id).await?,
                 Conversation::Channel { team_id } => {
-                    self.fetch_newer_channel(&team_id, conversation_id).await?
+                    self.fetch_newer_channel(&team_id, conversation_id, first_channel_page)
+                        .await?
                 }
             })
         };
@@ -344,14 +404,33 @@ impl<R: Remote> SyncEngine<R> {
     }
 
     pub async fn refresh_thread(&self, conversation_id: &str, root_id: &str) -> Result<Delta> {
-        let Conversation::Channel { team_id } = self.resolve(conversation_id).await? else {
-            return Err(Error::Unsupported("refreshing a thread of a chat"));
+        let delta = match self.resolve(conversation_id).await? {
+            Conversation::Channel { team_id } => {
+                self.refresh_channel_thread(&team_id, conversation_id, root_id)
+                    .await?
+            }
+            Conversation::Chat => self.refresh_chat_thread(conversation_id, root_id).await?,
         };
-        let delta = self
-            .refresh_channel_thread(&team_id, conversation_id, root_id)
-            .await?;
         self.announce(conversation_id, !delta.is_empty());
         Ok(delta)
+    }
+
+    /// A thread of a chat is a list of its own in the chat service, as one of a channel is.
+    async fn refresh_chat_thread(&self, chat_id: &str, root_id: &str) -> Result<Delta> {
+        let thread = ConversationRef::channel_reply(chat_id, root_id).conversation_id();
+        let page = self
+            .remote
+            .chat_messages(&thread, None, self.config.page_size)
+            .await?;
+        let mut records: Vec<MessageRecord> = page
+            .items
+            .iter()
+            .filter_map(|message| message_record(chat_id, message))
+            .collect();
+        for record in &mut records {
+            record.reply_to_id = (record.message_id != root_id).then(|| root_id.to_owned());
+        }
+        self.ingest(chat_id, records)
     }
 
     pub async fn load_older(&self, conversation_id: &str) -> Result<Vec<MessageRecord>> {
@@ -463,17 +542,38 @@ impl<R: Remote> SyncEngine<R> {
         unread_count().map_or(0, |count| u32::try_from(count).unwrap_or(u32::MAX))
     }
 
-    pub fn unread_importance(&self, conversation_id: &str) -> MessageImportance {
-        let importance = || -> Result<MessageImportance> {
-            let Some(chat) = self.store.chat(conversation_id)?.filter(|chat| chat.unread) else {
-                return Ok(MessageImportance::Normal);
-            };
-            let my_user_id = self.store.meta(META_USER_ID)?.unwrap_or_default();
+    /// [`Self::unread_count`] of each unread chat among `chats`, which come fresh from the store.
+    pub fn unread_counts(&self, chats: &[ChatRecord]) -> HashMap<String, u32> {
+        self.of_unread(chats, |chat, my_user_id| {
+            let cached = self
+                .store
+                .count_messages_after(&chat.id, chat.last_read_at, my_user_id)
+                .map_or(0, |count| count.max(1));
+            u32::try_from(cached).unwrap_or(u32::MAX)
+        })
+    }
+
+    /// The importance of the last message of each unread chat among `chats`.
+    pub fn unread_importance(&self, chats: &[ChatRecord]) -> HashMap<String, MessageImportance> {
+        self.of_unread(chats, |chat, my_user_id| {
             self.store
-                .unread_last_message_importance(conversation_id, chat.last_read_at, &my_user_id)
-                .map_err(Into::into)
-        };
-        importance().unwrap_or_default()
+                .unread_last_message_importance(&chat.id, chat.last_read_at, my_user_id)
+                .unwrap_or_default()
+        })
+    }
+
+    fn of_unread<T>(
+        &self,
+        chats: &[ChatRecord],
+        value: impl Fn(&ChatRecord, &str) -> T,
+    ) -> HashMap<String, T> {
+        let my_user_id = self.store.meta(META_USER_ID).ok().flatten();
+        let my_user_id = my_user_id.unwrap_or_default();
+        chats
+            .iter()
+            .filter(|chat| chat.unread)
+            .map(|chat| (chat.id.clone(), value(chat, &my_user_id)))
+            .collect()
     }
 
     pub(crate) async fn my_user_id(&self) -> Result<String> {
@@ -514,6 +614,15 @@ impl<R: Remote> SyncEngine<R> {
     }
 
     /// The tenant of the signed-in account, cached after the first lookup.
+    pub async fn followed_people(&self) -> Result<Vec<chatsvc::followed_people::FollowedContact>> {
+        self.remote.followed_people().await
+    }
+
+    pub async fn set_followed(&self, user_id: &str, follow: bool) -> Result<()> {
+        let tenant_id = self.my_tenant_id().await?;
+        self.remote.set_followed(user_id, &tenant_id, follow).await
+    }
+
     pub async fn my_tenant_id(&self) -> Result<String> {
         let tenant = self
             .my_tenant_id
@@ -636,9 +745,9 @@ impl<R: Remote> SyncEngine<R> {
             self.meeting_activities(conversation_id, covered),
         );
         collected.extend(activities);
-        let delta = self.ingest_with(conversation_id, collected, false, true)?;
-        // Merge with committed paging progress under the same store transaction.
-        self.store.update_sync_state(conversation_id, |latest| {
+        // One write for both: a reader between them would see the new messages with the old
+        // paging state and miss a gap. The state merges with committed paging progress.
+        let update_state = |latest: &mut SyncState, _, _| {
             let overlaps_latest = latest.newest_seen.is_some_and(|latest_known| {
                 (previous.newest_seen.is_some() && reached_known)
                     || ends
@@ -656,7 +765,14 @@ impl<R: Remote> SyncEngine<R> {
                 latest.older_cursor = link;
                 latest.delta_link = None;
             }
-        })?;
+        };
+        let ((), changes) = self.store.upsert_messages_with_sync_state(
+            conversation_id,
+            &collected,
+            false,
+            update_state,
+        )?;
+        let delta = self.ingested(collected, changes, true)?;
         // The timeline can read the cached messages while link previews are still loading.
         self.announce(conversation_id, !delta.is_empty());
         Ok(delta)
@@ -907,10 +1023,10 @@ impl<R: Remote> SyncEngine<R> {
     /// of the delta.
     /// `fill_unknown`: the records are the chat's newest, so they may fill a line never known (see
     /// [`store::Store::update_chat_preview`]); an older page or a window around a message must not.
-    fn ingest_with(
+    pub(crate) fn ingest_with(
         &self,
         conversation_id: &str,
-        mut records: Vec<MessageRecord>,
+        records: Vec<MessageRecord>,
         keep_newer: bool,
         fill_unknown: bool,
     ) -> Result<Delta> {
@@ -923,6 +1039,16 @@ impl<R: Remote> SyncEngine<R> {
                 .all(|record| record.conversation_id == conversation_id)
         );
         let changes = self.store.upsert_message_changes(&records, keep_newer)?;
+        self.ingested(records, changes, fill_unknown)
+    }
+
+    /// What follows the write of `records`.
+    fn ingested(
+        &self,
+        mut records: Vec<MessageRecord>,
+        changes: MessageChanges,
+        fill_unknown: bool,
+    ) -> Result<Delta> {
         records.retain(|record| !changes.kept.contains(&record.message_id));
         self.update_chat_preview(&records, fill_unknown)?;
         Ok(Delta {

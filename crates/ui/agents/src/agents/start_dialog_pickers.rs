@@ -1,3 +1,4 @@
+use app_ui_kit::settings_controls::Choice;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
@@ -7,7 +8,6 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::settings_controls::Choice;
 use crate::theme;
 use crate::views::widgets::icon;
 

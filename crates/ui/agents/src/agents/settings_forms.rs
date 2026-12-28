@@ -1,6 +1,7 @@
 use std::rc::Rc;
 
 use agents::{AgentBackend, Environment, OutputFormat};
+use app_ui_kit::settings_controls::{Choice, MenuEntry, PAGE_PADDING, boxed, dropdown, text_field};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::Disableable as _;
 use gpui_kit::component::{
@@ -14,7 +15,6 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::settings_controls::{Choice, MenuEntry, PAGE_PADDING, boxed, dropdown, text_field};
 use super::settings_problems::{agent_problem, command_problem, placeholder_problem};
 use super::settings_section::{AgentsSettings, Probe};
 use crate::i18n::{tr, tr_with};
@@ -151,7 +151,7 @@ fn available_environments(windows: bool) -> impl Iterator<Item = (String, Enviro
         .filter(move |(_, environment)| windows || matches!(environment, Environment::Host))
 }
 
-fn output_choices() -> [(String, OutputFormat); 3] {
+fn output_choices() -> [(String, OutputFormat); 4] {
     [
         (
             tr("agents.settings.output_claude"),
@@ -160,6 +160,10 @@ fn output_choices() -> [(String, OutputFormat); 3] {
         (
             tr("agents.settings.output_copilot"),
             OutputFormat::CopilotJsonl,
+        ),
+        (
+            tr("agents.settings.output_opencode"),
+            OutputFormat::OpenCodeJsonl,
         ),
         (tr("agents.settings.output_text"), OutputFormat::Text),
     ]
@@ -599,6 +603,7 @@ impl AgentsSettings {
                     .child(
                         v_flex()
                             .flex_1()
+                            .min_w_0()
                             .child(
                                 div()
                                     .text_size(theme::text_body())
@@ -693,6 +698,7 @@ pub(super) fn resume_toggle(resume: bool, settings: Entity<AgentsSettings>) -> S
         .child(
             v_flex()
                 .flex_1()
+                .min_w_0()
                 .child(
                     div()
                         .text_size(theme::text_body())

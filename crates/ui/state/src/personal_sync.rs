@@ -24,7 +24,7 @@ use teams_core::native::{
 use teams_core::{CoreEvent, chat_record, message_record};
 
 use crate::account_context::{AccountContext, TeamsContext};
-use crate::backend::{BackendEvent, ConnectionState, EventSender};
+use crate::backend::{BackendEvent, ConnectionState, EventSender, SyncProgress};
 
 const CONNECT_RETRY: Duration = Duration::from_secs(8);
 const SYNC_INTERVAL: Duration = Duration::from_secs(8);
@@ -58,7 +58,9 @@ const META_TENANT_ID: &str = "me_home_tenant_id";
 /// names the new message, so nothing else would tell that reading it failed.
 const META_TO_READ: &str = "personal.chats_to_read";
 /// The rosters of the last run. Reading them all takes many seconds with a hundred chats.
-const META_ROSTERS: &str = "personal.rosters";
+/// v2: rosters now also carry the chat's bots; a v1 cache would hide them
+/// until the roster version changes.
+const META_ROSTERS: &str = "personal.rosters_v2";
 /// Member names can change without a new roster version, so rosters this old are read again, a few
 /// in each pass.
 const ROSTER_MAX_AGE: chrono::Duration = chrono::Duration::days(1);
@@ -697,16 +699,21 @@ fn map_csa_chats(
         .into_iter()
         .flatten()
         .filter_map(|chat| {
-            let members = aggregator_members(chat)
+            let (bots, members): (Vec<_>, Vec<_>) = aggregator_members(chat)
                 .into_iter()
-                .map(|mut member| {
-                    if member.name.is_none() {
-                        member.name = name_hints.get(&member.user_id).cloned();
-                    }
-                    graph_member(&member, None)
-                })
-                .collect();
-            let graph = graph_chat_from_aggregator(chat, members)?;
+                .partition(|member| member.is_bot());
+            let named = |members: Vec<NativeMember>| {
+                members
+                    .into_iter()
+                    .map(|mut member| {
+                        if member.name.is_none() {
+                            member.name = name_hints.get(&member.user_id).cloned();
+                        }
+                        graph_member(&member, None)
+                    })
+                    .collect()
+            };
+            let graph = graph_chat_from_aggregator(chat, named(members), named(bots))?;
             let mut record = chat_record(&graph, my_user_id);
             record.read_from_server = false;
             keep_local_read(stored.get(store, &record.id).as_ref(), &mut record);
@@ -1013,16 +1020,19 @@ fn chat_record_from_conversation(
             target.remove("topic");
         }
     }
-    let graph_members = members
-        .into_iter()
-        .map(|mut member| {
-            if member.name.is_none() {
-                member.name = name_hints.get(&member.user_id).cloned();
-            }
-            graph_member(&member, None)
-        })
-        .collect();
-    let graph = graph_chat(&normalized, graph_members)?;
+    let (bots, members): (Vec<_>, Vec<_>) = members.into_iter().partition(|member| member.is_bot());
+    let named = |members: Vec<NativeMember>| {
+        members
+            .into_iter()
+            .map(|mut member| {
+                if member.name.is_none() {
+                    member.name = name_hints.get(&member.user_id).cloned();
+                }
+                graph_member(&member, None)
+            })
+            .collect()
+    };
+    let graph = graph_chat(&normalized, named(members), named(bots))?;
     let mut record = chat_record(&graph, my_user_id);
     record.read_from_server = false;
     if thread_properties.is_none() && record.picture_url.is_none() {
@@ -1040,6 +1050,7 @@ fn chat_record_from_conversation(
 fn stored_native_members(chat: &store::ChatRecord) -> Vec<NativeMember> {
     chat.members
         .iter()
+        .chain(&chat.bots)
         .filter_map(|member| {
             let user_id = member.user_id.as_ref()?.clone();
             let name =
@@ -1078,6 +1089,7 @@ fn chat_changed(stored: Option<&store::ChatRecord>, incoming: &store::ChatRecord
         || stored.title != incoming.title
         || stored.member_summary != incoming.member_summary
         || stored.members != incoming.members
+        || stored.bots != incoming.bots
         || !same_millis(stored.last_message_at, incoming.last_message_at)
         // The store keeps the line when the listed message has none of its own (a call, a
         // departure, a rename); its newer time still counts above.
@@ -1183,7 +1195,8 @@ fn remember_listed_mris(updates: &Value) {
 }
 
 /// Parses members from `GET /api/chatsvc/consumer/v1/threads/{id}`, accepting `8:live:…`,
-/// legacy Skype `8:<handle>`, and `8:orgid:…` MRIs.
+/// legacy Skype `8:<handle>`, and `8:orgid:…` MRIs. Bots (`28:…`) keep their
+/// prefix, which is how the rest tells them apart from people.
 fn personal_thread_members(thread: &Value) -> Vec<NativeMember> {
     thread
         .get("members")
@@ -1195,14 +1208,17 @@ fn personal_thread_members(thread: &Value) -> Vec<NativeMember> {
                 .get("id")
                 .or_else(|| member.get("mri"))
                 .and_then(Value::as_str)?;
-            if !mri.starts_with("8:") {
+            let user_id = if store::is_bot_id(mri) {
+                mri
+            } else if mri.starts_with("8:") {
+                chatsvc::personal::remember_mri(mri);
+                chatsvc::graph_events::user_id(mri)
+            } else {
                 return None;
-            }
-            let user_id = chatsvc::graph_events::user_id(mri);
+            };
             if user_id.is_empty() {
                 return None;
             }
-            chatsvc::personal::remember_mri(mri);
             Some(NativeMember {
                 user_id: user_id.to_owned(),
                 owner: member
@@ -1270,6 +1286,9 @@ fn merge_chats(
     for incoming in chatsvc_chats {
         match by_id.get_mut(&incoming.id) {
             Some(existing) => {
+                if existing.bots.is_empty() && !incoming.bots.is_empty() {
+                    existing.bots = incoming.bots;
+                }
                 if existing.members.is_empty() && !incoming.members.is_empty() {
                     existing.members = incoming.members;
                     if existing.member_summary.is_empty() {
@@ -1343,6 +1362,67 @@ fn set_chats_to_read(store: &Store, chat_ids: &HashSet<String>) {
     }
 }
 
+/// Shorter syncs say nothing.
+const PROGRESS_AFTER: Duration = Duration::from_secs(1);
+
+/// Tells the chat list how far a longer sync is. Dropping it ends the display, so a sync that
+/// fails or is stopped leaves nothing behind.
+struct ProgressReport {
+    events: EventSender,
+    started: Instant,
+    progress: SyncProgress,
+    shown: bool,
+}
+
+impl ProgressReport {
+    fn new(events: EventSender, total: usize) -> Self {
+        ProgressReport {
+            events,
+            started: Instant::now(),
+            progress: SyncProgress { done: 0, total },
+            shown: false,
+        }
+    }
+
+    fn read_one(&mut self) {
+        self.progress.done += 1;
+        if self.started.elapsed() >= PROGRESS_AFTER {
+            self.show();
+        }
+    }
+
+    fn show(&mut self) {
+        if self.progress.total > 1 {
+            self.shown = true;
+            let _ = self
+                .events
+                .send(BackendEvent::SyncProgress(Some(self.progress)));
+        }
+    }
+
+    /// Waits for the next chat. A slow one must not keep the progress away.
+    async fn during<T>(&mut self, next: impl Future<Output = T>) -> T {
+        let mut next = std::pin::pin!(next);
+        if !self.shown {
+            let left = PROGRESS_AFTER.saturating_sub(self.started.elapsed());
+            tokio::select! {
+                biased;
+                answer = &mut next => return answer,
+                () = tokio::time::sleep(left) => self.show(),
+            }
+        }
+        next.await
+    }
+}
+
+impl Drop for ProgressReport {
+    fn drop(&mut self) {
+        if self.shown {
+            let _ = self.events.send(BackendEvent::SyncProgress(None));
+        }
+    }
+}
+
 /// Fetches and stores messages for the chats named by `refresh`. Returns the chats that were read,
 /// and those the server refuses for good.
 async fn fetch_changed_messages(
@@ -1359,12 +1439,14 @@ async fn fetch_changed_messages(
         .filter(|chat| refresh.contains(&chat.id))
         .collect();
     wanted.sort_by_key(|chat| std::cmp::Reverse(chat.last_message_at));
-    let wanted = wanted.into_iter().map(|chat| chat.id.clone()).collect();
+    let wanted: Vec<String> = wanted.into_iter().map(|chat| chat.id.clone()).collect();
+    let mut progress = ProgressReport::new(events.clone(), wanted.len());
     let mut answers = std::pin::pin!(on_lanes(lanes, wanted, async |lane, chat_id: String| {
         let page = fetch_messages_page(lane, &chat_id, None).await;
         (chat_id, page)
     }));
-    while let Some((chat_id, answer)) = answers.next().await {
+    while let Some((chat_id, answer)) = progress.during(answers.next()).await {
+        progress.read_one();
         let page = match answer {
             Ok(page) => page,
             Err(error) => {
@@ -2018,7 +2100,7 @@ fn name_hints_from_updates(updates: &Value) -> HashMap<String, String> {
                 .get("mri")
                 .or_else(|| user.get("id"))
                 .and_then(Value::as_str)
-                .map(mri_user_id)
+                .map(member_id)
                 .filter(|id| !id.is_empty())
             else {
                 continue;
@@ -2039,7 +2121,7 @@ fn name_hints_from_updates(updates: &Value) -> HashMap<String, String> {
             let Some(from) = chat
                 .pointer("/lastMessage/from")
                 .and_then(Value::as_str)
-                .map(mri_user_id)
+                .map(member_id)
                 .filter(|id| !id.is_empty())
             else {
                 continue;
@@ -2058,6 +2140,16 @@ fn name_hints_from_updates(updates: &Value) -> HashMap<String, String> {
     names
 }
 
+/// The id a member of a chat has: a bot keeps its `28:`.
+fn member_id(mri_or_url: &str) -> String {
+    let mri = mri_or_url.rsplit('/').next().unwrap_or(mri_or_url);
+    if store::is_bot_id(mri) {
+        mri.to_owned()
+    } else {
+        mri_user_id(mri)
+    }
+}
+
 fn mri_user_id(mri_or_url: &str) -> String {
     let mri = mri_or_url.rsplit('/').next().unwrap_or(mri_or_url);
     chatsvc::graph_events::user_id(mri).to_owned()
@@ -2072,9 +2164,9 @@ fn enrich_titles_from_messages(store: &Store, my_user_id: &str) -> bool {
     let mut wanted: Vec<String> = chats
         .iter()
         .flat_map(|chat| {
-            chat.members
-                .iter()
-                .filter_map(|member| member.user_id.clone())
+            (chat.members.iter().chain(&chat.bots))
+                .filter_map(|member| member.user_id.as_deref())
+                .flat_map(|id| [id.to_owned(), mri_user_id(id)])
         })
         .collect();
     wanted.sort();
@@ -2083,14 +2175,14 @@ fn enrich_titles_from_messages(store: &Store, my_user_id: &str) -> bool {
     let mut updated = Vec::new();
     for mut chat in chats {
         let mut members_changed = false;
-        for member in &mut chat.members {
+        for member in chat.members.iter_mut().chain(&mut chat.bots) {
             let Some(id) = member.user_id.as_deref() else {
                 continue;
             };
             if !is_placeholder_name(&member.display_name) {
                 continue;
             }
-            if let Some(name) = names.get(id) {
+            if let Some(name) = names.get(id).or_else(|| names.get(&mri_user_id(id))) {
                 member.display_name = name.clone();
                 members_changed = true;
             }
@@ -2264,7 +2356,9 @@ fn folder_record(folder: &Folder) -> FolderRecord {
         kind: kind.to_owned(),
         expanded: folder.expanded,
         sort_type: folder.sort_type.clone(),
+        unread_only: folder.unread_only,
         conversation_ids: folder.conversation_ids.clone(),
+        emoji: folder.emoji.clone(),
     }
 }
 
@@ -2490,6 +2584,47 @@ mod tests {
             chatsvc::personal::mri_for_user_id("listed.skype.name"),
             "8:listed.skype.name"
         );
+    }
+
+    #[test]
+    fn only_a_longer_sync_shows_its_progress_and_it_always_ends() {
+        let shown = |started: Duration, total: usize| {
+            let (events, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+            let mut report = ProgressReport::new(events, total);
+            report.started = Instant::now() - started;
+            report.read_one();
+            drop(report);
+            std::iter::from_fn(|| receiver.try_recv().ok())
+                .map(|event| match event {
+                    BackendEvent::SyncProgress(progress) => {
+                        progress.map(|progress| (progress.done, progress.total))
+                    }
+                    _ => panic!("another event"),
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(shown(Duration::ZERO, 8), []);
+        assert_eq!(shown(PROGRESS_AFTER, 1), []);
+        assert_eq!(shown(PROGRESS_AFTER, 8), [Some((1, 8)), None]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_chat_does_not_keep_the_progress_away() {
+        let (events, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let mut report = ProgressReport::new(events, 8);
+        report.started = Instant::now() - PROGRESS_AFTER;
+        report
+            .during(tokio::time::sleep(Duration::from_millis(5)))
+            .await;
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(BackendEvent::SyncProgress(Some(SyncProgress {
+                done: 0,
+                total: 8
+            })))
+        ));
+        report.during(std::future::ready(())).await;
+        assert!(receiver.try_recv().is_err());
     }
 
     #[tokio::test]
@@ -2996,16 +3131,51 @@ mod tests {
             "members": [
                 {"id": "8:legacy_handle", "role": "Admin", "friendlyName": "Legacy Me"},
                 {"id": "8:live:.cid.abcd1234", "role": "User", "friendlyName": "Ada Peer"},
-                {"id": "28:bot-id", "role": "User"}
+                {"id": "28:bot-id", "role": "User", "friendlyName": "Helper"}
             ]
         });
         let members = personal_thread_members(&thread);
-        assert_eq!(members.len(), 2);
+        assert_eq!(members.len(), 3);
         assert_eq!(members[0].user_id, "legacy_handle");
         assert!(members[0].owner);
         assert_eq!(members[0].name.as_deref(), Some("Legacy Me"));
         assert_eq!(members[1].user_id, ".cid.abcd1234");
         assert_eq!(members[1].name.as_deref(), Some("Ada Peer"));
+        assert_eq!(members[2].user_id, "28:bot-id");
+        assert!(members[2].is_bot());
+        assert_eq!(members[2].name.as_deref(), Some("Helper"));
+    }
+
+    #[test]
+    fn a_bot_gets_its_name_from_the_latest_message() {
+        let hints = name_hints_from_updates(&json!({
+            "users": [{"mri": "8:live:ann", "displayName": "Ann"}],
+            "chats": [{"lastMessage": {
+                "from": "https://x.example/v1/users/ME/contacts/28:helper",
+                "imDisplayName": "Helper",
+            }}],
+        }));
+        assert_eq!(hints.get("28:helper").map(String::as_str), Some("Helper"));
+        assert!(hints.values().any(|name| name == "Ann"));
+    }
+
+    #[test]
+    fn a_bot_only_change_counts_as_changed() {
+        let stored = ChatRecord {
+            id: "19:g@thread.v2".to_owned(),
+            kind: "group".to_owned(),
+            ..ChatRecord::default()
+        };
+        assert!(!chat_changed(Some(&stored), &stored.clone()));
+        let with_bot = ChatRecord {
+            bots: vec![MemberRecord {
+                user_id: Some("28:helper".to_owned()),
+                display_name: "Helper".to_owned(),
+            }],
+            ..stored.clone()
+        };
+        assert!(chat_changed(Some(&stored), &with_bot));
+        assert!(chat_changed(Some(&with_bot), &stored));
     }
 
     #[test]
@@ -3076,6 +3246,8 @@ mod tests {
                     expanded: true,
                     conversation_ids: vec!["19:fav-a@thread.v2".into(), "48:notes".into()],
                     sort_type: Some("MostRecent".into()),
+                    unread_only: false,
+                    emoji: None,
                 },
                 Folder {
                     id: "custom".into(),
@@ -3084,6 +3256,8 @@ mod tests {
                     expanded: false,
                     conversation_ids: vec!["19:proj-a@thread.v2".into()],
                     sort_type: None,
+                    unread_only: false,
+                    emoji: None,
                 },
                 Folder {
                     id: "recent".into(),
@@ -3092,6 +3266,8 @@ mod tests {
                     expanded: true,
                     conversation_ids: Vec::new(),
                     sort_type: None,
+                    unread_only: false,
+                    emoji: None,
                 },
             ],
         };

@@ -131,6 +131,42 @@ pub fn minute_at(y: f32, hour_height: f32, step: i64) -> i64 {
     (minute.div_euclid(step) * step).clamp(0, MINUTES_PER_DAY - step)
 }
 
+/// Where a dragged meeting lands: on the day under the pointer, whole grid steps of vertical travel
+/// away from `origin` (a meeting off the grid keeps its offset) and never past midnight. `None`
+/// without a day under the pointer.
+pub fn drop_slot(
+    column: Option<NaiveDate>,
+    origin: i64,
+    duration: i64,
+    travel: f32,
+    hour_height: f32,
+    step: i64,
+) -> Option<(NaiveDate, i64)> {
+    let step = step.max(1);
+    let steps = whole_steps(travel, hour_height, step);
+    let earliest = -(origin / step);
+    let latest = ((MINUTES_PER_DAY - 1 - duration - origin) / step).max(0);
+    Some((column?, origin + steps.clamp(earliest, latest) * step))
+}
+
+/// Steps like `drop_slot`; at least one step long and never past midnight.
+pub fn resized_duration(
+    origin: i64,
+    duration: i64,
+    travel: f32,
+    hour_height: f32,
+    step: i64,
+) -> i64 {
+    let step = step.max(1);
+    let earliest = -((duration - step).max(0) / step);
+    let latest = ((MINUTES_PER_DAY - 1 - duration - origin) / step).max(0);
+    duration + whole_steps(travel, hour_height, step).clamp(earliest, latest) * step
+}
+
+fn whole_steps(travel: f32, hour_height: f32, step: i64) -> i64 {
+    (travel / hour_height * 60. / step as f32).round() as i64
+}
+
 /// Both grid steps and everything between them, whichever way the pointer moved.
 fn span_between(anchor: i64, current: i64, step: i64) -> (i64, i64) {
     let step = step.max(1);
@@ -306,6 +342,53 @@ mod tests {
         let late = SlotSelection::starting_at(day(), 23 * 60 + 45, 30);
         assert_eq!(late.end_minute, MINUTES_PER_DAY);
         assert_eq!(late.form_times(chrono::Utc).end, time(23, 59));
+    }
+
+    #[test]
+    fn a_dragged_meeting_moves_by_whole_steps_of_pointer_travel() {
+        let next = day().succ_opt().unwrap();
+        let at = |hours: f32| hours * HOUR;
+        // column, origin, duration, travel, expected; half-hour steps.
+        let cases = [
+            // A meeting off the grid keeps its offset.
+            (Some(day()), 615, 30, at(0.5), Some((day(), 645))),
+            (Some(day()), 615, 30, at(-1.), Some((day(), 555))),
+            // A jiggle across a step line does not move it.
+            (Some(day()), 600, 30, 5., Some((day(), 600))),
+            (Some(day()), 600, 30, -5., Some((day(), 600))),
+            (Some(day()), 1380, 30, at(3.), Some((day(), 1380))),
+            (Some(day()), 1335, 30, at(3.), Some((day(), 1395))),
+            (Some(day()), 45, 30, at(-3.), Some((day(), 15))),
+            (Some(next), 615, 30, 3., Some((next, 615))),
+            (None, 615, 30, at(1.), None),
+        ];
+        for (column, origin, duration, travel, expected) in cases {
+            let landed = drop_slot(column, origin, duration, travel, HOUR, 30);
+            assert_eq!(landed, expected, "{origin} + {travel}px");
+        }
+    }
+
+    #[test]
+    fn a_dragged_end_stays_between_one_step_and_midnight() {
+        let at = |hours: f32| hours * HOUR;
+        // origin, duration, travel, expected; half-hour steps.
+        let cases = [
+            (600, 60, at(1.), 120),
+            (600, 60, 5., 60),
+            // A meeting off the grid keeps its offset.
+            (600, 45, at(0.5), 75),
+            (600, 60, at(-3.), 30),
+            (600, 45, at(-3.), 45),
+            // Shorter than a step: it can grow, not shrink.
+            (600, 15, at(-1.), 15),
+            (1320, 60, at(3.), 90),
+            (1410, 0, 0., 0),
+            (600, 0, 5., 0),
+        ];
+        for (origin, duration, travel, expected) in cases {
+            let length = resized_duration(origin, duration, travel, HOUR, 30);
+            assert_eq!(length, expected, "{origin} + {duration} + {travel}px");
+        }
     }
 
     #[test]

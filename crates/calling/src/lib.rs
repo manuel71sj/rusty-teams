@@ -14,6 +14,9 @@ pub mod camera_default;
 pub(crate) mod camera_dshow;
 #[cfg(windows)]
 mod camera_dshow_windows;
+pub(crate) mod camera_pipewire;
+#[cfg(target_os = "linux")]
+mod camera_pipewire_linux;
 pub mod candidates;
 pub mod captions;
 pub mod capture;
@@ -56,6 +59,7 @@ pub use mic_windows::probe_effects;
 pub mod gain_stage;
 pub mod meeting;
 pub mod meeting_options;
+pub mod meeting_timer;
 pub mod mic_chain;
 pub mod mic_effects;
 pub mod mic_processing;
@@ -78,6 +82,7 @@ pub mod screen;
 pub mod sdp;
 pub mod segmentation;
 pub mod send_control;
+mod share_app;
 pub mod signaling;
 pub mod software_audio;
 pub mod sound_capture;
@@ -86,6 +91,7 @@ pub mod state;
 pub mod timeline;
 pub mod transfer;
 pub mod trouter_events;
+mod urgent;
 #[cfg(target_os = "linux")]
 pub mod vaapi_probe;
 pub mod video_frame;
@@ -95,7 +101,10 @@ pub mod video_quality;
 pub mod video_receive;
 pub mod video_send;
 pub mod voice_bands;
+mod voice_file;
 pub mod voice_high_pass;
+mod voice_meter;
+pub mod voice_recording;
 pub mod wav_dump;
 #[cfg(target_os = "linux")]
 pub mod wayland_dmabuf;
@@ -120,7 +129,11 @@ pub use error::{Error, Result};
 pub use health::{CallHealth, HealthSample, Limitation, NetworkLevel, TransportDetails};
 pub use hold::HoldState;
 pub use level::SpeakingDetector;
-pub use meeting_options::{MeetingOptions, OptionWrite};
+pub use meeting_options::{MeetingOptions, OptionPicks, OptionWrite};
+pub use meeting_timer::{
+    DEFAULT_TIMER_DURATION_MS, MAX_TIMER_DURATION_MS, MIN_TIMER_DURATION_MS, MeetingTimerAction,
+    MeetingTimerState, TimerStatus, TimerTone, format_countdown, now_epoch_ms,
+};
 pub use mic_processing::{ApmConfig, MicSettings, NoiseMode};
 pub use mute::MuteCommand;
 pub use organizer::{MeetingCapability, Modality, RecorderOption, modality_allowed};
@@ -131,11 +144,14 @@ pub use renegotiation::MediaPath;
 pub use ring::{RING_TIMEOUT, RingEnd, RingSignal, RingState};
 pub use roster::{AttendeeLimits, MeetingRole, PublishedState, RaisedHand, RosterEntry, Spotlight};
 pub use screen::{ShareKind, SharePicker, ShareSource};
+pub use share_app::ShareApp;
 pub use signaling::{Callee, MeetingTarget};
 pub use sound_capture::LoopbackKind;
 pub use state::{CallSignal, CallState, EndReason};
 pub use transfer::Replacement;
-pub use video_frame::{VideoHub, VideoKey, VideoPicture};
+pub use video_frame::{
+    VideoHub, VideoKey, VideoPicture, VideoPixelFormat, VideoSurface, YuvPicture,
+};
 pub use video_layout::{TileDetail, VideoWant};
 pub use video_quality::VideoQuality;
 pub use video_send::VideoMode;

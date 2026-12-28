@@ -103,6 +103,38 @@ async fn first_image_upload_only_targets_the_provisioned_one_on_one() {
 }
 
 #[tokio::test]
+async fn a_reply_in_a_chat_thread_goes_to_the_thread() {
+    let fake = Arc::new(Fake::default());
+    let engine = chat_engine(&fake, small_pages()).await;
+    let sent = engine
+        .send_message(CHAT, "yes", Some("1700"))
+        .await
+        .unwrap();
+    assert_eq!(sent.reply_to_id.as_deref(), Some("1700"));
+    assert_eq!(sent.conversation_id, CHAT);
+    let posts = fake.chatsvc_posts.lock().unwrap();
+    assert_eq!(posts[0].0, format!("{CHAT};messageid=1700"));
+}
+
+#[tokio::test]
+async fn a_first_voice_message_makes_the_chat_before_the_upload() {
+    let fake = Arc::new(Fake::default());
+    let engine = engine_with(&fake, small_pages());
+    let old = engine.create_one_on_one("user-ada").await.unwrap();
+    let new = format!("19:{ME}_user-ada@unq.gbl.spaces");
+    *fake.created_one_on_one_id.lock().unwrap() = Some(new.clone());
+    let sent = engine.send_voice_note(&old, &[1, 2], 4).await.unwrap();
+    assert_eq!(sent.conversation_id, new);
+    assert!(fake.calls().ends_with(&[
+        format!("ams voice {new} voice_message.m4a 2"),
+        format!("chatsvc post {new}"),
+    ]));
+    let cards = fake.chatsvc_posts.lock().unwrap()[0].3["cards"].clone();
+    assert!(cards.as_str().unwrap().contains("PT4S"), "{cards}");
+    assert_eq!(engine.open_conversation(&new).unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn unknown_one_on_one_sends_and_caches_under_the_canonical_id() {
     let old = format!("19:{ME}_user-ada@unq.gbl.spaces");
     let new = format!("19:user-ada_{ME}@unq.gbl.spaces");
@@ -306,7 +338,7 @@ async fn send_message_converts_markdown_and_caches_the_answer() {
         .unwrap();
     assert_eq!(
         fake.chatsvc_posts.lock().unwrap()[0].1,
-        "hi <b>there</b> &lt;x&gt;"
+        "<p>hi <b>there</b> &lt;x&gt;</p>"
     );
     assert_eq!(record.message_id, "1727203440000");
     assert_eq!(engine.store().message_count(CHAT).unwrap(), 4);
@@ -485,6 +517,26 @@ async fn refresh_message_upserts_an_edit_older_than_the_newest_cached() {
     assert!(engine.refresh_message(CHAT, "m0999").await.is_err());
 }
 #[tokio::test]
+async fn missing_messages_are_loaded_or_named_as_an_error() {
+    let fake = Arc::new(Fake::default());
+    let engine = chat_engine(&fake, small_pages()).await;
+    fake.set_chat_messages(vec![message(1, 1, "<p>question</p>")]);
+    let wanted = ["m0001".to_owned()];
+    engine.load_missing_messages(CHAT, &wanted).await.unwrap();
+    let store = engine.store();
+    assert!(
+        store
+            .messages_by_id(CHAT, &wanted)
+            .unwrap()
+            .contains_key("m0001")
+    );
+    fake.set_chat_messages(Vec::new());
+    engine.load_missing_messages(CHAT, &wanted).await.unwrap();
+    let unknown = ["m0999".to_owned()];
+    assert!(engine.load_missing_messages(CHAT, &unknown).await.is_err());
+}
+
+#[tokio::test]
 async fn refresh_message_marks_a_message_it_stores_first_as_late() {
     let fake = Arc::new(Fake::default());
     fake.set_chat_messages(numbered(3));
@@ -563,37 +615,27 @@ async fn fetch_until_cached_gives_up_after_the_last_delay() {
 async fn send_typing_addresses_chats_channels_and_threads() {
     let chat_fake = Arc::new(Fake::default());
     let chat_engine = chat_engine(&chat_fake, small_pages()).await;
-    chat_engine.send_typing(CHAT, None, true).await.unwrap();
-    chat_engine.send_typing(CHAT, None, false).await.unwrap();
+    chat_engine.send_typing(CHAT, None).await.unwrap();
     assert!(
         chat_engine
-            .send_typing("19:unknown@thread.v2", None, true)
+            .send_typing("19:unknown@thread.v2", None)
             .await
             .is_err()
     );
-    assert_eq!(
-        chat_fake.calls(),
-        [
-            format!("typing {CHAT} true"),
-            format!("typing {CHAT} false")
-        ]
-    );
+    assert_eq!(chat_fake.calls(), [format!("typing {CHAT}")]);
 
     let channel_fake = Arc::new(Fake::default());
     let channel_engine = channel_engine(&channel_fake).await;
+    channel_engine.send_typing(CHANNEL, None).await.unwrap();
     channel_engine
-        .send_typing(CHANNEL, None, true)
-        .await
-        .unwrap();
-    channel_engine
-        .send_typing(CHANNEL, Some("m0042"), true)
+        .send_typing(CHANNEL, Some("m0042"))
         .await
         .unwrap();
     assert_eq!(
         channel_fake.calls(),
         [
-            format!("typing {CHANNEL} true"),
-            format!("typing {CHANNEL};messageid=m0042 true"),
+            format!("typing {CHANNEL}"),
+            format!("typing {CHANNEL};messageid=m0042"),
         ]
     );
 }
@@ -620,7 +662,7 @@ async fn chat_actions_call_the_remote_with_the_right_ids() {
     assert!(calls[0].starts_with(&format!("read horizon {CHAT} ")));
     assert!(calls.contains(&"set_reaction m0001 like".to_owned()));
     assert!(calls.contains(&"unset_reaction m0001 like".to_owned()));
-    assert!(calls.contains(&"edit m0002 new <b>text</b>".to_owned()));
+    assert!(calls.contains(&"edit m0002 <p>new <b>text</b></p>".to_owned()));
     assert!(calls.contains(&format!("soft_delete {ME} m0003")));
     assert!(calls.contains(&format!("undo_soft_delete {ME} m0003")));
     assert!(!engine.sidebar().unwrap().chats[0].unread);
@@ -688,7 +730,7 @@ async fn editing_a_reply_keeps_its_reference_before_and_after_sync() {
         assert_eq!(html.matches("<blockquote").count(), 1);
         assert!(html.contains(r#"itemprop="preview">n1</p>"#));
         assert!(!html.contains("<attachment"));
-        assert!(html.ends_with("changed"));
+        assert!(html.ends_with("<p>changed</p>"));
         let quoted: serde_json::Value = serde_json::from_str(&quoted.unwrap()).unwrap();
         assert_eq!(quoted[0]["messageId"], "m0001");
         assert_eq!(quoted[0]["sender"], "8:orgid:user-ada");
@@ -725,6 +767,33 @@ async fn chat_reply_quotes_and_channel_reply_uses_the_thread_root() {
     );
     assert!(engine.reply_to("unknown", "m1", "x").await.is_err());
 }
+#[tokio::test]
+async fn one_message_quotes_several_others_in_order() {
+    let fake = Arc::new(Fake::default());
+    fake.set_chat_messages(numbered(3));
+    let engine = chat_engine(&fake, small_pages()).await;
+    engine.fetch_newer(CHAT).await.unwrap();
+    engine
+        .reply_in_thread_with_extras(
+            CHAT,
+            &["m0002", "m0001"],
+            None,
+            "<p>both</p>",
+            &[],
+            &MessageExtras::default(),
+        )
+        .await
+        .unwrap();
+    let (_, html, _, properties) = fake.chatsvc_posts.lock().unwrap()[0].clone();
+    assert_eq!(html.matches("<blockquote").count(), 2);
+    assert!(html.find("m0002") < html.find("m0001"));
+    assert!(html.ends_with("</blockquote><p>both</p>"));
+    let quoted: serde_json::Value =
+        serde_json::from_str(properties["qtdMsgs"].as_str().unwrap()).unwrap();
+    assert_eq!(quoted[0]["messageId"], "m0002");
+    assert_eq!(quoted[1]["messageId"], "m0001");
+}
+
 #[tokio::test]
 async fn can_edit_and_delete_need_an_own_live_chat_message() {
     let fake = Arc::new(Fake::default());
@@ -775,8 +844,10 @@ async fn channel_posts_and_replies_can_be_reacted_edited_and_deleted() {
     let calls = fake.calls();
     assert!(calls.contains(&"set_reaction channel:-:m0030 like".to_owned()));
     assert!(calls.contains(&format!("unset_reaction channel:m0030:{reply_id} like")));
-    assert!(calls.contains(&format!("edit channel:m0030:{reply_id} new <b>text</b>")));
-    assert!(calls.contains(&"edit channel:-:m0030 root".to_owned()));
+    assert!(calls.contains(&format!(
+        "edit channel:m0030:{reply_id} <p>new <b>text</b></p>"
+    )));
+    assert!(calls.contains(&"edit channel:-:m0030 <p>root</p>".to_owned()));
     assert!(calls.contains(&format!("soft_delete {ME} channel:m0030:{reply_id}")));
     assert!(calls.contains(&format!("soft_delete {ME} channel:-:m0030")));
     assert!(engine.set_reaction("unknown", "m1", "like").await.is_err());
@@ -860,7 +931,7 @@ async fn chat_mentions_become_at_tags_and_a_mentions_array() {
         .unwrap();
     let posts = fake.chatsvc_posts.lock().unwrap().clone();
     assert!(posts[0].1.contains("Ada Example</span>"), "{}", posts[0].1);
-    assert!(posts[0].1.ends_with(" &amp; co"), "{}", posts[0].1);
+    assert!(posts[0].1.ends_with(" &amp; co</p>"), "{}", posts[0].1);
     let mentions: serde_json::Value =
         serde_json::from_str(posts[0].3["mentions"].as_str().unwrap()).unwrap();
     assert_eq!(mentions.as_array().unwrap().len(), 1);
@@ -1524,6 +1595,7 @@ fn confirm_team_thread(engine: &SyncEngine<Handle>) {
     engine
         .store()
         .replace_team_layout(&[store::TeamLayoutRecord {
+            copy_blocked: false,
             team_id: "team-1".into(),
             hidden: false,
             rights: Default::default(),
@@ -1617,6 +1689,33 @@ async fn channel_mentions_use_team_cards_and_the_exact_thread_when_graph_needs_l
         ["full roster private"]
     );
     assert!(!calls.iter().any(|call| call.starts_with("search ")));
+}
+
+#[tokio::test]
+async fn channel_mentions_offer_the_bots_of_the_team() {
+    let fake = Arc::new(Fake::default());
+    *fake.apps.lock().unwrap() = vec![
+        chat_app("app-wiki", "Wiki helper", &["bot-1"]),
+        chat_app("app-tab", "Wiki tab", &[]),
+    ];
+    let engine = channel_engine(&fake).await;
+    confirm_team_thread(&engine);
+    let found = engine
+        .mention_candidates(CHANNEL, "@wiki", 8)
+        .await
+        .unwrap();
+    let bots: Vec<_> = found
+        .iter()
+        .filter(|found| matches!(found, MentionCandidate::Bot { .. }))
+        .collect();
+    let [bot] = bots.as_slice() else {
+        panic!("one bot: {found:?}");
+    };
+    assert_eq!(bot.display_name(), "Wiki helper");
+    assert!(matches!(
+        &bot.to_mention().target,
+        graph::MentionTarget::Bot { bot_id, app_id: Some(app) } if bot_id == "bot-1" && app == "app-wiki"
+    ));
 }
 
 #[tokio::test]
@@ -2018,7 +2117,7 @@ async fn schedule_message_recovers_unknown_and_missing_one_on_ones() {
             *fake.next_schedule_error.lock().unwrap() = Some(missing_thread());
         }
         let draft = engine
-            .schedule_message(&old, None, "later", send_at)
+            .schedule_message(&old, None, "later", &[], send_at)
             .await
             .unwrap();
         assert_eq!(draft.inner_thread_id, new);
@@ -2041,16 +2140,16 @@ async fn schedule_message_resolves_the_inner_thread_id() {
     let send_at = base() + Duration::days(1);
 
     let draft = engine
-        .schedule_message(CHAT, None, "<p>a</p>", send_at)
+        .schedule_message(CHAT, None, "<p>a</p>", &[], send_at)
         .await
         .unwrap();
     assert_eq!(draft.id, "d1");
     engine
-        .schedule_message(CHANNEL, None, "<p>b</p>", send_at)
+        .schedule_message(CHANNEL, None, "<p>b</p>", &[], send_at)
         .await
         .unwrap();
     engine
-        .schedule_message(CHANNEL, Some("m0030"), "<p>c</p>", send_at)
+        .schedule_message(CHANNEL, Some("m0030"), "<p>c</p>", &[], send_at)
         .await
         .unwrap();
 
@@ -2060,8 +2159,87 @@ async fn schedule_message_resolves_the_inner_thread_id() {
         thread_ids,
         [CHAT, CHANNEL, "19:channel@thread.tacv2;messageid=m0030"]
     );
-    assert_eq!(created[0].3, "Me Myself");
+    assert_eq!(created[0].4, "Me Myself");
 }
+
+#[tokio::test]
+async fn schedule_message_writes_mentions_to_draft_properties() {
+    let fake = Arc::new(Fake::default());
+    let engine = chat_engine(&fake, small_pages()).await;
+    let send_at = base() + Duration::days(1);
+    let mentions = [teams_core::MentionInput::user("ada", "Ada")];
+
+    let draft = engine
+        .schedule_message(CHAT, None, "<p>hi @Ada</p>", &mentions, send_at)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        draft.html,
+        r#"<p>hi <span itemscope="" itemtype="http://schema.skype.com/Mention" itemid="0">Ada</span></p>"#
+    );
+    let stored_mentions: serde_json::Value =
+        serde_json::from_str(draft.properties["mentions"].as_str().unwrap()).unwrap();
+    assert_eq!(stored_mentions[0]["mri"], "8:orgid:ada");
+    assert_eq!(stored_mentions[0]["mentionType"], "person");
+    assert_eq!(stored_mentions[0]["displayName"], "Ada");
+
+    assert!(matches!(
+        engine
+            .schedule_message(
+                CHAT,
+                None,
+                "<p>hi @General</p>",
+                &[teams_core::MentionInput::channel(CHANNEL, "General")],
+                send_at,
+            )
+            .await,
+        Err(Error::Unsupported(_))
+    ));
+}
+#[tokio::test]
+async fn a_scheduled_post_sent_at_once_gets_the_team_and_tag_ids_of_graph_back() {
+    use base64::Engine as _;
+    let fake = Arc::new(Fake::default());
+    let engine = channel_engine(&fake).await;
+    let team = engine.store().channel(CHANNEL).unwrap().unwrap().team_id;
+    let target = |target| {
+        let mut mention = teams_core::MentionInput::user("ada", "x");
+        mention.target = target;
+        mention
+    };
+    let graph_tag =
+        base64::engine::general_purpose::STANDARD.encode(format!("tenant-1##{team}##tag-1"));
+    let restored = engine
+        .with_graph_ids(
+            CHANNEL,
+            &[
+                target(MentionTarget::Team {
+                    team_id: "19:general@thread.tacv2".to_owned(),
+                }),
+                target(MentionTarget::Tag {
+                    tag_id: "tag-1".to_owned(),
+                }),
+                target(MentionTarget::Tag {
+                    tag_id: graph_tag.clone(),
+                }),
+            ],
+        )
+        .await
+        .unwrap();
+    let targets: Vec<_> = restored.into_iter().map(|mention| mention.target).collect();
+    assert_eq!(
+        targets,
+        [
+            MentionTarget::Team { team_id: team },
+            MentionTarget::Tag {
+                tag_id: graph_tag.clone()
+            },
+            MentionTarget::Tag { tag_id: graph_tag },
+        ]
+    );
+}
+
 #[tokio::test]
 async fn schedule_message_rejects_notes_and_chat_threads() {
     let fake = Arc::new(Fake::default());
@@ -2069,18 +2247,161 @@ async fn schedule_message_rejects_notes_and_chat_threads() {
     let send_at = base();
     assert!(matches!(
         engine
-            .schedule_message(teams_core::NOTES_CHAT_ID, None, "<p>a</p>", send_at)
+            .schedule_message(teams_core::NOTES_CHAT_ID, None, "<p>a</p>", &[], send_at)
             .await,
         Err(Error::Unsupported(_))
     ));
     assert!(matches!(
         engine
-            .schedule_message(CHAT, Some("m1"), "<p>a</p>", send_at)
+            .schedule_message(CHAT, Some("m1"), "<p>a</p>", &[], send_at)
             .await,
         Err(Error::Unsupported(_))
     ));
     assert!(fake.scheduled.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn schedule_message_writes_quoted_replies_to_draft_properties_and_preserves_on_update() {
+    let fake = Arc::new(Fake::default());
+    let engine = chat_engine(&fake, small_pages()).await;
+    fake.set_chat_messages(vec![message(1, 1, "<p>original question</p>")]);
+    engine.fetch_newer(CHAT).await.unwrap();
+
+    let send_at = base();
+    let (draft, recovered) = engine
+        .schedule_message_with_extras(
+            CHAT,
+            None,
+            "<p>scheduled answer</p>",
+            &[],
+            teams_core::ScheduledExtras {
+                quoted_ids: &["m0001".to_owned()],
+                ..Default::default()
+            },
+            send_at,
+        )
+        .await
+        .unwrap();
+    assert!(recovered.is_none());
+    assert!(draft.html.contains("http://schema.skype.com/Reply"));
+    assert!(draft.html.contains("original question"));
+    assert!(draft.html.contains("scheduled answer"));
+    let qtd_msgs: Vec<serde_json::Value> =
+        serde_json::from_str(draft.properties["qtdMsgs"].as_str().unwrap()).unwrap();
+    assert_eq!(qtd_msgs.len(), 1);
+    assert_eq!(qtd_msgs[0]["messageId"], "m0001");
+
+    let updated = engine
+        .update_scheduled_with_quotes(&draft, "<p>edited answer</p>", &[], &["m0001".to_owned()])
+        .await
+        .unwrap();
+    assert!(updated.html.contains("http://schema.skype.com/Reply"));
+    assert!(updated.html.contains("edited answer"));
+    let updated_qtd: Vec<serde_json::Value> =
+        serde_json::from_str(updated.properties["qtdMsgs"].as_str().unwrap()).unwrap();
+    assert_eq!(updated_qtd[0]["messageId"], "m0001");
+
+    // Written on another device, about a message this app never loaded.
+    let mut elsewhere = draft.clone();
+    elsewhere.html = draft.html.replace("m0001", "m0999");
+    let updated = engine
+        .update_scheduled_with_quotes(&elsewhere, "<p>new</p>", &[], &["m0999".to_owned()])
+        .await
+        .unwrap();
+    assert!(
+        updated.html.contains("original question"),
+        "{}",
+        updated.html
+    );
+    assert!(
+        updated.properties["qtdMsgs"]
+            .as_str()
+            .unwrap()
+            .contains("m0999")
+    );
+}
+
+#[tokio::test]
+async fn schedule_message_writes_files_to_draft_properties_and_preserves_on_update() {
+    let fake = Arc::new(Fake::default());
+    let engine = chat_engine(&fake, small_pages()).await;
+    let file = teams_core::FileReference {
+        attachment_id: "f1".to_owned(),
+        content_url: "https://contoso.sharepoint.com/plan.docx".to_owned(),
+        name: "plan.docx".to_owned(),
+    };
+
+    let (draft, recovered) = engine
+        .schedule_message_with_extras(
+            CHAT,
+            None,
+            "<p>see attached</p>",
+            &[],
+            teams_core::ScheduledExtras {
+                files: std::slice::from_ref(&file),
+                ..Default::default()
+            },
+            base(),
+        )
+        .await
+        .unwrap();
+    assert!(recovered.is_none());
+    let files: Vec<serde_json::Value> =
+        serde_json::from_str(draft.properties["files"].as_str().unwrap()).unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0]["id"], "f1");
+    assert_eq!(files[0]["fileName"], "plan.docx");
+
+    let updated = engine
+        .update_scheduled(&draft, "<p>updated</p>", &[])
+        .await
+        .unwrap();
+    assert!(updated.html.contains("updated"));
+    assert_eq!(updated.properties["files"], draft.properties["files"]);
+}
+
+#[tokio::test]
+async fn pictures_of_a_scheduled_message_are_uploaded_and_survive_an_edit_and_send_now() {
+    let fake = Arc::new(Fake::default());
+    let engine = chat_engine(&fake, small_pages()).await;
+    let image = teams_core::HostedImage {
+        content_type: "image/png".to_owned(),
+        bytes: Arc::new(vec![1, 2, 3]),
+    };
+    let (draft, _) = engine
+        .schedule_message_with_extras(
+            CHAT,
+            None,
+            "<p>look <img src=\"../hostedContents/1/$value\"> here</p>",
+            &[],
+            teams_core::ScheduledExtras {
+                images: std::slice::from_ref(&image),
+                ..Default::default()
+            },
+            base(),
+        )
+        .await
+        .unwrap();
+    assert!(draft.html.contains("0-ams"), "{}", draft.html);
+    assert!(!draft.html.contains("hostedContents"), "{}", draft.html);
+
+    let updated = engine
+        .update_scheduled(&draft, "<p>new text</p>", &[])
+        .await
+        .unwrap();
+    assert!(
+        updated.html.starts_with("<p>new text</p><p><img"),
+        "{}",
+        updated.html
+    );
+    assert_eq!(updated.html.matches("<img").count(), 1);
+
+    engine.send_scheduled_as_stored(&draft).await.unwrap();
+    let posts = fake.chatsvc_posts.lock().unwrap();
+    assert_eq!(posts.len(), 1);
+    assert_eq!((posts[0].0.as_str(), &posts[0].1), (CHAT, &draft.html));
+}
+
 #[tokio::test]
 async fn forward_converts_the_comment_and_fetches_the_target() {
     let fake = Arc::new(Fake::default());
@@ -2094,10 +2415,7 @@ async fn forward_converts_the_comment_and_fetches_the_target() {
     assert_eq!(result.message_id, "99");
     assert_eq!(
         fake.calls().last().unwrap(),
-        &format!(
-            "forward 19:source@thread.v2 {CHAT} m0001,m0002 {}",
-            teams_core::markdown_to_html("**fyi**")
-        )
+        &format!("forward 19:source@thread.v2 {CHAT} m0001,m0002 <p><b>fyi</b></p>")
     );
     assert_eq!(engine.open_conversation(CHAT).unwrap().len(), 1);
     engine
@@ -2165,7 +2483,7 @@ async fn channel_pins_use_the_post_pin_routes_of_the_team_thread() {
     let fake = Arc::new(Fake::default());
     let engine = channel_engine(&fake).await;
     engine.fetch_newer(CHANNEL).await.unwrap();
-    let pins = engine.chat_pins(CHANNEL).await.unwrap();
+    let pins = engine.pinbar(CHANNEL).await.unwrap().messages;
     assert_eq!(pins[0].message_id, "30");
     assert_eq!(
         fake.calls().last().unwrap(),
@@ -2892,7 +3210,7 @@ async fn a_reply_to_an_unknown_message_is_sent_without_a_quote() {
     let engine = chat_engine(&fake, small_pages()).await;
     engine.fetch_newer(CHAT).await.unwrap();
     engine.reply_to(CHAT, "m7777", "hi").await.unwrap();
-    assert_eq!(fake.chatsvc_posts.lock().unwrap()[0].1, "hi");
+    assert_eq!(fake.chatsvc_posts.lock().unwrap()[0].1, "<p>hi</p>");
 }
 #[tokio::test]
 async fn a_quoted_channel_reply_is_written_through_chatsvc_in_the_teams_quote_shape() {
@@ -2912,7 +3230,7 @@ async fn a_quoted_channel_reply_is_written_through_chatsvc_in_the_teams_quote_sh
     let quote = format!(
         "<blockquote itemscope=\"\" itemtype=\"http://schema.skype.com/Reply\" itemid=\"m0030\"><strong itemprop=\"mri\" itemid=\"8:orgid:user-ada\">Ada Example</strong><span itemprop=\"time\" itemid=\"{time}\"></span><p itemprop=\"preview\">root</p></blockquote>"
     );
-    assert_eq!(html, format!("{quote}answer"));
+    assert_eq!(html, format!("{quote}<p>answer</p>"));
     let quoted: serde_json::Value =
         serde_json::from_str(properties["qtdMsgs"].as_str().unwrap()).unwrap();
     assert_eq!(

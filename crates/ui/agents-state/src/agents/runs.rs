@@ -25,7 +25,7 @@ use crate::runtime;
 
 mod wakeups;
 
-pub use wakeups::{HeldRevision, PendingWakeup};
+pub use wakeups::{HeldRevision, PendingFollowUp, PendingWakeup};
 
 const STEP_LIMIT: usize = 50;
 const VISIBLE_STEPS: usize = 6;
@@ -333,6 +333,7 @@ pub struct AgentRuns {
     progress_saved_at: Option<Instant>,
     progress_unsaved: bool,
     wakeups: Vec<PendingWakeup>,
+    follow_ups: Vec<PendingFollowUp>,
     held_revisions: HashMap<String, Vec<HeldRevision>>,
     resuming_revisions: HashMap<u64, Vec<HeldRevision>>,
 }
@@ -345,6 +346,7 @@ impl AgentRuns {
         let settings = run_store::load_settings(&store);
         let mut runs = run_store::load_runs(&store);
         let wakeups = wakeups::load(&store);
+        let follow_ups = wakeups::load_follow_ups(&store);
         let interrupted = runs.iter().any(AgentRun::is_running);
         let infos: Vec<RestoreInfo> = runs
             .iter()
@@ -398,6 +400,7 @@ impl AgentRuns {
             progress_saved_at: None,
             progress_unsaved: false,
             wakeups,
+            follow_ups,
             held_revisions: HashMap::new(),
             resuming_revisions: HashMap::new(),
         };
@@ -405,6 +408,7 @@ impl AgentRuns {
         agent_runs.ensure_ticking(cx);
         agent_runs.start_resumes(cx);
         agent_runs.arm_wakeups(cx);
+        agent_runs.arm_follow_ups(cx);
         agent_runs
     }
 
@@ -420,7 +424,7 @@ impl AgentRuns {
                     .agents
                     .iter()
                     .find(|agent| agent.id == run.agent_id)
-                    .is_some_and(|agent| !agent.mcp_config_flag.is_empty())
+                    .is_some_and(agents::uses_mcp)
         });
         cx.spawn(async move |this, cx| {
             let mut waited = Duration::ZERO;
@@ -555,6 +559,8 @@ impl AgentRuns {
     ) {
         change(&mut self.settings);
         run_store::save_settings(&self.app.read(cx).store, &self.settings);
+        // An edited command can gain or lose its resume.
+        mcp_bridge::set_app_sessions(self.app_sessions(), cx);
         cx.notify();
     }
 
@@ -668,8 +674,7 @@ impl AgentRuns {
             }
             None => {
                 let session_id = agents::new_session_id();
-                let prompt =
-                    agents::build_prompt(&action, &context, extra, &session_id, &profile.id);
+                let prompt = agents::build_prompt(&action, &context, extra, &session_id, &profile);
                 (session_id, prompt)
             }
         };
@@ -882,7 +887,10 @@ impl AgentRuns {
     }
 
     fn open_and_cancel(&mut self, run: &AgentRun, cx: &mut Context<Self>) {
-        open_run_session(run, &self.settings, cx);
+        if !open_run_session(run, &self.settings, cx) {
+            self.release(&run.session_id, cx);
+            return;
+        }
         let waiting = self.lanes.drain_waiting(&run.session_id);
         for run_id in &waiting {
             if let Some(waiting_run) = self.run_mut(*run_id) {
@@ -1316,6 +1324,9 @@ impl AgentRuns {
         }
         if let Some(session_id) = self.get(run_id).map(|run| run.session_id.clone()) {
             self.cancel_wakeup(&session_id, cx);
+            if self.latest_run_of(&session_id) == Some(run_id) {
+                self.cancel_follow_ups_of(&session_id, cx);
+            }
         }
         if let Some(stop) = self.stops.remove(&run_id) {
             self.stopping.insert(run_id);
@@ -1419,6 +1430,9 @@ impl AgentRuns {
         run.dismissed = true;
         let session_id = run.session_id.clone();
         self.cancel_wakeup(&session_id, cx);
+        if self.latest_run_of(&session_id) == Some(run_id) {
+            self.cancel_follow_ups_of(&session_id, cx);
+        }
         self.persist(cx);
         cx.notify();
     }
@@ -1446,8 +1460,8 @@ pub(super) mod tests {
     #[cfg(unix)]
     use super::SessionTarget;
     use super::{
-        AgentRun, AgentRuns, RunState, StartOptions, Utc, api_retry_text, format_elapsed,
-        needs_dialog, run_store,
+        AgentRun, AgentRuns, RunEvent, RunState, RunUpdate, StartOptions, Utc, api_retry_text,
+        format_elapsed, needs_dialog, run_store,
     };
     use crate::app_state::{AppState, Mode};
 
@@ -1465,6 +1479,8 @@ pub(super) mod tests {
             id: "fake".to_owned(),
             name: "Fake".to_owned(),
             command: command.to_owned(),
+            // Any program that is there on every system and ends at once.
+            open_session_command: "sort --version".to_owned(),
             ..AgentProfile::default()
         };
         let action = AgentAction {
@@ -1533,8 +1549,8 @@ pub(super) mod tests {
 
         use super::super::InboxTarget;
         use super::{
-            AgentRun, AgentRuns, Entity, RunState, SessionTarget, StartOptions, TestAppContext,
-            run_store, setup, wait_until_finished,
+            AgentAction, AgentProfile, AgentRun, AgentRuns, Entity, RunState, SessionTarget,
+            StartOptions, TestAppContext, run_store, setup, wait_until_finished,
         };
 
         const SESSION_COMMAND: &str = "sh -c 'sleep 1' --session-id {session_id}";
@@ -1740,6 +1756,27 @@ pub(super) mod tests {
         }
 
         #[gpui_kit::test]
+        fn a_session_that_does_not_open_keeps_the_waiting_sends(cx: &mut TestAppContext) {
+            let (_, runs) = setup(cx, SESSION_COMMAND);
+            cx.update(|cx| {
+                runs.update(cx, |runs, _| {
+                    runs.settings.agents[0].open_session_command = "not-a-terminal".to_owned();
+                });
+            });
+            let (first, second, third, _) = send_chain(cx, &runs);
+            cx.update(|cx| runs.update(cx, |runs, cx| runs.stop_and_open_session(first, cx)));
+            for run_id in [first, second, third] {
+                wait_until_finished(cx, &runs, run_id);
+            }
+            cx.update(|cx| {
+                for run_id in [second, third] {
+                    let run = runs.read(cx).get(run_id).unwrap();
+                    assert_ne!(run.state, RunState::Stopped, "{}", run.current_step);
+                }
+            });
+        }
+
+        #[gpui_kit::test]
         fn a_requested_open_fires_whatever_the_outcome_of_the_run(cx: &mut TestAppContext) {
             let (_, runs) = setup(cx, "sh -c 'sleep 1; exit 3' --session-id {session_id}");
             let (first, second, _, session_id) = send_chain(cx, &runs);
@@ -1862,6 +1899,36 @@ pub(super) mod tests {
                 in_session_folder: false,
             });
             options
+        }
+
+        #[gpui_kit::test]
+        fn build_this_with_codex_is_sent_without_the_wakeup_hint(cx: &mut TestAppContext) {
+            for (command, offers_wakeup) in [
+                ("echo {prompt}", false),
+                ("echo {prompt} --session-id {session_id}", true),
+            ] {
+                let (_, runs) = setup(cx, command);
+                let run_id = runs.update(cx, |runs, cx| {
+                    let codex = AgentProfile {
+                        command: command.to_owned(),
+                        ..AgentProfile::codex_host()
+                    };
+                    let build = AgentAction {
+                        working_dir: std::env::temp_dir().to_string_lossy().into_owned(),
+                        ..AgentAction::build_this(&codex.id)
+                    };
+                    let id = build.id.clone();
+                    (runs.settings.agents, runs.settings.actions) = (vec![codex], vec![build]);
+                    runs.start_with(&id, "19:chat", "m1", "", StartOptions::default(), cx)
+                        .unwrap()
+                });
+                wait_until_finished(cx, &runs, run_id);
+                runs.read_with(cx, |runs, _| {
+                    let sent = &runs.get(run_id).unwrap().final_text;
+                    assert!(sent.contains("agent \"codex\"."), "{sent}");
+                    assert_eq!(sent.contains("schedule_wakeup"), offers_wakeup, "{sent}");
+                });
+            }
         }
 
         #[gpui_kit::test]
@@ -2321,6 +2388,63 @@ pub(super) mod tests {
         }
 
         #[gpui_kit::test]
+        fn a_reply_drops_the_follow_up_and_the_users_message_rearms_it(cx: &mut TestAppContext) {
+            let (app, runs) = setup(cx, "sh -c 'true' --session-id {session_id}");
+            let first = cx.update(|cx| {
+                runs.update(cx, |runs, cx| {
+                    runs.start_with("ask", "19:chat", "m1", "", StartOptions::default(), cx)
+                })
+                .unwrap()
+            });
+            wait_until_finished(cx, &runs, first);
+            let session_id = cx.update(|cx| runs.read(cx).get(first).unwrap().session_id.clone());
+            let follow_up = |due_in: i64| mcp::FollowUp {
+                session_id: session_id.clone(),
+                conversation_id: "19:chat".to_owned(),
+                after_seconds: 3600,
+                base_at: chrono::Utc::now(),
+                due_at: chrono::Utc::now() + chrono::Duration::seconds(due_in),
+                prompt: "nudge them".to_owned(),
+            };
+            cx.update(|cx| {
+                runs.update(cx, |runs, cx| {
+                    runs.schedule_follow_up(follow_up(3600), cx);
+                    // A reply from before the base message does not drop it.
+                    let base = runs.follow_ups[0].base_at.unwrap();
+                    runs.message_arrived(
+                        "19:chat",
+                        false,
+                        base - chrono::Duration::seconds(60),
+                        cx,
+                    );
+                    assert_eq!(runs.follow_ups.len(), 1);
+                    // The user's own later message restarts the silence count.
+                    let sent = chrono::Utc::now() + chrono::Duration::seconds(600);
+                    runs.message_arrived("19:chat", true, sent, cx);
+                    assert_eq!(runs.follow_ups[0].base_at, Some(sent));
+                    assert_eq!(
+                        runs.follow_ups[0].due_at,
+                        sent + chrono::Duration::seconds(3600)
+                    );
+                    // Anybody else writing after the base drops it.
+                    runs.message_arrived(
+                        "19:chat",
+                        false,
+                        sent + chrono::Duration::seconds(60),
+                        cx,
+                    );
+                    assert!(runs.follow_ups.is_empty());
+                    // And a pending one survives a restart.
+                    runs.schedule_follow_up(follow_up(3600), cx);
+                })
+            });
+            let reloaded = cx.update(|cx| cx.new(|cx| AgentRuns::new(app.clone(), cx)));
+            cx.update(|cx| {
+                assert_eq!(reloaded.read(cx).follow_ups_of(&session_id).len(), 1);
+            });
+        }
+
+        #[gpui_kit::test]
         fn dismissing_the_run_cancels_its_wakeup(cx: &mut TestAppContext) {
             let (_app, runs) = setup(cx, "sh -c 'true'");
             let run_id = cx.update(|cx| {
@@ -2363,6 +2487,44 @@ pub(super) mod tests {
                 let stored = run_store::load_runs(&app.read(cx).store);
                 assert_eq!(stored[0].state, run.state);
             });
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_launched_session_can_be_woken_when_its_agent_can_resume(cx: &mut TestAppContext) {
+        for (profile, can_be_woken) in [
+            (AgentProfile::claude_host(), true),
+            (AgentProfile::copilot_host(), true),
+            (AgentProfile::ollama(), true),
+            (AgentProfile::codex_host(), false),
+        ] {
+            let (_, runs) = setup(cx, "true");
+            let update = |update, cx: &mut TestAppContext| {
+                runs.update(cx, |runs, cx| runs.apply_update(5, update, cx))
+            };
+            let can_be_woken_as = |session_id: &str, cx: &mut TestAppContext| {
+                runs.read_with(cx, |runs, _| {
+                    let session = runs.app_sessions().get(session_id).cloned();
+                    session.map(|session| session.can_be_woken)
+                })
+            };
+            let started_as = runs.update(cx, |runs, _| {
+                let mut run = running_run(5);
+                (run.agent_id, run.launched) = (profile.id.clone(), false);
+                let session_id = run.session_id.clone();
+                runs.settings.agents = vec![profile.clone()];
+                runs.runs.push(run);
+                session_id
+            });
+            assert_eq!(can_be_woken_as(&started_as, cx), None, "not started yet");
+            update(RunUpdate::Started(1), cx);
+            assert_eq!(can_be_woken_as(&started_as, cx), Some(can_be_woken));
+            let named = RunEvent::SessionId("named-by-cli".to_owned());
+            update(RunUpdate::Event(named), cx);
+            assert_eq!(can_be_woken_as(&started_as, cx), None);
+            assert_eq!(can_be_woken_as("named-by-cli", cx), Some(can_be_woken));
+            runs.update(cx, |runs, _| runs.settings.agents.clear());
+            assert_eq!(can_be_woken_as("named-by-cli", cx), Some(false));
         }
     }
 

@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui_kit::{Image, ImageFormat};
+use gpui_kit::{Image, ImageFormat, RenderImage};
 use store::{ChatRecord, MessageImportance, Store, is_bot_id};
 
 use teams_core::{
@@ -48,7 +48,10 @@ pub struct FolderInfo {
     pub expanded: Option<bool>,
     /// Section menu > Sort. Only Favorites and custom sections offer it.
     pub sort: FolderSort,
+    /// Section menu > View: only the unread chats are listed.
+    pub unread_only: bool,
     pub conversation_ids: Vec<String>,
+    pub emoji: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -157,16 +160,20 @@ pub struct Directory {
     pub presence_retry: HashSet<String>,
     pub presence_pending: HashSet<String>,
     pub images: HashMap<String, ImageEntry>,
+    pub loops: crate::loop_content::LoopContents,
     pub images_requested: HashSet<String>,
     pub(crate) image_prefetch: Option<String>,
     /// Pictures fetched for a toast that nobody looks at yet, see [`Directory::start_quiet_image`].
     pub(crate) quiet_images: HashSet<String>,
     pub images_failed: HashMap<String, Instant>,
     pub avatars_failed: HashMap<String, Instant>,
+    /// When each avatar was last asked for: a shown one is checked again after a day.
+    pub(crate) avatars_asked: HashMap<String, Instant>,
     /// Avatars that need a backend fetch once the engine or personal session connects.
     pub avatars_waiting_refresh: HashSet<String>,
     pub(crate) avatar_generation: u64,
     pub(crate) avatar_applied_generation: HashMap<String, u64>,
+    pub(crate) retired_avatar_textures: Vec<Arc<RenderImage>>,
     /// People of other organizations, with their organization's name when known.
     pub external: HashMap<String, Option<String>>,
     /// Directory lookups of email addresses (lowercase), such as a calendar event's people.
@@ -174,6 +181,17 @@ pub struct Directory {
 }
 
 const IMAGE_RETRY_AFTER: Duration = Duration::from_secs(60);
+const AVATAR_CHECK_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
+/// Maximum decoded avatar photos kept in memory (with their GPU textures) before evicting
+/// least-recently-painted entries; evicted avatars reload from local SQLite if shown again.
+const MAX_CACHED_AVATARS: usize = 256;
+/// A photo asked for this recently stays, or a message with more people than fit would load the
+/// dropped ones again and again.
+const AVATAR_KEPT_FOR: Duration = Duration::from_secs(5 * 60);
+/// Maximum contacts kept in the periodic background presence-refresh set, as many as one request
+/// takes (followed contacts are tracked separately). Somebody who is still on screen must not drop
+/// out: pushed changes are read for this set only.
+const MAX_TRACKED_PRESENCE: usize = chatsvc::presence::MAX_PRESENCE_IDS;
 /// An address nobody had, or whose lookup failed, is asked for again after this long.
 const ADDRESS_RETRY_AFTER: Duration = Duration::from_secs(10 * 60);
 
@@ -288,7 +306,15 @@ impl Directory {
             .avatars_failed
             .get(user_id)
             .is_some_and(|failed| failed.elapsed() < IMAGE_RETRY_AFTER);
-        !self.avatars.contains_key(user_id) && !failed_recently
+        let settled = match self.avatars.get(user_id) {
+            None => false,
+            Some(AvatarState::Pending) => true,
+            Some(_) => self
+                .avatars_asked
+                .get(user_id)
+                .is_none_or(|asked| asked.elapsed() < AVATAR_CHECK_EVERY),
+        };
+        !settled && !failed_recently
     }
 
     pub fn images_to_request(&mut self, keys: impl IntoIterator<Item = String>) -> Vec<String> {
@@ -353,6 +379,7 @@ impl Directory {
 
     pub fn mark_avatars_pending(&mut self, user_ids: &[String]) {
         for user_id in user_ids {
+            self.avatars_asked.insert(user_id.clone(), Instant::now());
             self.avatars
                 .entry(user_id.clone())
                 .or_insert(AvatarState::Pending);
@@ -360,7 +387,56 @@ impl Directory {
     }
 
     pub fn set_avatar(&mut self, user_id: &str, state: AvatarState) {
-        self.avatars.insert(user_id.to_owned(), state);
+        if let Some(AvatarState::Ready(previous)) = self.avatars.insert(user_id.to_owned(), state) {
+            let same = matches!(
+                self.avatars.get(user_id),
+                Some(AvatarState::Ready(current)) if Arc::ptr_eq(&previous, current)
+            );
+            if !same {
+                self.retired_avatar_textures
+                    .extend(previous.take_textures());
+            }
+        }
+        self.evict_excess_avatars(user_id);
+    }
+
+    pub fn drain_retired_avatar_textures(&mut self) -> Vec<Arc<RenderImage>> {
+        std::mem::take(&mut self.retired_avatar_textures)
+    }
+
+    fn evict_excess_avatars(&mut self, keep_user_id: &str) {
+        let ready_count = self
+            .avatars
+            .values()
+            .filter(|state| matches!(state, AvatarState::Ready(_)))
+            .count();
+        if ready_count <= MAX_CACHED_AVATARS {
+            return;
+        }
+        let me_id = self.me.as_ref().map(|me| me.user_id.as_str());
+        let mut candidates: Vec<(u64, String)> = self
+            .avatars
+            .iter()
+            .filter_map(|(id, state)| {
+                let AvatarState::Ready(photo) = state else {
+                    return None;
+                };
+                let recent = (self.avatars_asked.get(id))
+                    .is_some_and(|asked| asked.elapsed() < AVATAR_KEPT_FOR);
+                if recent || id == keep_user_id || me_id == Some(id.as_str()) {
+                    return None;
+                }
+                Some((photo.last_used(), id.clone()))
+            })
+            .collect();
+        let excess = ready_count - MAX_CACHED_AVATARS;
+        candidates.sort_unstable_by_key(|(last_used, _)| *last_used);
+        for (_, evicted_id) in candidates.into_iter().take(excess) {
+            if let Some(AvatarState::Ready(photo)) = self.avatars.remove(&evicted_id) {
+                self.retired_avatar_textures.extend(photo.take_textures());
+            }
+            self.avatars_asked.remove(&evicted_id);
+        }
     }
 
     pub fn next_avatar_generation(&mut self) -> u64 {
@@ -482,29 +558,19 @@ impl Directory {
     }
 
     pub fn status_label(&self, user_id: &str, presence: Presence) -> String {
-        let base = if presence.kind() == PresenceKind::Offline && self.off_work.contains(user_id) {
-            "Teams is off".to_owned()
-        } else {
-            match self.activity.get(user_id) {
-                Some(activity) if matches!(presence, Presence::Live(_)) => {
-                    activity_label(*activity)
-                }
-                _ => presence.kind().label(),
-            }
+        let base = match self.activity.get(user_id) {
+            Some(activity) if matches!(presence, Presence::Live(_)) => activity_label(*activity),
+            _ => presence.kind().label(),
         };
-        if presence.kind() != PresenceKind::Available
-            && let Some(when) = self
-                .last_active
-                .get(user_id)
-                .and_then(|iso| format_last_seen(iso))
-        {
-            if base.is_empty() {
-                format!("Last seen {when}")
-            } else {
-                format!("{base} · Last seen {when}")
-            }
-        } else {
-            base
+        let last_seen = self
+            .last_active
+            .get(user_id)
+            .filter(|_| presence.kind() != PresenceKind::Available)
+            .and_then(|at| last_seen_label(at));
+        match last_seen {
+            Some(last_seen) if base.is_empty() => last_seen,
+            Some(last_seen) => format!("{base} · {last_seen}"),
+            None => base,
         }
     }
 
@@ -612,6 +678,35 @@ impl Directory {
         for user_id in user_ids {
             self.presence_requested.insert(user_id.clone(), now);
             self.presence_retry.remove(user_id);
+        }
+        self.evict_excess_presence(user_ids);
+    }
+
+    /// A large batch goes over the limit while it is read; this brings it back.
+    pub fn trim_requested_presence(&mut self) {
+        self.evict_excess_presence(&[]);
+    }
+
+    fn evict_excess_presence(&mut self, keep_user_ids: &[String]) {
+        if self.presence_requested.len() <= MAX_TRACKED_PRESENCE {
+            return;
+        }
+        let me_id = self.me.as_ref().map(|me| me.user_id.as_str());
+        let mut candidates: Vec<(Instant, String)> = self
+            .presence_requested
+            .iter()
+            .filter(|(id, _)| {
+                !self.presence_pending.contains(id.as_str())
+                    && me_id != Some(id.as_str())
+                    && !keep_user_ids.iter().any(|fresh| fresh == id.as_str())
+            })
+            .map(|(id, at)| (*at, id.clone()))
+            .collect();
+        let excess = self.presence_requested.len() - MAX_TRACKED_PRESENCE;
+        candidates.sort_unstable_by_key(|(at, _)| *at);
+        for (_, evicted_id) in candidates.into_iter().take(excess) {
+            self.presence_requested.remove(&evicted_id);
+            self.presence_retry.remove(&evicted_id);
         }
     }
 
@@ -739,7 +834,7 @@ impl Directory {
         let position =
             |folders: &[FolderInfo], id: &str| folders.iter().position(|folder| folder.id == id);
         match change {
-            FolderChange::Create { name } => {
+            FolderChange::Create { name, emoji } => {
                 let index = position(&self.folders, created_id).unwrap_or_else(|| {
                     self.folders
                         .iter()
@@ -755,13 +850,30 @@ impl Directory {
                         kind: FolderKind::UserCreated,
                         expanded: None,
                         sort: FolderSort::Custom,
+                        unread_only: false,
                         conversation_ids: Vec::new(),
+                        emoji: emoji
+                            .as_deref()
+                            .filter(|id| !id.is_empty())
+                            .map(str::to_owned),
                     },
                 );
             }
-            FolderChange::Rename { folder_id, name } => {
+            FolderChange::Rename {
+                folder_id,
+                name,
+                emoji,
+            } => {
                 if let Some(index) = position(&self.folders, folder_id) {
-                    self.folders[index].name = name.clone();
+                    if let Some(name) = name {
+                        self.folders[index].name = name.clone();
+                    }
+                    if let Some(emoji) = emoji {
+                        self.folders[index].emoji = emoji
+                            .as_deref()
+                            .filter(|id| !id.is_empty())
+                            .map(str::to_owned);
+                    }
                 }
             }
             FolderChange::Delete { folder_id } => {
@@ -782,6 +894,14 @@ impl Directory {
             FolderChange::Sort { folder_id, sort } => {
                 if let Some(index) = position(&self.folders, folder_id) {
                     self.folders[index].sort = *sort;
+                }
+            }
+            FolderChange::View {
+                folder_id,
+                unread_only,
+            } => {
+                if let Some(index) = position(&self.folders, folder_id) {
+                    self.folders[index].unread_only = *unread_only;
                 }
             }
         }
@@ -909,9 +1029,11 @@ pub fn folders(store: &Store) -> Vec<FolderInfo> {
             kind: folder_kind(&record.kind),
             expanded: Some(record.expanded),
             sort: FolderSort::of(record.sort_type.as_deref()),
+            unread_only: record.unread_only,
             id: record.id,
             name: record.name,
             conversation_ids: record.conversation_ids,
+            emoji: record.emoji,
         })
         .collect();
     if !stored.is_empty() {
@@ -923,8 +1045,16 @@ pub fn folders(store: &Store) -> Vec<FolderInfo> {
         kind: FolderKind::Favorites,
         expanded: None,
         sort: FolderSort::Custom,
+        unread_only: false,
         conversation_ids: Vec::new(),
+        emoji: None,
     }]
+}
+
+/// The glyph to show for a section's Teams emoji metadata id, when one resolves.
+pub fn section_icon(emoji: Option<&str>) -> Option<&'static str> {
+    let resolved = app_ui_kit::emoticons::resolve(Some(emoji?), "")?;
+    Some(resolved.emoticon.unicode)
 }
 
 pub fn pinned_channels(store: &Store) -> Vec<String> {
@@ -958,11 +1088,7 @@ pub fn unread_count(directory: &Directory, chat: &ChatRecord) -> Option<u32> {
 }
 
 pub fn unread_counts(engine: &Engine, chats: &[ChatRecord]) -> HashMap<String, u32> {
-    chats
-        .iter()
-        .filter(|chat| chat.unread)
-        .map(|chat| (chat.id.clone(), engine.unread_count(&chat.id)))
-        .collect()
+    engine.unread_counts(chats)
 }
 
 pub fn unread_importance_of(directory: &Directory, chat: &ChatRecord) -> MessageImportance {
@@ -977,32 +1103,18 @@ pub fn unread_importance(
     engine: &Engine,
     chats: &[ChatRecord],
 ) -> HashMap<String, MessageImportance> {
-    chats
-        .iter()
-        .filter(|chat| chat.unread)
-        .map(|chat| (chat.id.clone(), engine.unread_importance(&chat.id)))
-        .filter(|(_, importance)| importance.is_marked())
-        .collect()
+    let mut importance = engine.unread_importance(chats);
+    importance.retain(|_, importance| importance.is_marked());
+    importance
 }
 
-fn format_last_seen(iso: &str) -> Option<String> {
-    let parsed = chrono::DateTime::parse_from_rfc3339(iso).ok()?;
-    let elapsed = chrono::Utc::now().signed_duration_since(parsed.with_timezone(&chrono::Utc));
-    let secs = elapsed.num_seconds();
-    if secs < 0 {
-        return None;
-    }
-    if secs < 60 {
-        Some("just now".to_owned())
-    } else if secs < 3600 {
-        Some(format!("{}m ago", secs / 60))
-    } else if secs < 86_400 {
-        Some(format!("{}h ago", secs / 3600))
-    } else if secs < 172_800 {
-        Some("yesterday".to_owned())
-    } else {
-        Some(parsed.format("%b %-d").to_string())
-    }
+/// "Last seen 14:02", or the date before today.
+fn last_seen_label(at: &str) -> Option<String> {
+    let at = chrono::DateTime::parse_from_rfc3339(at).ok()?.to_utc();
+    let today = chrono::Local::now().date_naive();
+    let when = crate::format::list_time_label(at, today, crate::format::Zone::Local);
+    (at <= chrono::Utc::now())
+        .then(|| app_base::ui_locale::tr_with("state.presence.last_seen", &[("time", &when)]))
 }
 
 pub fn presence_kind_of(availability: Availability) -> PresenceKind {
@@ -1350,8 +1462,51 @@ mod tests {
             kind,
             expanded: None,
             sort: FolderSort::Custom,
+            unread_only: false,
             conversation_ids: ids.iter().map(|id| (*id).to_owned()).collect(),
+            emoji: None,
         }
+    }
+
+    #[test]
+    fn apply_folder_change_keeps_and_clears_section_icons() {
+        let mut directory = Directory::default();
+        let create = FolderChange::Create {
+            name: "Work".into(),
+            emoji: Some("launch".into()),
+        };
+        directory.apply_folder_change(&create, "work");
+        assert_eq!(directory.folders[0].emoji.as_deref(), Some("launch"));
+        let rename = FolderChange::Rename {
+            folder_id: "work".into(),
+            name: Some("Later".into()),
+            emoji: Some(Some("star".into())),
+        };
+        directory.apply_folder_change(&rename, "");
+        assert_eq!(directory.folders[0].name, "Later");
+        assert_eq!(directory.folders[0].emoji.as_deref(), Some("star"));
+        let icon_only = FolderChange::Rename {
+            folder_id: "work".into(),
+            name: None,
+            emoji: Some(Some("launch".into())),
+        };
+        directory.apply_folder_change(&icon_only, "");
+        assert_eq!(directory.folders[0].name, "Later");
+        assert_eq!(directory.folders[0].emoji.as_deref(), Some("launch"));
+        let clear = FolderChange::Rename {
+            folder_id: "work".into(),
+            name: None,
+            emoji: Some(None),
+        };
+        directory.apply_folder_change(&clear, "");
+        assert_eq!(directory.folders[0].emoji, None);
+    }
+
+    #[test]
+    fn section_icons_resolve_teams_emoji_metadata_ids() {
+        assert_eq!(super::section_icon(Some("launch")), Some("\u{1f680}"));
+        assert_eq!(super::section_icon(Some("unknown-icon")), None);
+        assert_eq!(super::section_icon(None), None);
     }
 
     #[test]
@@ -1447,7 +1602,8 @@ mod tests {
         assert_eq!(order(&directory), ["todo", "fav", "work", "recent"]);
         let rename = FolderChange::Rename {
             folder_id: "work".into(),
-            name: "Job".into(),
+            name: Some("Job".into()),
+            emoji: None,
         };
         directory.apply_folder_change(&rename, "");
         assert_eq!(directory.folders[2].name, "Job");
@@ -1474,7 +1630,10 @@ mod tests {
             ],
             ..Default::default()
         };
-        let create = FolderChange::Create { name: "New".into() };
+        let create = FolderChange::Create {
+            name: "New".into(),
+            emoji: None,
+        };
         let pending_id = format!("{PENDING_FOLDER_PREFIX}1");
         directory.apply_folder_change(&create, &pending_id);
         directory.apply_folder_change(&create, &pending_id);
@@ -1542,6 +1701,23 @@ mod tests {
         directory.mark_avatars_pending(&wanted);
         assert!(directory.missing_avatars(["x".to_owned()]).is_empty());
         assert_eq!(directory.pending_avatars().len(), 2);
+    }
+
+    #[test]
+    fn a_shown_avatar_is_checked_again_after_a_day_and_stays_visible() {
+        let mut directory = Directory::default();
+        let user = "a".to_owned();
+        directory.mark_avatars_pending(std::slice::from_ref(&user));
+        directory.set_avatar(&user, AvatarState::Missing);
+        assert!(directory.missing_avatars([user.clone()]).is_empty());
+        let Some(yesterday) = Instant::now().checked_sub(AVATAR_CHECK_EVERY) else {
+            return;
+        };
+        directory.avatars_asked.insert(user.clone(), yesterday);
+        assert_eq!(directory.missing_avatars([user.clone()]), ["a"]);
+        directory.mark_avatars_pending(std::slice::from_ref(&user));
+        assert!(matches!(directory.avatars[&user], AvatarState::Missing));
+        assert!(directory.missing_avatars([user]).is_empty());
     }
 
     #[test]
@@ -1778,5 +1954,130 @@ mod tests {
         assert_eq!(image_format("image/png"), ImageFormat::Png);
         assert_eq!(image_format("image/jpeg"), ImageFormat::Jpeg);
         assert_eq!(image_format(""), ImageFormat::Jpeg);
+    }
+
+    fn sample_png_bytes() -> Vec<u8> {
+        let mut encoded = Vec::new();
+        let image = image::RgbaImage::from_pixel(16, 16, image::Rgba([20, 40, 60, 255]));
+        image::DynamicImage::ImageRgba8(image)
+            .write_to(
+                &mut std::io::Cursor::new(&mut encoded),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        encoded
+    }
+
+    #[test]
+    fn set_avatar_evicts_least_recently_used_photos_and_retires_textures() {
+        let bytes = sample_png_bytes();
+        let mut directory = Directory {
+            me: Some(Person {
+                user_id: "me".to_owned(),
+                display_name: "Me".to_owned(),
+            }),
+            ..Default::default()
+        };
+        let me_photo = Arc::new(AvatarPhoto::from_bytes(bytes.clone()).unwrap());
+        let _ = me_photo.texture(24);
+        directory.set_avatar("me", AvatarState::Ready(me_photo));
+
+        let oldest_photo = Arc::new(AvatarPhoto::from_bytes(bytes.clone()).unwrap());
+        let oldest_tex_id = oldest_photo.texture(24).unwrap().image.id;
+        directory.set_avatar("user-0", AvatarState::Ready(oldest_photo));
+
+        let touched_photo = Arc::new(AvatarPhoto::from_bytes(bytes.clone()).unwrap());
+        let _ = touched_photo.texture(24);
+        directory.set_avatar("user-1", AvatarState::Ready(Arc::clone(&touched_photo)));
+
+        // Fill up to MAX_CACHED_AVATARS (me + user-0 + user-1 + user-2..user-254).
+        for index in 2..MAX_CACHED_AVATARS - 1 {
+            let photo = Arc::new(AvatarPhoto::from_bytes(bytes.clone()).unwrap());
+            directory.set_avatar(&format!("user-{index}"), AvatarState::Ready(photo));
+        }
+        assert!(directory.drain_retired_avatar_textures().is_empty());
+
+        // Touch user-1 so user-0 stays the oldest evictable photo.
+        touched_photo.touch();
+
+        // Inserting one more photo evicts user-0 (never me, never user-1) and retires its texture.
+        let extra = Arc::new(AvatarPhoto::from_bytes(bytes.clone()).unwrap());
+        directory.set_avatar("user-extra", AvatarState::Ready(extra));
+        assert!(directory.avatar("me").is_some());
+        assert!(directory.avatar("user-1").is_some());
+        assert!(directory.avatar("user-extra").is_some());
+        assert!(directory.avatar("user-0").is_none());
+        let retired: Vec<_> = directory
+            .drain_retired_avatar_textures()
+            .into_iter()
+            .map(|texture| texture.id)
+            .collect();
+        assert_eq!(retired, vec![oldest_tex_id]);
+
+        // Replacing an existing ready avatar also retires its previous textures.
+        let replacement = Arc::new(AvatarPhoto::from_bytes(bytes).unwrap());
+        directory.set_avatar("user-1", AvatarState::Ready(replacement));
+        assert_eq!(directory.drain_retired_avatar_textures().len(), 1);
+    }
+
+    #[test]
+    fn photos_asked_for_just_now_stay_over_the_limit() {
+        let bytes = sample_png_bytes();
+        let mut directory = Directory::default();
+        let people: Vec<String> = (0..MAX_CACHED_AVATARS + 20)
+            .map(|index| format!("user-{index}"))
+            .collect();
+        directory.mark_avatars_pending(&people);
+        for person in &people {
+            let photo = Arc::new(AvatarPhoto::from_bytes(bytes.clone()).unwrap());
+            directory.set_avatar(person, AvatarState::Ready(photo));
+        }
+        assert!(directory.missing_avatars(people).is_empty());
+    }
+
+    #[test]
+    fn a_large_batch_of_contacts_is_trimmed_once_it_is_read() {
+        let mut directory = Directory::default();
+        let people: Vec<String> = (0..MAX_TRACKED_PRESENCE + 50)
+            .map(|index| format!("user-{index}"))
+            .collect();
+        directory.mark_presence_pending(&people);
+        directory.mark_presence_requested(&people, Instant::now());
+        directory.trim_requested_presence();
+        assert_eq!(directory.presence_requested.len(), people.len());
+        directory.settle_presence(&people);
+        directory.trim_requested_presence();
+        assert_eq!(directory.presence_requested.len(), MAX_TRACKED_PRESENCE);
+    }
+
+    #[test]
+    fn presence_requested_is_bounded_and_preserves_pending_and_me() {
+        let mut directory = Directory {
+            me: Some(Person {
+                user_id: "me".to_owned(),
+                display_name: "Me".to_owned(),
+            }),
+            ..Default::default()
+        };
+        let start = Instant::now();
+        directory.mark_presence_requested(&["me".to_owned()], start);
+        directory.mark_presence_pending(&["pending-user".to_owned()]);
+        directory
+            .mark_presence_requested(&["pending-user".to_owned()], start + Duration::from_secs(1));
+        for index in 0..MAX_TRACKED_PRESENCE + 10 {
+            directory.mark_presence_requested(
+                &[format!("contact-{index}")],
+                start + Duration::from_secs(2 + index as u64),
+            );
+        }
+        assert_eq!(directory.presence_requested.len(), MAX_TRACKED_PRESENCE);
+        assert!(directory.presence_requested.contains_key("me"));
+        assert!(directory.presence_requested.contains_key("pending-user"));
+        assert!(!directory.presence_requested.contains_key("contact-0"));
+        assert!(
+            directory
+                .presence_requested
+                .contains_key(&format!("contact-{}", MAX_TRACKED_PRESENCE + 9))
+        );
     }
 }
