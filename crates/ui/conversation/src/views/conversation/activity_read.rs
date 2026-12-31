@@ -14,16 +14,18 @@ impl ConversationView {
     /// Runs once this frame has placed the rows, so a new row, a scroll, an activated window and
     /// a changed feed need no check of their own: each of them paints.
     pub(super) fn mark_activity_after_paint(&self, cx: &mut Context<Self>) {
-        self.post_message_bounds.borrow_mut().clear();
         let this = cx.weak_entity();
         cx.defer(move |cx| {
-            this.update(cx, |this, cx| this.mark_activity_on_screen(cx))
-                .ok();
+            this.update(cx, |this, cx| {
+                this.discard_unused_rows(cx);
+                this.mark_activity_on_screen(cx);
+            })
+            .ok();
         });
     }
 
     fn mark_activity_on_screen(&self, cx: &mut Context<Self>) {
-        if !self.window_active || self.covered || !self.shows_messages() {
+        if !self.window_active || self.covered || self.recap_only || !self.shows_messages() {
             return;
         }
         let (Some(conversation_id), Some(activity)) = (
@@ -197,12 +199,19 @@ mod tests {
             cx.set_global(AppHooks {
                 raise_meeting: |_, _| {},
                 pop_out: |_, _, _| {},
+                active_pop_out: |_, _| None,
                 main_window: |_| None,
                 loaded_orgs: |_| Vec::new(),
+                accounts: |_| Vec::new(),
+                show_account: |_, _| {},
+                set_org_on: |_, _, _, _| {},
+                can_add_account: |_| false,
+                add_account: |_| {},
                 activity_for: |state, cx| {
                     let TestActivity(owner, activity) = cx.global::<TestActivity>();
                     (owner == state).then(|| activity.clone())
                 },
+                open_activity: |_, _, _| None,
                 confirm_sign_out: |_, _, _| {},
                 quit_would_ask: |_| false,
                 request_quit: |_| {},
@@ -311,6 +320,13 @@ mod tests {
     fn a_long_post_shows_only_the_messages_whose_end_is_in_view(cx: &mut TestAppContext) {
         let channel = open_channel_with_long_post(cx);
         channel.activate_window(cx);
+        channel.view.update(cx, |view, cx| {
+            for reply in ["first-reply", "last-reply"] {
+                view.post_folds.open(reply);
+            }
+            cx.notify();
+        });
+        cx.run_until_parked();
         channel.view.update(cx, |view, cx| {
             view.scroller
                 .update(cx, |scroller, cx| scroller.scroll_to_end(cx))

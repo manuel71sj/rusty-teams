@@ -6,6 +6,7 @@ use teams_core::GroupMentionKind;
 
 use super::rules::{ChannelSignals, ChatKind, ChatSignals, Incoming, Preview};
 use crate::app_state::chat_title;
+use crate::sidebar_model::localized_preview;
 use app_ui_kit::search_filters::same_user;
 
 const RECENT_WINDOW: usize = 20;
@@ -17,6 +18,8 @@ const UNLISTED_KEPT: chrono::TimeDelta = chrono::TimeDelta::minutes(30);
 /// quiet.
 const UNLISTED_GRACE: chrono::TimeDelta = chrono::TimeDelta::minutes(5);
 const LATE_ARRIVALS_KEPT: usize = 500;
+/// How old a message may be to count as arrived just now: not what came while the computer slept.
+const JUST_NOW: chrono::TimeDelta = chrono::TimeDelta::minutes(5);
 
 #[derive(Default)]
 pub struct LateArrivals {
@@ -45,6 +48,24 @@ impl LateArrivals {
     }
 }
 
+/// New messages of others whether read or not: the conversation in front marks itself as read, at
+/// times before its new message is there.
+#[derive(Default)]
+struct JustArrived {
+    known: HashMap<(String, String), DateTime<Utc>>,
+    waiting: Vec<Incoming>,
+}
+
+impl JustArrived {
+    fn is_new(&mut self, record: &MessageRecord) -> bool {
+        let now = Utc::now();
+        self.known
+            .retain(|_, created_at| now - *created_at < JUST_NOW);
+        let key = (record.conversation_id.clone(), record.message_id.clone());
+        now - record.created_at < JUST_NOW && self.known.insert(key, record.created_at).is_none()
+    }
+}
+
 pub struct IncomingTracker {
     started: DateTime<Utc>,
     watermarks: HashMap<String, DateTime<Utc>>,
@@ -54,6 +75,7 @@ pub struct IncomingTracker {
     /// Chats whose messages came before the chat list had them, the first messages of a new
     /// chat, and since when. Their watermark stays, so the messages count once it does.
     unlisted: HashMap<String, DateTime<Utc>>,
+    just_arrived: JustArrived,
 }
 
 impl IncomingTracker {
@@ -63,7 +85,39 @@ impl IncomingTracker {
             watermarks: HashMap::new(),
             own_elsewhere: Vec::new(),
             unlisted: HashMap::new(),
+            just_arrived: JustArrived::default(),
         }
+    }
+
+    /// The messages that arrived since the last call, for the conversation in front.
+    pub fn take_just_arrived(&mut self) -> Vec<Incoming> {
+        std::mem::take(&mut self.just_arrived.waiting)
+    }
+
+    fn note_just_arrived(
+        &mut self,
+        records: &[MessageRecord],
+        store: &Store,
+        sidebar: &Sidebar,
+        my_user_id: Option<&str>,
+    ) {
+        for record in records {
+            if record.created_at > self.started
+                && !record.deleted
+                && record.call_event_json.is_none()
+                && !is_own(record, my_user_id, &self.own_elsewhere)
+                && self.just_arrived.is_new(record)
+            {
+                let incoming = build_incoming(record, store, sidebar, my_user_id);
+                self.just_arrived.waiting.extend(incoming);
+            }
+        }
+    }
+
+    /// The messages missed since a drop or a sleep are about to be read, for all chats at once: old
+    /// ones stay quiet.
+    pub fn catches_up(&mut self, now: DateTime<Utc>) {
+        self.started = self.started.max(now - UNLISTED_KEPT);
     }
 
     pub fn set_own_elsewhere(&mut self, user_ids: Vec<String>) {
@@ -162,6 +216,7 @@ impl IncomingTracker {
         sidebar: &Sidebar,
         my_user_id: Option<&str>,
     ) -> Vec<Incoming> {
+        self.note_just_arrived(&records, store, sidebar, my_user_id);
         let mut incoming = Vec::new();
         let newest_own = newest_own_message(&records, my_user_id, &self.own_elsewhere);
         for record in records {
@@ -310,14 +365,16 @@ fn chat_signals(
     conversation_id: &str,
     my_user_id: Option<&str>,
 ) -> ChatSignals {
-    let meeting = sidebar
+    let meeting_chat = sidebar
         .chats
         .iter()
-        .any(|chat| chat.id == conversation_id && chat.kind.eq_ignore_ascii_case("meeting"));
+        .find(|chat| chat.id == conversation_id && chat.kind.eq_ignore_ascii_case("meeting"));
+    let meeting = meeting_chat.is_some();
     let participated = meeting && took_part(store, conversation_id, my_user_id);
     ChatSignals {
         meeting,
         participated,
+        meeting_answer: meeting_chat.and_then(|chat| chat.meeting_answer),
         ..ChatSignals::default()
     }
 }
@@ -446,19 +503,25 @@ pub(crate) fn mentions_me(record: &MessageRecord, my_user_id: Option<&str>) -> b
 
 pub fn preview_of(record: &MessageRecord) -> Preview {
     if let Some(preview) = teams_core::preview_with_emoji(&record.body_html) {
-        return if preview.emoji.is_empty() {
+        return if preview.emoji.is_empty() && preview.mentions.is_empty() {
             Preview::Text(preview.text)
         } else {
             Preview::EmojiText(preview)
         };
     }
-    if !teams_core::images(record).is_empty() {
-        return Preview::Image;
+    // The line of the chat list, but a picture with its icon and a file by its name.
+    let attachments = teams_core::attachments(record);
+    match teams_core::message_preview(&record.body_html, &attachments) {
+        Some(line) if line == teams_core::IMAGE_PREVIEW => Preview::Image,
+        Some(line) if line != teams_core::FILE_PREVIEW => Preview::Text(localized_preview(&line)),
+        _ => {
+            let mut names = attachments
+                .into_iter()
+                .filter_map(|attachment| attachment.name);
+            let name = names.next();
+            Preview::Text(name.unwrap_or_else(|| app_base::ui_locale::tr("state.notify.file")))
+        }
     }
-    let file_name = teams_core::attachments(record)
-        .into_iter()
-        .find_map(|attachment| attachment.name);
-    Preview::Text(file_name.unwrap_or_else(|| app_base::ui_locale::tr("state.notify.file")))
 }
 
 #[cfg(test)]
@@ -509,6 +572,7 @@ mod tests {
         hidden_channel_ids: &[&str],
     ) -> SidebarTeam {
         SidebarTeam {
+            access: Default::default(),
             rights: Default::default(),
             team: TeamRecord {
                 id: team_id.into(),
@@ -559,6 +623,7 @@ mod tests {
             mentions_json: "[]".into(),
             call_event_json: None,
             importance: Default::default(),
+            shared_in_main: false,
         }
     }
 
@@ -717,6 +782,31 @@ mod tests {
                 .collect(&store, &listed, Some("me"), &late, "new")
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn old_missed_messages_stay_quiet_when_they_are_read() {
+        let now = Utc::now();
+        let store = Store::open_in_memory().unwrap();
+        let mut listed = sidebar();
+        listed.chats.push(ChatRecord {
+            id: "missed".into(),
+            kind: "oneOnOne".into(),
+            title: "Ada".into(),
+            ..Default::default()
+        });
+        store
+            .upsert_messages(&[
+                record("missed", "u1", now - Duration::hours(3), "old"),
+                record("missed", "u1", now - Duration::minutes(1), "recent"),
+            ])
+            .unwrap();
+        let late = LateArrivals::default();
+        let mut tracker = IncomingTracker::new(now - Duration::hours(9));
+        tracker.catches_up(now);
+        let found = tracker.collect(&store, &listed, Some("me"), &late, "missed");
+        let shown: Vec<_> = found.iter().map(|incoming| &incoming.preview).collect();
+        assert_eq!(shown, [&Preview::Text("recent".into())]);
     }
 
     #[test]
@@ -1158,6 +1248,82 @@ mod tests {
     }
 
     #[test]
+    fn a_message_without_text_names_what_it_holds() {
+        let tr = app_base::ui_locale::tr;
+        let of_type = |content_type: &str| serde_json::json!({ "content_type": content_type });
+        let named = |content_type: &str, name: &str| serde_json::json!({ "content_type": content_type, "name": name });
+        let card = "application/vnd.microsoft.card.adaptive";
+        let voice = "application/vnd.microsoft.card.audio";
+        let loop_card = "application/vnd.microsoft.card.fluidEmbedCard";
+        let forward = "forwardedMessageReference";
+        let mut card_with_text = of_type(card);
+        card_with_text["content"] =
+            r#"{"type":"AdaptiveCard","body":[{"type":"TextBlock","text":"Build   passed"}]}"#
+                .into();
+        let picture = r#"<img src="https://example.com/a.png">"#;
+        let gif =
+            r#"<img alt="Party (GIF Image)" src="https://media2.giphy.com/media/a/giphy.gif">"#;
+        let video = r#"<video src="https://example.com/v.mp4"></video>"#;
+        let mut forwarded_picture = of_type(forward);
+        forwarded_picture["content"] =
+            serde_json::json!({ "originalMessageId": "1", "originalMessageContent": picture })
+                .to_string()
+                .into();
+        let cases = [
+            ("", vec![of_type(card)], tr("sidebar.preview.card")),
+            (
+                "",
+                vec![named(card, "card.json")],
+                tr("sidebar.preview.card"),
+            ),
+            ("", vec![card_with_text.clone()], "Build passed".to_owned()),
+            ("", vec![of_type(voice)], tr("sidebar.preview.audio")),
+            (
+                "",
+                vec![named(voice, "voice.mp4")],
+                tr("sidebar.preview.audio"),
+            ),
+            ("", vec![of_type(loop_card)], tr("sidebar.preview.loop")),
+            ("", vec![of_type(forward)], tr("sidebar.preview.forward")),
+            ("", vec![forwarded_picture], tr("sidebar.preview.forward")),
+            (
+                "",
+                vec![named("reference", "plan.pdf")],
+                "plan.pdf".to_owned(),
+            ),
+            (
+                "",
+                vec![card_with_text, named("reference", "plan.pdf")],
+                "plan.pdf".to_owned(),
+            ),
+            ("", vec![of_type("reference")], tr("state.notify.file")),
+            (
+                "",
+                vec![named("image/png", "photo.png")],
+                "photo.png".to_owned(),
+            ),
+            ("<p>Look</p>", vec![of_type(card)], "Look".to_owned()),
+            (gif, vec![], tr("sidebar.preview.gif")),
+            (video, vec![], tr("sidebar.preview.video")),
+        ];
+        for (body, attachments, expected) in cases {
+            let mut message = record("direct", "u1", Utc::now(), body);
+            message.attachments_json = serde_json::to_string(&attachments).unwrap();
+            assert_eq!(
+                preview_of(&message).text(),
+                Some(expected.as_str()),
+                "{body} {attachments:?}"
+            );
+        }
+        // An own picture, also beside a card or as the comment to a forward.
+        for beside in [None, Some(of_type(card)), Some(of_type(forward))] {
+            let mut message = record("direct", "u1", Utc::now(), picture);
+            message.attachments_json = serde_json::json!(Vec::from_iter(beside)).to_string();
+            assert_eq!(preview_of(&message), Preview::Image);
+        }
+    }
+
+    #[test]
     fn group_mention_sets_channel_signal() {
         let store = Store::open_in_memory().unwrap();
         let mut message = record("channel-open", "u1", Utc::now(), "<at>channel</at>");
@@ -1260,5 +1426,53 @@ mod tests {
         let store = Store::open_in_memory().unwrap();
         let found = collect_one(record("group", "u1", Utc::now(), "x"), &store);
         assert_eq!(found.signals, ChannelSignals::default());
+    }
+
+    fn just_arrived(
+        store: &Store,
+        tracker: &mut IncomingTracker,
+        read_at: Option<DateTime<Utc>>,
+    ) -> Vec<String> {
+        let mut sidebar = sidebar();
+        sidebar.chats[0].last_read_at = read_at;
+        tracker.collect(
+            store,
+            &sidebar,
+            Some("me"),
+            &LateArrivals::default(),
+            "direct",
+        );
+        let arrived = tracker.take_just_arrived().into_iter();
+        arrived.map(|incoming| incoming.message_id).collect()
+    }
+
+    #[test]
+    fn a_message_of_the_open_chat_arrives_once_although_it_counts_as_read() {
+        let now = Utc::now();
+        let store = Store::open_in_memory().unwrap();
+        let mut tracker = IncomingTracker::new(now - Duration::hours(8));
+        let theirs = record("direct", "u1", now - Duration::seconds(2), "hi");
+        let mine = record("direct", "me", now - Duration::seconds(1), "hello");
+        store.upsert_messages(&[mine]).unwrap();
+        assert!(just_arrived(&store, &mut tracker, None).is_empty());
+        // It was written before mine and came after it.
+        store
+            .upsert_messages(std::slice::from_ref(&theirs))
+            .unwrap();
+        assert_eq!(
+            just_arrived(&store, &mut tracker, Some(now)),
+            [theirs.message_id]
+        );
+        assert!(just_arrived(&store, &mut tracker, Some(now)).is_empty());
+    }
+
+    #[test]
+    fn what_came_while_the_computer_slept_did_not_arrive_just_now() {
+        let now = Utc::now();
+        let store = Store::open_in_memory().unwrap();
+        let mut tracker = IncomingTracker::new(now - Duration::hours(8));
+        let at_night = record("direct", "u1", now - Duration::hours(3), "hi");
+        store.upsert_messages(&[at_night]).unwrap();
+        assert!(just_arrived(&store, &mut tracker, None).is_empty());
     }
 }

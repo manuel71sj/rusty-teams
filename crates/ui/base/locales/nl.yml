@@ -24,7 +24,7 @@ common:
   you: Jij
   create: Maken
   attach: Bijvoegen
-  chat: Chat
+  chat: "Chatten"
   call: Gesprek
   settings: Instellingen
   open: Openen
@@ -41,11 +41,16 @@ settings:
     browser: "Browser"
   search:
     no_results: Geen instellingen gevonden
+  accounts:
+    org_in_use: "U gebruikt deze organisatie nu. Schakel over naar een andere om deze uit te zetten."
+    org_detail: "Deze organisatie weergeven in uw lijst met organisaties en meldingen ontvangen"
   nav:
     files: "Bestanden en koppelingen"
     general: Algemeen
-    notifications: Meldingen en activiteit
-    appearance: Uiterlijk en toegankelijkheid
+    accounts: "Accounts en organisaties"
+    privacy: "Privacy"
+    notifications: "Meldingen en activiteiten"
+    appearance: "Vormgeving en toegankelijkheid"
     chats: Chats en kanalen
     calls: Gesprekken
     calendar: Agenda
@@ -85,7 +90,7 @@ settings:
     create_bundle_detail: Opgeschoonde diagnostiek en recente gespreksrapporten op deze computer
     create_bundle_button: Maken
     open_issue: GitHub-issue
-    open_issue_detail: Opent danieldaeschle/rusty-teams met een vooraf ingevuld concept
+    open_issue_detail: "Opent %{repository} met een vooraf ingevuld concept"
     open_issue_button: Openen
     copy_summary: Clientoverzicht
     copy_summary_detail: Kopieer hetzelfde Engelse blok dat in de issue wordt gebruikt
@@ -195,7 +200,7 @@ settings:
     reopen_last_view_detail: "Opent bij het starten de laatste chat, het laatste kanaal of de laatste weergave. Uit start in Chat. Geldt alleen voor deze organisatie"
     show_in_tray: Pictogram in het systeemvak tonen
     show_in_tray_detail: In de menubalk van macOS of in het systeemvak. Zonder pictogram sluit je de app als je het venster sluit
-    close_to_tray: Bij sluiten de toepassing actief houden
+    close_to_tray: "Toepassing actief houden na sluiten"
     close_to_tray_detail: De X in de titelbalk verbergt het venster in het systeemvak
     confirm_quit_in_call: Vragen voordat je afsluit tijdens een gesprek
     confirm_quit_in_call_detail: Vraagt voordat Afsluiten of het sluiten van het venster een lopend gesprek beëindigt
@@ -207,7 +212,7 @@ settings:
     sign_in_user_agent_detail: "Optionele aangepaste User-Agent voor de sessiebrowser. Laat leeg om de standaard te gebruiken. Wijzigen herstart de app."
     sign_in_user_agent_placeholder: "Standaard (automatisch)"
     sign_in_user_agent_save: "Opslaan"
-    sign_in_user_agent_reset: "Herstellen"
+    sign_in_user_agent_reset: "Opnieuw instellen"
     sign_in_user_agent_invalid: "De User-Agent mag alleen afdrukbare ASCII-tekens bevatten."
     sign_in_user_agent_too_long: "De User-Agent mag maximaal 512 tekens lang zijn."
     sign_in_user_agent_save_failed: "Kan de User-Agent niet opslaan."
@@ -219,12 +224,12 @@ settings:
     up_arrow_detail: Kies wat er gebeurt als je Pijl-omhoog indrukt aan het begin van het opstelvak.
     translation_not_loaded: Vertaalinstellingen zijn nog niet geladen
     translation_title: Vertaling
-    translate_into: Berichten naar deze taal vertalen
-    behavior_title: Wat te doen met berichten in andere talen
-    behavior_ask: Vragen voordat er vertaald wordt
+    translate_into: "Vertaal berichten in deze taal"
+    behavior_title: "Hoe kunt u berichten verwerken in een andere taal"
+    behavior_ask: "Vragen vóór vertalen"
     behavior_auto: Alle berichten automatisch vertalen
     behavior_never: Nooit vertalen
-    never_translate: Berichten in deze talen nooit vertalen
+    never_translate: "Berichten nooit vertalen in deze talen"
   notifications:
     weekly_pause: "Wekelijkse pauze"
     pause_detail: "Pauzeer meldingen op dit apparaat op de gekozen lokale tijden."
@@ -235,12 +240,12 @@ settings:
     scheduled_now: "Geplande pauze actief"
     end_manual: "Handmatige pauze beëindigen"
     schedule_error: "Kan de wekelijkse pauze niet opslaan."
-    flash_taskbar: Taakbalk laten knipperen bij meldingen
+    flash_taskbar: "Taakbalk laten knipperen bij ontvangst van meldingen"
     flash_taskbar_detail: Bij nieuwe berichten, tot je het venster opent
-    play_sounds: Geluiden afspelen bij meldingen
-    urgent_sounds: Geluiden afspelen bij urgente meldingen en prioriteitscontacten
-    call_sounds: Geluiden afspelen bij inkomende gesprekken, verzoeken om deel te nemen en meldingen dat een vergadering begint
-    busy_sounds: Geluiden afspelen wanneer ik bezet ben of in een vergadering zit
+    play_sounds: "Geluiden afspelen met meldingen"
+    urgent_sounds: "Geluiden afspelen met urgente en prioriteitsmeldingen voor contactpersonen"
+    call_sounds: "Speel geluiden af met binnenkomende oproepen, aanvragen om deel te nemen en meldingen over het starten van vergaderingen"
+    busy_sounds: "Geluiden afspelen wanneer ik bezig ben of in een vergadering"
     hide_in_calls: Meldingen verbergen tijdens gesprekken en vergaderingen
     hide_in_calls_detail: Geen berichtmeldingen terwijl een gesprek actief is
     position: Positie op het scherm
@@ -253,17 +258,20 @@ settings:
     send_test: Testmelding verzenden
     notification_sound: Meldingsgeluid
     urgent_sound: Urgent geluid
-    chat_messages: Meldingen voor chatberichten
-    meeting_chats: Meldingen voor vergaderingschat
+    chat_messages: "Chatberichtmeldingen"
+    accepted_meetings: "Chatmeldingen voor vergaderingen die ik heb geaccepteerd"
+    open_meetings: "Chatmeldingen voor vergaderingen die zijn gemarkeerd als voorlopig of geen antwoord"
+    event_invites: "Nieuwe uitnodigingen, updates en annuleringen die naar mij zijn verzonden"
+    event_forwards: "Wanneer mensen vergaderingen doorsturen die ik heb bijgewoond"
     likes_reactions: Vind-ik-leuks en reacties
     teams_channels: Teams en kanalen
-    show_preview: Berichtvoorbeeld tonen
+    show_preview: "Voorbeeld van bericht weergeven"
   appearance:
     color_scheme: Kleurenschema
     color_scheme_detail: De kleuren voor Rusty Teams
     theme: Thema
-    theme_detail: Het thema voor Teams
-    theme_follow_os: Thema van het besturingssysteem volgen
+    theme_detail: "Thema voor gebruik in Teams"
+    theme_follow_os: "Thema van besturingssysteem volgen"
     theme_light: Licht
     theme_dark: Donker
     theme_high_contrast: Hoog contrast
@@ -298,20 +306,35 @@ settings:
     status_icons_teams: "Teams (cirkel en oog)"
     status_icons_ticks: "Vinkjes"
     message_actions: Berichtacties tonen bij rechtsklikken
-    meeting_section: "Vergaderingschats in een eigen sectie tonen"
-    muted_section: Gedempte items in een eigen sectie tonen
+    meeting_section: "Vergaderchats weergeven in een eigen sectie"
+    muted_section: "Gedempte items weergeven in hun eigen sectie"
     enter_to: Als je een bericht schrijft, druk op Enter om
     markdown: Berichten opmaken met Markdown
     markdown_detail: Gebruik Markdown om de structuur en het uiterlijk van berichten te bepalen. De opmaak geldt zodra je het bericht verzendt. Als dit aan staat, is het menu met opmaakopties niet zichtbaar.
   calls:
     ringtones: Beltonen
+    second_call: "Wanneer je in gesprek bent en een andere oproep ontvangt"
+    second_call_busy: "Een ingesprektoon afspelen"
+    second_call_ring: "Laat nieuwe oproepen overgaan"
+    second_call_redirect: "Omleiden alsof oproep onbeantwoord is"
 rail:
   activity: Activiteit
-  chat: Chat
+  chat: "Chatten"
   teams: Teams
   calendar: Agenda
   calls: Gesprekken
   agents: Agents
+  other_orgs: "Activiteit in andere accounts en organisaties"
+  unread_chats: "Ongelezen chatberichten"
+  unread_channels: "Teams en kanalen"
+  switch_org: "Overschakelen"
+  pin_org: "Deze organisatie vastmaken"
+  unpin_org: "Deze organisatie losmaken"
+  pins_full: "Het maximum aantal tenants is vastgemaakt. Ontkoppel er een om een andere toe te voegen."
+  all_activity: "Alle activiteiten bekijken"
+  caught_up: "Je bent helemaal bij!"
+  org_signed_out: "Voor deze organisatie of Teams moet u zich aanmelden om nieuwe activiteiten te zien."
+  current_org: "Huidige organisatie"
   shortcut_activity: Activiteit openen
   shortcut_chats: Chats tonen
   shortcut_channels: Kanalen tonen
@@ -350,6 +373,7 @@ app_menu:
 sign_out:
   title: "Afmelden?"
   body: "%{app} wordt opnieuw gestart en verwijdert dit account van dit apparaat: de aanmelding, chats in de cache, concepten en app-instellingen. Je chats blijven in Teams."
+  stays: "Logboeken, crashrapporten en gespreksrapporten blijven op deze computer staan en je andere apparaten blijven aangemeld."
   in_call: "Je bent nog in een gesprek. Als je je afmeldt, wordt het gesprek beëindigd."
   other_account: "Als je je aanmeldt als %{typed}, wordt %{signed_in} eerst afgemeld op dit apparaat."
   demo: "Afmelden is niet beschikbaar in de demomodus."
@@ -365,6 +389,8 @@ tray:
   up_next: "Hierna"
   now: "Nu"
   back_to_meeting: Terug naar vergadering
+  return: "Terug"
+  return_to_call: "Terug naar gesprek met %{actor}"
   open: Openen
   quit: Afsluiten
   do_not_disturb: Niet storen
@@ -397,7 +423,7 @@ install:
   not_now: Niet nu
   dont_ask: Niet opnieuw vragen
   failed: "Installeren is mislukt: %{detail}"
-  removed: Verwijderd uit het toepassingsmenu
+  removed: "Verwijderd uit het toepassingsmenu en uit automatisch starten. Je aanmelding en berichten blijven op dit apparaat. Meld je af voordat je afsluit om ze te verwijderen."
   remove_failed: "Verwijderen is mislukt: %{detail}"
   menu_title: Toepassingsmenu
   installed_detail: "Geïnstalleerd in %{folder}"
@@ -418,6 +444,7 @@ install:
   update_available_body: "Rusty Teams %{version} is beschikbaar. Jij hebt %{current}."
   update_now: Bijwerken
   update_downloading: "%{version} downloaden... %{percent}%"
+  update_started: "%{version} downloaden..."
   hide: Verbergen
   update_ready_title: Update gereed
   update_ready_body: "%{version} is gedownload. Start Rusty Teams opnieuw om de update te voltooien."
@@ -464,6 +491,7 @@ calls:
     echo_test_failed: Het testgesprek kon niet worden gestart
     captions_join_failed: De ondertitelservice kon niet deelnemen
     caption_language_failed: De gesproken taal kon niet worden gewijzigd
+    second_call_save_failed: "Je instellingen konden niet worden opgeslagen. Probeer het opnieuw."
     camera_start: "Camera kon niet starten: %{detail}"
     camera_restart: "Camera kon niet opnieuw starten: %{detail}"
     sharing_start: "Delen kon niet starten: %{detail}"
@@ -476,7 +504,7 @@ calls:
     resume_failed: Het gesprek kon niet worden hervat
     transfer_not_allowed: Dit gesprek kan niet worden doorverbonden
     transfer_call_failed: Het gesprek kon niet worden doorverbonden
-    transferring: "Doorverbinden naar %{detail}..."
+    transferring: "Overdragen naar %{detail}..."
     whiteboards_meetings_only: Whiteboards horen bij vergaderingen
     whiteboard_open_failed: Het whiteboard kon niet worden geopend
     reaction_failed: De reactie kon niet worden verzonden
@@ -507,9 +535,10 @@ calls:
   page:
     title: Gesprekken
     history: Geschiedenis
+    filter_history: "Filteren op naam of nummer"
     speed_dial: Snelkiezen
-    speed_dial_empty: Voeg personen toe aan snelkiezen voor snelle toegang.
-    speed_dial_add: Toevoegen aan snelkiezen
+    speed_dial_empty: "Voeg personen toe aan snelkeuze voor snelle toegang."
+    speed_dial_add: "Toevoegen aan snelkeuze"
     pick_one: Kies één persoon om te bellen
   chrome:
     video_call: Videogesprek
@@ -517,9 +546,11 @@ calls:
     call_options: Gespreksopties
     meet_now: Nu vergaderen
     stop_sharing: Stoppen met delen
+    pause_sharing: "Delen pauzeren"
+    resume_sharing: "Delen hervatten"
+    sharing_paused: "Delen is onderbroken"
     raise_hand: Hand opsteken
-    lower_hand: Hand neerhalen
-    lower_all_hands: Alle handen neerhalen
+    lower_hand: "Hand laten zakken"
     end_meeting_for_all: Vergadering voor iedereen beëindigen
     open_chat: Chat openen
     close_chat: Chat sluiten
@@ -537,22 +568,29 @@ calls:
     present_instead_detail: "%{name} presenteert nu. Als je nu deelt, stopt die presentatie."
     present_instead_confirm: "Presenteren"
     no_windows: Geen vensters gevonden
-    lobby_waiting: Wachten in de lobby...
-    include_computer_sound: Computergeluid opnemen
-    optimize_motion: Optimaliseren voor beweging
+    lobby_waiting: "Wacht in de lobby..."
+    include_computer_sound: "Met computergeluid"
+    optimize_motion: "Optimaliseren voor het afspelen van video"
     show_me_over_content: Mij boven mijn inhoud tonen
     camera_on_first: Zet eerst je camera aan
     noise_suppression: Ruisonderdrukking
     music_mode: Muziekmodus
     push_to_talk: "Niet gedempt: laat %{keys} los om te dempen"
     hand_raised: Hand opgestoken
+    hand_goes_down: "Uw hand wordt over een paar seconden omlaag gehaald"
+    you_spoke: "We hebben vastgesteld dat u klaar bent met spreken."
+    keep_hand: "Omhoog houden"
+    five_minutes_left: "Nog 5 minuten resterend in uw vergadering."
+    spotlighted: "U bent gespotlight. Uw video is gemarkeerd voor iedereen in de vergadering."
+    no_longer_spotlighted: "U bent niet meer gespotlight"
     hand_position: "Hand %{position}"
     reconnecting: Opnieuw verbinden...
     microphone: Microfoon
     speaker: Luidspreker
     mute_speaker: "Luidspreker dempen"
     unmute_speaker: "Dempen van luidspreker opheffen"
-    return_main: Terug naar de hoofdvergadering
+    speakers_muted: "Uw luidsprekers zijn gedempt."
+    return_main: "Terugkeren naar hoofdvergadering"
     breakout_room: Deelsessie
     on_hold: In de wacht
     you_on_hold: Je staat in de wacht
@@ -570,7 +608,9 @@ calls:
     soft_focus: Zachte focus
     background: Achtergrond
     background_none: Geen
-    background_blur: Vervagen
+    background_standard_blur: "Standaardvervaging"
+    background_portrait_blur: "Portretvervaging"
+    green_screen_settings: "Groen scherm instellingen"
     add_image: Afbeelding toevoegen...
   prejoin:
     camera_off: Je camera staat uit
@@ -587,7 +627,8 @@ calls:
     title: Deelnemen met een vergadering-id
     meeting_id: Vergadering-id
     passcode: Toegangscode
-    passcode_placeholder: Toegangscode (als de uitnodiging er een heeft)
+    passcode_placeholder: "Voer een wachtwoordcode voor een vergadering in"
+    meeting_id_placeholder: "Een vergadering-id typen"
   meeting:
     new_title: Nieuwe vergadering
     title_label: Titel
@@ -611,6 +652,7 @@ calls:
     rooms_series_hint: "De beschikbaarheid geldt voor de eerste vergadering. Een ruimte kan een reeks zonder einddatum weigeren."
     rooms_not_booked: "Vergadering gemaakt, maar in geen enkele Outlook-agenda opgeslagen. De ruimten zijn daarom mogelijk niet gereserveerd. %{url}"
     options_not_set: "Niet alle opties van de vergadering konden worden ingesteld. Open de vergadering om ze te controleren."
+    label_required: "Uw organisatie vereist dat u een vertrouwelijkheidslabel toevoegt aan de vergadering voordat u deze kunt opslaan."
     err_repeat_until: "De reeks kan niet eindigen voor de eerste vergadering."
     recurring: "Terugkerend"
     repeat_every: "Interval"
@@ -650,6 +692,8 @@ calls:
     print_all_people: "Alle deelnemers weergeven"
     print_more: "+%{count} meer"
     print_failed: "De afdrukpagina kan niet worden geopend."
+  model:
+    in_this_call: "In dit gesprek"
 calendar:
   peek:
     all_day: Hele dag
@@ -661,7 +705,7 @@ calendar:
     tentative: Voorlopig
     no_response: Niet gereageerd
     email_organizer: E-mail naar organisator
-    message_placeholder: Een bericht toevoegen (optioneel)
+    message_placeholder: "Bericht toevoegen (optioneel)"
     accept: Accepteren
     decline: Weigeren
     tentative_action: Voorlopig
@@ -692,9 +736,15 @@ calendar:
     span_work_week: Werkweek
     span_week: Week
     span_month: Maand
+    span_agenda: "Agenda"
+    agenda_empty_today: "U hebt geen vergaderingen vandaag."
+    agenda_empty_day: "U hebt geen vergaderingen op %{date}."
+    schedule_meeting: "Een vergadering plannen"
     previous_day: Naar de vorige dag
     previous_week: Naar de vorige week
     previous_month: Naar de vorige maand
+    collapse_all_day: "Sectie Gebeurtenissen van een hele dag samenvouwen"
+    expand_all_day: "Sectie Gebeurtenissen van een hele dag uitvouwen"
     next_day: Naar de volgende dag
     next_week: Naar de volgende week
     next_month: Naar de volgende maand
@@ -723,8 +773,8 @@ calendar:
     color_hue: "Tint"
     color_saturation: "Verzadiging"
     color_brightness: "Helderheid"
-    move_up: "Omhoog"
-    move_down: "Omlaag"
+    move_up: "Omhoog verplaatsen"
+    move_down: "Omlaag verplaatsen"
     move_to: "Verplaatsen naar"
     rename_group: "Naam wijzigen"
     delete_group: "Verwijderen"
@@ -801,7 +851,7 @@ agents:
     allow_and_start: Toestaan en starten
     start: Starten
     message_placeholder: Typ het bericht dat je wilt verzenden
-    chat_invisible: Agents kunnen deze chat nog niet zien.
+    chat_invisible: "Agents kunnen hier nog niet lezen en schrijven. Starten zet de MCP-server aan, opent deze chat voor agents en laat ze schrijven in alle toegestane chats."
     extra_placeholder: "bijv. alleen de backend, open een PR als het klaar is"
     action_default: standaard van de actie
     from_session: uit de sessie
@@ -848,6 +898,7 @@ auth:
     reconnecting: Opnieuw verbinden...
     offline: Er is iets misgegaan bij het verbinden met Teams. Verbind opnieuw om het gesprek voort te zetten.
     sign_in: Aanmelden is vereist. Meld je aan bij Teams in het browservenster dat is geopend.
+    sign_in_again: "Je organisatie vraagt je om opnieuw aan te melden. Tot die tijd worden gesprekken, je agenda en oudere berichten mogelijk niet geladen."
     back_to_org: "Terug naar %{name}"
     personal_account_unsupported: "Je bent aangemeld met een persoonlijk Microsoft-account. De app zoekt de bijbehorende Teams Free-sessie. Je kunt je ook aanmelden met een werk- of schoolaccount."
     live_unavailable: Live-updates niet beschikbaar
@@ -862,20 +913,22 @@ status_menu:
   view_account: Account bekijken
   sign_out: "Afmelden"
   switch_account: "Van account wisselen"
+  add_account: "Nog een account toevoegen"
   set_status_message: Statusbericht instellen
   resume_notifications: Meldingen hervatten
   chat_list: Chatlijst
   translation: Vertaling
   notification_settings: Meldingsinstellingen
-  test_call: Een testgesprek voeren
+  test_call: "Testgesprek starten"
   simulate_incoming: Inkomend gesprek simuleren
   duration: Duur
   reset_status: Status opnieuw instellen
-  work_location_today: Werklocatie voor vandaag instellen
+  work_location_today: "Werklocatie instellen voor vandaag"
   office: Kantoor
-  remote: Op afstand
+  remote: "Extern"
   clear_work_location: Werklocatie wissen
 sidebar:
+  general_channel: "Algemeen"
   pinned: Vastgemaakt
   quick_views: Snelle weergaven
   teams: Teams
@@ -883,8 +936,11 @@ sidebar:
   show_message_previews: Berichtvoorbeelden tonen
   mark_all_read: Alles markeren als gelezen
   collapse_all: Alle secties samenvouwen
+  expand_all: Alle secties uitvouwen
   hidden_teams: Verborgen teams
-  see_all_channels: Alle kanalen zien
+  shared_channel: "Gedeeld kanaal"
+  shared_with_other_orgs: "Dit kanaal wordt gedeeld met leden in andere organisaties"
+  see_all_channels: "Alle kanalen weergeven"
   see_fewer_channels: Minder kanalen zien
   loading_older: Oudere chats laden
   new_chat: Nieuwe chat
@@ -895,6 +951,10 @@ sidebar:
   not_sent: Niet verzonden
   see_more: "Meer weergeven (%{count})"
   see_less: Minder weergeven
+  row_unread: "Ongelezen"
+  row_muted: "Gedempt"
+  expanded: "Uitgevouwen"
+  collapsed: "Samengevouwen"
   new_section: Nieuwe sectie
   rename_section: Sectie hernoemen
   move_up: Omhoog verplaatsen
@@ -916,14 +976,15 @@ sidebar:
   notify_banner_activity: Banner en activiteit
   notify_activity_only: Alleen activiteit
   notify_off: Uit
-  include_thread_replies: Threadantwoorden opnemen
+  notify_title: "Instellingen voor kanaalmeldingen"
+  include_thread_replies: "Antwoorden op threads opnemen"
   filter:
     placeholder: Filteren op persoon of chatnaam
     channel_placeholder: Filteren op kanaalnaam
-    no_matches: We hebben geen overeenkomsten gevonden.
+    no_matches: "Er zijn geen overeenkomsten gevonden."
     clear: Filters wissen
     clear_text: Filtertekst wissen
-    show_box: Filtertekstvak tonen
+    show_box: "Filtertekstvak weergeven"
     close_box: Filtertekstvak sluiten
     show_shortcut: "%{label} (Ctrl+Shift+F)"
     unread: Ongelezen
@@ -947,12 +1008,13 @@ shortcuts:
   reserved: "Deze sneltoets is gereserveerd. Kies een andere."
   needs_modifier: "Voeg een toets toe, zoals Ctrl of Alt."
   in_use: "Al in gebruik voor: %{name}. Als je opslaat, wordt de sneltoets daar verwijderd."
-  reset: "Standaard herstellen"
+  reset: "Standaardinstellingen"
   reset_all: "Alles naar standaard herstellen"
   search: "Zoeken op actie of toetsen"
   empty: "Geen overeenkomende sneltoetsen"
   title: Sneltoetsen
   key:
+    ctrl: Ctrl
     space: Spatie
   group:
     general: Algemeen
@@ -992,14 +1054,97 @@ regional:
     tw: Taiwan
     us: Verenigde Staten
 shared_tab:
+  messages_error: "Er konden geen extra items worden geladen."
+  messages_loading: "Laden…"
+  empty_chat: "Geen inhoud gedeeld in deze chat"
+  empty_chat_hint: "Deel bestanden of koppelingen in deze chat en deze worden hier weergegeven"
+  empty_chat_files: "Geen bestanden gedeeld in deze chat"
+  empty_chat_files_hint: "Deel bestanden in deze chat en deze worden hier weergegeven"
+  empty_chat_links: "Geen koppelingen gedeeld in deze chat"
+  empty_chat_links_hint: "Deel koppelingen in deze chat en deze worden hier weergegeven"
+  access_overview: "Toegang beheren"
+  access_people: "Personen"
+  access_groups: "Groepen"
+  access_links: "Koppelingen"
+  access_search: "Zoeken op weergavenaam"
+  access_open_sharepoint: "Openen in SharePoint"
+  access_no_match: "Geen overeenkomende resultaten"
+  access_upload_blocked: "Sluit het toegangsoverzicht voordat je bestanden uploadt."
+  access_remove_direct: "Directe toegang verwijderen"
+  access_confirm_remove: "De geretourneerde machtiging voor %{name} verwijderen? Andere toegang, waaronder groepstoegang, kan blijven bestaan."
+  access_confirm_self: "Je eigen toegang (%{name}) wijzigen? Je kunt toegang tot dit bestand verliezen."
+  access_removed_grant: "Machtiging verwijderd. Andere toegang, waaronder groepstoegang, kan blijven bestaan."
+  access_updated_grant: "Machtiging bijgewerkt. Andere toegang kan blijven bestaan."
+  access_mutation_unconfirmed: "De wijziging kon niet worden bevestigd. Vernieuw eerst."
+  access_mutation_forbidden: "Microsoft heeft de wijziging geweigerd."
+  access_mutation_changed: "De machtiging of het bestand is gewijzigd. Bekijk de vernieuwde lijst."
+  access_mutation_unproven: "De directe machtiging of je bevoegdheid kon niet worden geverifieerd."
+  access_mutation_stopped: "De sessie of bewerking is gestopt."
+  access_disclaimer: "De machtigingen voor je account worden weergegeven. Resultaten kunnen onvolledig zijn, overgeërfde machtigingen kunnen ontbreken en koppelingen kunnen verlopen zijn. Alleen geverifieerde directe machtigingen zijn wijzigbaar."
+  access_loading: "Toegangsinformatie laden…"
+  access_empty: "Geen deelmachtigingen geretourneerd voor uw account."
+  access_denied: "U hebt geen toegang tot deze informatie."
+  access_unavailable: "Toegangsinformatie is niet beschikbaar. Open het bestand in SharePoint."
+  access_changed: "Het bestand of de sessie is gewijzigd. Vernieuw de map."
+  access_limit: "De grootte- of tijdslimiet is overschreden. Open het bestand in SharePoint."
+  access_view: "Kan weergeven"
+  access_edit: "Kan bewerken"
+  access_group: "Groep"
+  access_application: "Toepassing"
+  access_link: "Deellink"
+  access_anyone: "Iedereen met de link"
+  access_org: "Organisatie"
+  access_specific: "Specifieke personen"
+  access_existing: "Bestaande toegang"
+  access_embed: "Insluiten"
+  access_no_download: "Download geblokkeerd door deze link"
+  access_inherited: "Overgenomen"
+  upload_folder: "Map"
+  folder_incomplete: "%{name} is niet volledig, ontbrekende items: %{count}"
+  folder_left_out: "Koppelingen, lege bestanden en bestanden boven 250 MB worden overgeslagen"
+  folder_too_many_files: "De map heeft meer dan %{count} bestanden"
+  same_for_all: "Hetzelfde doen voor alle andere bestanden"
+  new_document: "Nieuw"
+  new_word: "Word-document"
+  new_excel: "Excel-werkmap"
+  new_powerpoint: "PowerPoint-presentatie"
+  new_link: "Koppeling"
+  new_link_title: "Koppeling maken"
+  new_link_url: "Webadres (https://...)"
+  new_link_name: "Koppelingsnaam"
+  new_link_invalid_url: "Voer een geldig http://- of https://-webadres in."
+  new_link_invalid_name: "Voer een geldige koppelingsnaam in."
+  folder_color: "Mapkleur"
+  color_yellow: "Geel"
+  color_red: "Rood"
+  color_orange: "Oranje"
+  color_green: "Groen"
+  color_teal: "Groenblauw"
+  color_blue: "Blauw"
+  color_purple: "Paars"
+  color_pink: "Roze"
+  color_gray: "Grijs"
+  color_light_red: "Lichtrood"
+  color_light_orange: "Lichtoranje"
+  color_light_green: "Lichtgroen"
+  color_light_teal: "Lichtturquoise"
+  color_light_blue: "Lichtblauw"
+  color_light_purple: "Lichtpaars"
+  color_light_pink: "Lichtroze"
+  folder_archive_stopping: "Stoppen… wachten op het bestandssysteem"
   folder_archive_download: "Map downloaden (ZIP)"
+  selected_archive_download: "Downloaden als ZIP"
+  selected_archive_hint: "Eén archief maken van de geselecteerde mappen en bestanden."
+  selected_archive_unavailable: "Selecteer 2–50 directe items, waaronder een map. Gebruik voor één map het menu van die map."
+  selected_archive_preparing: "Geselecteerde items controleren…"
+  selected_archive_select_all_files: "Alle bestanden selecteren"
   folder_archive_destination: "Kies een map voor de ZIP (%{count} bestanden, %{size})"
-  folder_archive_busy: "Er wordt al een maparchief voorbereid of gedownload."
-  folder_archive_unsupported: "Mapdownloads zijn niet beschikbaar in deze organisatie. Open de map in SharePoint om deze te downloaden."
-  folder_archive_limit: "Deze map kan niet veilig worden gearchiveerd. Limiet: 500 items, 3 GiB; niet-ondersteunde namen worden geweigerd."
-  folder_archive_cancelled: "Mapdownload geannuleerd of context gewijzigd."
-  folder_archive_failed: "Het map-ZIP-bestand kon niet worden voltooid. Geen archief gepubliceerd."
-  folder_archive_timeout: "De tijdslimiet voor het map-ZIP-bestand is overschreden."
+  folder_archive_busy: "Er wordt al een andere map gedownload."
+  folder_archive_unsupported: "Deze map kan hier niet worden gedownload. Open de map in SharePoint om deze te downloaden."
+  folder_archive_limit: "Deze map is te groot voor een ZIP-bestand (maximaal 500 items en 3 GB) of bevat namen die niet worden ondersteund."
+  folder_archive_cancelled: "Het downloaden van de map is geannuleerd."
+  folder_archive_failed: "De map kan niet worden gedownload. Er is geen ZIP-bestand opgeslagen."
+  folder_archive_timeout: "Het downloaden van de map duurde te lang. Er is geen ZIP-bestand opgeslagen."
   bulk_delete_body: "De geselecteerde bestanden worden naar de prullenbak verplaatst. De bewerking stopt bij de eerste fout."
   bulk_delete_result: "%{count} van %{total} geselecteerde bestanden verwijderd."
   bulk_delete_cancelled: "Gestopt voordat een volgende verwijderaanvraag is verzonden."
@@ -1014,6 +1159,9 @@ shared_tab:
   sort_type: "Type"
   filter_folder: "Deze map filteren"
   filter_loaded: "Geladen gedeelde items filteren"
+  search_shared: "Gedeelde items doorzoeken"
+  load_older_messages: "Oudere berichten laden"
+  search_older_messages: "Oudere berichten doorzoeken"
   refresh: "Map vernieuwen"
   sort_ascending: "Oplopend"
   sort_descending: "Aflopend"
@@ -1029,17 +1177,190 @@ shared_tab:
   permission_denied: "Je hebt geen machtiging om dit item te wijzigen."
   name_conflict: "De naam is al in gebruik of de wijziging conflicteert met een andere bewerking."
   copy_links: "Koppelingen kopiëren (%{count})"
+  version_history: "Versiegeschiedenis"
+  version_history_title: "Versiegeschiedenis: %{name}"
+  version_history_loading: "Versies laden..."
+  version_history_empty: "Geen eerdere versies gevonden."
+  version_label: "Versie %{id}"
+  version_current: "Huidig"
+  version_download: "Downloaden"
+  version_restore: "Herstellen"
+  version_restore_title: "Versie %{id} van \"%{name}\" herstellen?"
+  version_restore_body: "Hiermee wordt een nieuwe huidige versie gemaakt met de inhoud van de geselecteerde versie."
+  version_restored: "Versie %{id} hersteld."
+  share: "Delen"
+  share_title: "Delen: %{name}"
+  share_role_view: "Kan weergeven"
+  share_role_edit: "Kan bewerken"
+  share_scope_org: "Personen in uw organisatie"
+  share_scope_anyone: "Iedereen met de koppeling"
+  share_create_link: "Koppeling maken en kopiëren"
+  share_link_created: "Deelkoppeling gemaakt en gekopieerd."
 attachments:
   files_external: Bestanden kunnen niet worden verzonden in chats met mensen buiten je organisatie.
+conversation:
+  notice:
+    message_too_large: "Bericht is te groot voor verzending."
 chat_pop_out:
+  close_again: "Het bestand, spraakbericht, de bewerking of het antwoord in dit venster is nog niet verstuurd. Sluit het venster nog een keer om dit te verwijderen."
   new_window: "Openen in nieuw venster"
-  new_window_thread: "Gesprek openen in nieuw venster"
+  new_window_thread: "Gesprek openen in een nieuw venster"
+  not_sent: "Verstuur of verwijder eerst het bestand, spraakbericht, de bewerking of het antwoord in dit venster."
 members:
-  participants: "Deelnemers"
   participants_count: "Deelnemers (%{count})"
   agents_count: "Agents (%{count})"
   agent: "Agent"
   remove_agent_detail: "De app van de agent wordt uit deze chat verwijderd."
+  view_in_call: "Deelnemers weergeven"
 errors:
   core:
     no_agent_entitlement: "deze agent heeft geen app in de chat om te verwijderen"
+
+channel_dialog:
+  layout: "Kanaalindeling"
+  posts_detail: "Plaats een bericht met onderwerp en lees de reacties eronder."
+  threads_detail: "Typ onderaan en open reacties in een zijpaneel."
+  layout_private: "Dit kanaal is privé. Rusty Teams kan alleen de indeling van standaardkanalen wijzigen."
+  layout_read_only: "De indeling is vergrendeld in de alleen-lezenmodus."
+  layout_offline: "Maak opnieuw verbinding met Teams om de indeling te wijzigen."
+  layout_partial: "Details opgeslagen. Indeling niet bevestigd. Vernieuw het kanaal voordat je het opnieuw probeert."
+  layout_saving: "Kanaalindeling opslaan…"
+  layout_loading: "Kanaalindeling controleren in Teams…"
+  layout_unavailable: "Het team, het standaardkanaaltype of de bewerkingsrechten konden niet worden bevestigd. Controleer het kanaal in Teams en probeer het opnieuw."
+  layout_shared: "De indeling verandert voor iedereen in dit kanaal."
+  layout_failed: "Teams kon de wijziging niet bevestigen. Vernieuw het kanaal."
+team_dialog:
+  name: "Teamnaam"
+  description: "Beschrijving"
+  privacy: "Privacy"
+  archive_title: "Wilt u het team %{team} archiveren?"
+  archive_text: "Hierdoor worden alle teamactiviteiten geblokkeerd, maar kunt u nog steeds leden verwijderen en rollen bijwerken."
+  archive: "Archiveren"
+  archive_check: "De SharePoint-site alleen-lezen maken voor teamleden"
+  delete_title: "Het team %{team} verwijderen"
+  delete_check: "Ik begrijp dat alles wordt verwijderd"
+team_page:
+  tags: "Tags"
+  create_tag: "Tag maken"
+  rename_tag: "Naam van tag wijzigen"
+  delete_tag: "Tag verwijderen"
+  add_to_tag: "Personen toevoegen"
+  add_to_tag_title: "Personen toevoegen aan %{tag}"
+  tag_name: "Naam van de tag"
+  search_tags: "Zoeken naar tags"
+  loading_tags: "Tags laden..."
+  no_tags: "Dit team heeft nog geen tags."
+  no_tag_match: "Geen tags komen overeen met \"%{query}\""
+  tags_off: "Je organisatie heeft tags uitgeschakeld."
+  tags_failed: "De tags konden niet worden geladen. Probeer het later opnieuw."
+  tag_person: "%{count} persoon"
+  tag_people: "%{count} personen"
+  delete_tag_title: "De tag %{tag} verwijderen?"
+  delete_tag_text: "Niemand kan de tag nog @vermelden. De personen blijven in het team."
+  pending_requests: "Aanvragen die in behandeling zijn"
+  no_requests: "Je hebt geen lidmaatschapsaanvragen."
+  requests_failed: "Er is iets misgegaan en we konden de aanvragen om lid te worden niet laden."
+  requested_by: "Aangevraagd door"
+  accept: "Accepteren"
+  deny: "Weigeren"
+  accept_all: "Alles accepteren"
+  deny_all: "Alles weigeren"
+  deny_all_title: "Alle lidmaatschapsaanvragen weigeren"
+  deny_all_text: "Weet u zeker dat u alle lidmaatschapsaanvragen voor %{team} wilt weigeren?"
+  request_accepted: "U hebt de aanvraag geaccepteerd."
+  request_denied: "U hebt de aanvraag afgewezen."
+  request_team_full: "Dit team is vol. Je moet mensen verwijderen voordat je verdere aanvragen om lid te worden kunt goedkeuren."
+  request_not_allowed: "Kan gebruiker vanwege niet toevoegen vanwege instellingen voor IT-beheer"
+  request_member: "%{name} is al lid."
+  request_gone: "%{name} heeft geen aanvraag meer die in behandeling is."
+  request_failed: "Er is iets misgegaan bij het bijwerken van de status van deelnameverzoeken. Vernieuw om de meest recente updates weer te geven."
+  restore_channel_title: "Wilt u het kanaal %{name} herstellen?"
+  restore_channel_text: "Hiermee wordt het kanaal en alle bijbehorende gesprekken en inhoud hersteld."
+  no_channel_match: "Er zijn geen overeenkomsten gevonden."
+  restore: "Herstellen"
+  channels_of_other_teams: "Gedeeld vanuit andere teams"
+  archived_channels: "Gearchiveerd"
+  deleted_channels: "Verwijderd"
+  active_channels: "Actief"
+  find_channel: "Een kanaal zoeken"
+  channels: "Kanalen"
+  settings: "Instellingen"
+  picture: "Teamafbeelding"
+  change_picture: "Afbeelding wijzigen"
+  loading_settings: "Laden..."
+  member_permissions: "Lidmachtigingen"
+  permissions_about: "Het maken van kanalen, toevoegen van apps en meer toestaan"
+  members_can: "Leden kunnen:"
+  create_channels: "Kanalen maken en bijwerken"
+  create_private_channels: "Privékanalen maken en bijwerken"
+  private_channels_need: "Voor machtigingen voor het maken van privékanalen moet ook het maken van kanalen zijn ingeschakeld."
+  delete_channels: "Kanalen verwijderen en herstellen"
+  add_apps: "Apps toevoegen en verwijderen"
+  upload_apps: "Aangepaste apps uploaden"
+  change_tabs: "Tabbladen maken, bijwerken en verwijderen"
+  owners_delete_messages: "Eigenaren kunnen alle berichten verwijderen"
+  change_connectors: "Connectors maken, bijwerken en verwijderen"
+  delete_messages: "Hun berichten verwijderen"
+  edit_messages: "Hun berichten bewerken"
+  manage_tags: "Tags maken, bewerken en verwijderen"
+  guest_permissions: "Gastmachtigingen"
+  guests_about: "Kanaal maken inschakelen"
+  guests_create_channels: "Gasten toestaan om kanalen te maken en bij te werken"
+  guests_create_need: "Als u gasten wilt toestaan om kanalen te maken, moet u ook inschakelen dat leden kanalen kunnen maken."
+  guests_delete_channels: "Gasten toestaan om kanalen te verwijderen"
+  guests_delete_need: "Als u gasten wilt toestaan om kanalen te verwijderen, moet u ook inschakelen dat leden kanalen kunnen verwijderen."
+  mentions: "@Vermeldingen"
+  mentions_about: "Selecteren wie @team- en @kanaal-vermeldingen kan gebruiken"
+  mention_team: "Leden de mogelijkheid geven om @team of @[teamnaam] te gebruiken (hiermee wordt een melding verzonden naar iedereen in het team)"
+  mention_channel: "Geef leden de optie om kanalen te vermelden met @channel of @[kanaalnaam]. Alle leden van het kanaal worden op de hoogte gesteld."
+  automatic_tags: "Automatisch tags toepassen vanuit andere apps"
+  team_code: "Teamcode"
+  team_code_about: "Deel deze code zodat mensen rechtstreeks lid kunnen worden van het team. U ontvangt geen lidmaatschapsaanvragen"
+  team_code_guests: "Opmerking: gasten kunnen niet deelnemen met een teamcode"
+  generate_code: "Genereren"
+  reset_code: "Opnieuw instellen"
+  reset_code_about: "Als u de teamcode opnieuw instelt, wordt een nieuwe deelnamecode gegenereerd"
+  remove_code: "Verwijderen"
+  remove_code_about: "Als u de teamcode verwijdert, wordt de huidige code verwijderd en wordt voorkomen dat toekomstige gebruikers lid worden van dit team met een code"
+  fun_stuff: "Leuke dingen"
+  fun_stuff_about: "Memes, GIF's of stickers toestaan"
+  giphy: "Giphy inschakelen voor dit team"
+  giphy_rating: "Ongepaste inhoud filteren met een van de onderstaande instellingen:"
+  giphy_rating_g: "G (op basis van de GIPHY-inhoudsclassificatie)"
+  giphy_rating_pg: "PG (op basis van de GIPHY-inhoudsclassificatie)"
+  giphy_rating_pg13: "PG-13 (op basis van de GIPHY-inhoudsclassificatie)"
+  stickers: "Stickers en memes inschakelen"
+  memes: "Memes uploaden inschakelen"
+state:
+  tags:
+    name_taken: "Het team heeft al een tag met deze naam."
+    not_allowed: "Je kunt de tags van dit team niet wijzigen."
+    limit_reached: "De limiet voor tags in dit team of voor personen in een tag is bereikt."
+    outdated: "Iemand anders heeft deze tag gewijzigd. De tags zijn opnieuw geladen."
+  channel:
+    max_pinned_messages: "Het maximum aantal %{count} vastgemaakte berichten is bereikt. Maak een bericht los om een nieuw bericht vast te maken."
+    manage_tags: "Tags beheren"
+workflows_dialog:
+  title: "Werkstromen"
+  select: "Selecteer de werkstroom die u wilt instellen voor dit %{place}."
+  find: "Werkstromen zoeken"
+  notify_chat: "Een chatbericht sturen"
+  notify_team: "Een team op de hoogte stellen"
+  digest: "Een samenvatting posten"
+  all: "Alle sjablonen"
+  none: "Er zijn geen voorgestelde werkstromen"
+  manage: "Werkstromen beheren"
+chat_tabs:
+  add: "Tabblad toevoegen"
+  add_website: "Website toevoegen"
+  invalid_link: "Dat is geen geldige URL."
+  link: "Websitekoppeling toevoegen"
+  name: "Tabbladnaam"
+  name_taken: "Er bestaat al een tabblad met die naam. Probeer een andere naam."
+  opens_in_browser: "Deze site wordt toegevoegd als tabblad en wordt geopend in een browservenster."
+  remove: "Verwijderen"
+  remove_body: "Het tabblad %{name} wordt definitief verwijderd."
+  remove_question: "Wilt u dit tabblad verwijderen?"
+  remove_yes: "Ja, tabblad verwijderen"
+  rename: "Naam wijzigen"
+  title: "Websitetitel toevoegen (optioneel)"

@@ -3,6 +3,7 @@
 use app_base::open_link::{
     OfficeOpen, desktop_app_opens_links, load_office_open, save_office_open,
 };
+use app_ui_kit::spoken::SpokenControl as _;
 use gpui_kit::component::v_flex;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -22,24 +23,33 @@ pub fn render(app: &Entity<AppState>, cx: &App) -> Div {
         .child(ask_where_row(app, cx))
 }
 
-/// Teams offers itself as a third choice. This app has no viewer for Office files.
-fn office_row(app: &Entity<AppState>, cx: &App) -> Div {
+fn office_row(app: &Entity<AppState>, cx: &App) -> Stateful<Div> {
     let store = app.read(cx).store.clone();
-    let current = load_office_open(&store);
+    let shows_documents = app.read(cx).shows_documents;
+    let current = match load_office_open(&store) {
+        OfficeOpen::ThisApp if !shows_documents => OfficeOpen::Browser,
+        open => open,
+    };
     let label = |open: OfficeOpen| match open {
+        OfficeOpen::ThisApp => tr("settings.files.this_app"),
         OfficeOpen::Browser => tr("settings.files.browser"),
         OfficeOpen::DesktopApp => tr("settings.files.desktop_app"),
     };
-    let choices = [OfficeOpen::DesktopApp, OfficeOpen::Browser]
-        .into_iter()
-        .map(|open| {
-            let store = store.clone();
-            Choice::new(label(open), open == current, move |cx| {
-                save_office_open(&store, open);
-                cx.refresh_windows();
-            })
+    let choices = [
+        OfficeOpen::ThisApp,
+        OfficeOpen::DesktopApp,
+        OfficeOpen::Browser,
+    ]
+    .into_iter()
+    .filter(|open| *open != OfficeOpen::ThisApp || shows_documents)
+    .map(|open| {
+        let store = store.clone();
+        Choice::new(label(open), open == current, move |cx| {
+            save_office_open(&store, open);
+            cx.refresh_windows();
         })
-        .collect();
+    })
+    .collect();
     control_row(
         tr("settings.files.office"),
         tr("settings.files.office_detail"),
@@ -64,7 +74,7 @@ fn ask_where_row(app: &Entity<AppState>, cx: &App) -> Stateful<Div> {
         theme::text_muted(),
         enabled,
     )
-    .on_click(move |_, window, _| {
+    .on_press(move |_, window, _| {
         app_base::downloads::save_ask_where(&store, !enabled);
         window.refresh();
     })

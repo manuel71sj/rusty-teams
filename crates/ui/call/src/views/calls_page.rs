@@ -3,32 +3,44 @@ use std::time::Duration;
 use chrono::{Local, Offset, Utc};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{Disableable as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Selectable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use app_ui_kit::spoken::{SpokenControl as _, joined, read_heading, read_text};
+
 use super::avatar::person_avatar;
+use super::call_people::search_box;
 use super::new_chat::{INPUT_MIN_WIDTH, NarrowField, NewChatDraft};
+use super::profile_card::audio_call_tooltip;
 use super::scroll_edge::{scroll_offset, with_top_edge};
 use super::widgets::{icon, menu_icon, symbol};
+use crate::active_locale::localized_input;
 use crate::app_state::{AppEvent, AppState};
 use crate::call::{
     CALL_ROW_HEIGHT, CallRow, EMPTY_HEIGHT, HistoryFilter, ListEntry, SpeedDialEntry,
 };
 use crate::i18n::tr;
-use crate::theme;
+use crate::theme::{self, ElevatedSurface as _};
 
 pub const CALLS_DIAL_TAG: &str = "shell/islands/main/calls-dial";
 pub const CALLS_HISTORY_TAG: &str = "shell/islands/main/calls-history";
 pub const CALLS_SPEED_DIAL_TAG: &str = "shell/islands/main/calls-speed-dial";
+pub const CALLS_DETAILS_TAG: &str = "shell/islands/main/calls-details";
 pub const CALLS_DIAL_TO_TAG: &str = "shell/islands/main/calls-dial/to";
 pub const CALLS_HISTORY_TITLE_TAG: &str = "shell/islands/main/calls-history/title";
+pub const CALLS_HISTORY_SEARCH_TAG: &str = "shell/islands/main/calls-history/search";
+const HISTORY_SEARCH_WIDTH: f32 = 220.;
 pub const CALLS_HISTORY_FILTERS_TAG: &str = "shell/islands/main/calls-history/filters";
+const CALL_BACK_TAG: &str = "calls-row-call-back";
+const DETAILS_BACK_TAG: &str = "calls-details-back";
 const CALLS_SCROLL_DIVIDER: &str = "shell/islands/main/calls-history/divider-scroll";
 const SPEED_DIAL_WIDTH: f32 = 340.;
 const SPEED_DIAL_MIN_WINDOW_WIDTH: f32 = 1100.;
+const CALLS_SPEED_DIAL_TOGGLE_TAG: &str = "calls-speed-dial-toggle";
 const HEADER_HEIGHT: f32 = 60.;
 pub const PAGE_PADDING: f32 = 20.;
 const DIAL_WIDTH: f32 = 340.;
@@ -50,18 +62,36 @@ const CALL_BUTTON_HEIGHT: f32 = 32.;
 const FALLBACK_VIEWPORT: f32 = 900.;
 const VIEWPORT_MARGIN: f32 = 300.;
 const AVATAR_SIZE: f32 = 36.;
+const DETAILS_AVATAR_SIZE: f32 = 64.;
+const ROW_CALL_SIZE: f32 = 28.;
 const REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 
-fn meeting_avatar() -> Div {
+fn meeting_avatar(size: f32) -> Div {
     div()
-        .size(px(AVATAR_SIZE))
+        .size(px(size))
         .flex_none()
         .flex()
         .items_center()
         .justify_center()
         .rounded_full()
         .bg(theme::border_strong())
-        .child(icon(IconName::Video, 16., theme::text()))
+        .child(icon(IconName::Video, size * 0.44, theme::text()))
+}
+
+fn row_avatar(directory: &crate::data::Directory, row: &CallRow, size: f32) -> AnyElement {
+    if row.meeting {
+        meeting_avatar(size).into_any_element()
+    } else {
+        person_avatar(directory, row.user_id.as_deref(), &row.title, size)
+    }
+}
+
+fn row_words(row: &CallRow) -> String {
+    joined([
+        row.title.clone(),
+        row.subline.clone(),
+        row.time_label.clone(),
+    ])
 }
 
 fn call_row(
@@ -69,26 +99,31 @@ fn call_row(
     row: &CallRow,
     can_open_chat: bool,
     on_speed_dial: bool,
+    selected: bool,
     directory: &crate::data::Directory,
+    show_details: impl Fn(&mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    let avatar = if row.meeting {
-        meeting_avatar().into_any_element()
-    } else {
-        person_avatar(directory, row.user_id.as_deref(), &row.title, AVATAR_SIZE)
-    };
+    let avatar = row_avatar(directory, row, AVATAR_SIZE);
     let title_color = if row.missed {
         theme::red_soft()
     } else {
         theme::text()
     };
-    let click_state = state.clone();
-    let click_row = row.clone();
+    let group = SharedString::from(format!("call-{}", row.key));
+    let button_state = state.clone();
+    let button_row = row.clone();
     let menu_state = state.clone();
     let menu_row = row.clone();
     let can_call_back = !row.meeting && row.user_id.is_some();
     let can_add_to_speed_dial = can_call_back && !on_speed_dial;
     h_flex()
-        .id(SharedString::from(format!("call-{}", row.key)))
+        .id(group.clone())
+        .button_named(row_words(row))
+        .debug_selector({
+            let group = group.clone();
+            move || group.to_string()
+        })
+        .group(group.clone())
         .h(px(CALL_ROW_HEIGHT))
         .flex_none()
         .px(px(10.))
@@ -96,6 +131,9 @@ fn call_row(
         .items_center()
         .rounded(px(8.))
         .cursor_pointer()
+        .when(selected, |row| {
+            row.bg(theme::surface_raised()).contrast_outline()
+        })
         .hover(|row| row.bg(theme::row_hover()))
         .child(avatar)
         .child(
@@ -136,9 +174,39 @@ fn call_row(
                         .child(row.subline.clone()),
                 ),
         )
-        .on_click(move |_, _, cx| {
-            click_state.update(cx, |state, cx| state.activate_call_row(&click_row, cx));
+        .when(!can_call_back, |row| {
+            row.child(div().w(px(ROW_CALL_SIZE)).flex_none())
         })
+        .when(can_call_back, |row| {
+            row.child(
+                div()
+                    .id("call-back")
+                    .debug_selector(|| CALL_BACK_TAG.into())
+                    .size(px(ROW_CALL_SIZE))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(6.))
+                    .invisible()
+                    .group_hover(group, |button| button.visible())
+                    .hover(|button| button.bg(theme::border_strong()))
+                    // Shows only under the mouse, and a screen reader's press would reach the row
+                    // under it. The details have the same button.
+                    .tooltip(|window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(tr("calls.page.call_back"))
+                            .build(window, cx)
+                    })
+                    .child(icon(IconName::Phone, 16., theme::text_soft()))
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        button_state.update(cx, |state, cx| {
+                            state.call_back_from_history(&button_row, cx)
+                        });
+                    }),
+            )
+        })
+        .on_press(move |_, window, cx| show_details(window, cx))
         .context_menu(move |popup, _, _| {
             let call_state = menu_state.clone();
             let call_row = menu_row.clone();
@@ -197,6 +265,8 @@ fn history_filters(state: &Entity<AppState>, current: HistoryFilter) -> AnyEleme
                 "calls-filter-{}",
                 filter.label()
             )))
+            .button_named(filter.label())
+            .aria_toggled(selected.into())
             .debug_selector(move || history_filter_selector(index))
             .h(px(HISTORY_FILTER_HEIGHT))
             .px(px(10.))
@@ -215,7 +285,7 @@ fn history_filters(state: &Entity<AppState>, current: HistoryFilter) -> AnyEleme
                     .hover(|pill| pill.bg(theme::border_strong()))
             })
             .child(filter.label())
-            .on_click(move |_, _, cx| {
+            .on_press(move |_, _, cx| {
                 state.update(cx, |state, cx| state.set_call_history_filter(filter, cx))
             })
     });
@@ -229,15 +299,37 @@ fn history_filters(state: &Entity<AppState>, current: HistoryFilter) -> AnyEleme
         .into_any_element()
 }
 
+fn history_search(search: &Entity<InputState>) -> Div {
+    search_box(search, HISTORY_FILTER_HEIGHT)
+        .debug_selector(|| CALLS_HISTORY_SEARCH_TAG.into())
+        .w(px(HISTORY_SEARCH_WIDTH))
+        .max_w_full()
+}
+
 fn empty_row(text: &'static str) -> AnyElement {
-    div()
+    read_text("calls-history-empty", text)
         .h(px(EMPTY_HEIGHT))
         .flex()
         .items_center()
         .justify_center()
         .text_size(theme::text_label())
         .text_color(theme::text_muted())
-        .child(text)
+        .into_any_element()
+}
+
+fn expired_row() -> AnyElement {
+    div()
+        .h(px(EMPTY_HEIGHT))
+        .flex()
+        .items_center()
+        .px(px(10.))
+        .text_size(theme::text_small())
+        .text_color(theme::text_muted())
+        .child(
+            read_text("calls-history-expired", tr("calls.page.expired"))
+                .w_full()
+                .text_center(),
+        )
         .into_any_element()
 }
 
@@ -252,6 +344,7 @@ fn speed_dial_row(
     let menu_user_id = entry.user_id.clone();
     h_flex()
         .id(SharedString::from(format!("speed-dial-{}", entry.user_id)))
+        .button_named(audio_call_tooltip(&entry.name))
         .h(px(CALL_ROW_HEIGHT))
         .flex_none()
         .px(px(10.))
@@ -275,7 +368,7 @@ fn speed_dial_row(
                 .text_color(theme::text())
                 .child(entry.name.clone()),
         )
-        .on_click(move |_, _, cx| {
+        .on_press(move |_, _, cx| {
             click_state.update(cx, |state, cx| state.call_person(&user_id, false, cx));
         })
         .context_menu(move |popup, _, _| {
@@ -329,9 +422,13 @@ pub struct CallsPage {
     people: Entity<NewChatDraft>,
     speed_dial_people: Entity<NewChatDraft>,
     adding_speed_dial: bool,
+    /// In a narrow window speed dial takes the place of the dial column.
+    speed_dial_open: bool,
+    details: Option<CallRow>,
     shown: bool,
     scroll: ScrollHandle,
-    _observations: [Subscription; 3],
+    search: Entity<InputState>,
+    _observations: [Subscription; 4],
 }
 
 fn calls_event(event: &AppEvent) -> bool {
@@ -359,7 +456,17 @@ impl CallsPage {
         let speed_dial_app = app.clone();
         let speed_dial_people =
             cx.new(|cx| NewChatDraft::new(speed_dial_app, window, cx).compact());
+        let search = localized_input(|| tr("calls.page.filter_history"), window, cx);
+        // The list outlives the window, the text in the box does not.
+        app.update(cx, |state, cx| state.set_call_history_query("", cx));
         let observations = [
+            cx.subscribe(&search, |this, search, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let query = search.read(cx).value();
+                    this.scroll.set_offset(Point::default());
+                    (this.app).update(cx, |state, cx| state.set_call_history_query(&query, cx));
+                }
+            }),
             cx.subscribe(&app, |_, _, event: &AppEvent, cx| {
                 if calls_event(event) {
                     cx.notify();
@@ -389,8 +496,11 @@ impl CallsPage {
             people,
             speed_dial_people,
             adding_speed_dial: false,
+            speed_dial_open: false,
+            details: None,
             shown: false,
             scroll: ScrollHandle::new(),
+            search,
             _observations: observations,
         }
     }
@@ -482,12 +592,11 @@ impl CallsPage {
             .justify_center()
             .gap(px(12.))
             .child(
-                div()
+                read_text("speed-dial-empty", tr("calls.page.speed_dial_empty"))
                     .px(px(20.))
                     .text_center()
                     .text_size(theme::text_label())
-                    .text_color(theme::text_muted())
-                    .child(tr("calls.page.speed_dial_empty")),
+                    .text_color(theme::text_muted()),
             )
             .child(
                 Button::new("speed-dial-empty-add")
@@ -498,7 +607,7 @@ impl CallsPage {
             )
     }
 
-    fn speed_dial_column(&self, cx: &mut Context<Self>) -> Div {
+    fn speed_dial_column(&self, width: f32, cx: &mut Context<Self>) -> Div {
         let state = self.app.read(cx);
         let rows = state
             .speed_dial
@@ -525,7 +634,7 @@ impl CallsPage {
         };
         v_flex()
             .debug_selector(|| CALLS_SPEED_DIAL_TAG.into())
-            .w(px(SPEED_DIAL_WIDTH))
+            .w(px(width))
             .h_full()
             .flex_none()
             .child(
@@ -537,11 +646,10 @@ impl CallsPage {
                     .items_center()
                     .justify_between()
                     .child(
-                        div()
+                        read_heading("speed-dial-title", tr("calls.page.speed_dial"))
                             .text_size(theme::text_body())
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::text())
-                            .child(tr("calls.page.speed_dial")),
+                            .text_color(theme::text()),
                     )
                     .child(
                         div()
@@ -553,19 +661,131 @@ impl CallsPage {
                             .rounded(px(6.))
                             .cursor_pointer()
                             .hover(|button| button.bg(theme::row_hover()))
-                            .tooltip(|window, cx| {
-                                gpui_kit::component::tooltip::Tooltip::new(tr(
-                                    "calls.page.speed_dial_add",
-                                ))
-                                .build(window, cx)
-                            })
+                            .icon_button_named(tr("calls.page.speed_dial_add"))
                             .child(symbol("person_add", 18., theme::text_soft()))
-                            .on_click(cx.listener(|this, _, window, cx| {
+                            .on_press(cx.listener(|this, _, window, cx| {
                                 this.open_speed_dial_add(window, cx)
                             })),
                     ),
             )
             .child(body.flex_1().min_h_0())
+    }
+
+    fn show_details(&mut self, row: Option<CallRow>, cx: &mut Context<Self>) {
+        self.details = row;
+        cx.notify();
+    }
+
+    /// Takes the place of the speed dial, as in Teams.
+    fn details_column(&self, row: &CallRow, width: f32, cx: &mut Context<Self>) -> Div {
+        let state = self.app.read(cx);
+        let can_call = !row.meeting && row.user_id.is_some();
+        let (call_app, call_row) = (self.app.clone(), row.clone());
+        let (chat_app, chat_row) = (self.app.clone(), row.clone());
+        let line = |id: &'static str, text: String, color| {
+            read_text(id, text)
+                .text_center()
+                .text_size(theme::text_label())
+                .text_color(color)
+        };
+        v_flex()
+            .debug_selector(|| CALLS_DETAILS_TAG.into())
+            .w(px(width))
+            .h_full()
+            .flex_none()
+            .child(
+                h_flex()
+                    .h(px(HISTORY_HEADER_HEIGHT))
+                    .flex_none()
+                    .px(px(PAGE_PADDING - 6.))
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .id("call-details-back")
+                            .debug_selector(|| DETAILS_BACK_TAG.into())
+                            .size(px(ROW_CALL_SIZE))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .hover(|button| button.bg(theme::row_hover()))
+                            .icon_button_named(tr("calls.meeting.back_to_form"))
+                            .child(icon(IconName::ArrowLeft, 16., theme::text_soft()))
+                            .on_press(cx.listener(|this, _, _, cx| this.show_details(None, cx))),
+                    )
+                    .child(
+                        read_heading("call-details-title", tr("calls.page.details"))
+                            .text_size(theme::text_body())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text()),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .id("calls-details-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scrollbar()
+                    .p(px(PAGE_PADDING))
+                    .gap(px(8.))
+                    .items_center()
+                    .child(row_avatar(&state.directory, row, DETAILS_AVATAR_SIZE))
+                    .child(
+                        read_text("call-details-name", row.title.clone())
+                            .text_center()
+                            .text_size(theme::text_heading())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text()),
+                    )
+                    .child(line(
+                        "call-details-kind",
+                        row.subline.clone(),
+                        if row.missed {
+                            theme::red_soft()
+                        } else {
+                            theme::text_soft()
+                        },
+                    ))
+                    .child(line(
+                        "call-details-when",
+                        row.when_label.clone(),
+                        theme::text_muted(),
+                    ))
+                    .child(
+                        h_flex()
+                            .pt(px(8.))
+                            .gap(px(8.))
+                            .flex_wrap()
+                            .justify_center()
+                            .when(can_call, |buttons| {
+                                buttons.child(
+                                    Button::new("call-details-call")
+                                        .primary()
+                                        .icon(IconName::Phone)
+                                        .label(tr("common.call"))
+                                        .on_click(move |_, _, cx| {
+                                            call_app.update(cx, |state, cx| {
+                                                state.call_back_from_history(&call_row, cx)
+                                            })
+                                        }),
+                                )
+                            })
+                            .when(state.can_open_chat_of_call_row(row), |buttons| {
+                                buttons.child(
+                                    Button::new("call-details-chat")
+                                        .icon(IconName::MessageSquare)
+                                        .label(tr("calls.page.open_chat"))
+                                        .on_click(move |_, _, cx| {
+                                            chat_app.update(cx, |state, cx| {
+                                                state.open_chat_of_call_row(&chat_row, cx)
+                                            })
+                                        }),
+                                )
+                            }),
+                    ),
+            )
     }
 
     fn dial_column(&self, window_width: f32, cx: &mut Context<Self>) -> Div {
@@ -612,6 +832,7 @@ impl CallsPage {
         } else {
             window_height.max(FALLBACK_VIEWPORT)
         };
+        let page = cx.weak_entity();
         let state = self.app.read(cx);
         let visible = state
             .calls_list
@@ -623,6 +844,7 @@ impl CallsPage {
         for entry in &state.calls_list.entries()[visible.range.clone()] {
             list = list.child(match entry {
                 ListEntry::Empty(text) => empty_row(text),
+                ListEntry::Expired => expired_row(),
                 ListEntry::Call(row) => call_row(
                     &self.app,
                     row,
@@ -630,7 +852,15 @@ impl CallsPage {
                     row.user_id
                         .as_deref()
                         .is_some_and(|user_id| state.on_speed_dial(user_id)),
+                    (self.details.as_ref()).is_some_and(|shown| shown.key == row.key),
                     &state.directory,
+                    {
+                        let (page, row) = (page.clone(), row.clone());
+                        move |_, cx| {
+                            page.update(cx, |page, cx| page.show_details(Some(row.clone()), cx))
+                                .ok();
+                        }
+                    },
                 ),
             });
         }
@@ -661,17 +891,17 @@ impl CallsPage {
                     .child(
                         // As tall as a filter: the title is as far from the top with
                         // the filters under it as with the filters beside it.
-                        div()
+                        read_heading("calls-history-title", tr("calls.page.history"))
                             .debug_selector(|| CALLS_HISTORY_TITLE_TAG.into())
                             .h(px(HISTORY_FILTER_HEIGHT))
                             .flex()
                             .items_center()
                             .text_size(theme::text_body())
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::text())
-                            .child(tr("calls.page.history")),
+                            .text_color(theme::text()),
                     )
-                    .child(history_filters(&self.app, filter)),
+                    .child(history_filters(&self.app, filter))
+                    .child(history_search(&self.search)),
             )
             .child(with_top_edge(
                 div()
@@ -691,6 +921,7 @@ impl Render for CallsPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let window_height = f32::from(window.viewport_size().height);
         let window_width = f32::from(window.viewport_size().width);
+        let wide = shows_speed_dial(window_width);
         v_flex()
             .debug_selector(|| "shell/islands/main".into())
             .flex_1()
@@ -707,12 +938,27 @@ impl Render for CallsPage {
                     .px(px(PAGE_PADDING))
                     .items_center()
                     .child(
-                        div()
+                        read_heading("calls-title", tr("calls.page.title"))
                             .text_size(theme::text_heading())
                             .font_weight(FontWeight::BOLD)
-                            .text_color(theme::text())
-                            .child(tr("calls.page.title")),
-                    ),
+                            .text_color(theme::text()),
+                    )
+                    .when(!wide, |header| {
+                        header.child(div().flex_1()).child(
+                            Button::new("calls-speed-dial-toggle")
+                                .debug_selector(|| CALLS_SPEED_DIAL_TOGGLE_TAG.into())
+                                .ghost()
+                                .icon(IconName::Users)
+                                .label(tr("calls.page.speed_dial"))
+                                .selected(self.speed_dial_open)
+                                .toggled(self.speed_dial_open)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.speed_dial_open = !this.speed_dial_open;
+                                    this.details = None;
+                                    cx.notify();
+                                })),
+                        )
+                    }),
             )
             .child(div().w_full().h(px(1.)).flex_none().bg(theme::border()))
             .child(
@@ -720,14 +966,123 @@ impl Render for CallsPage {
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .child(self.dial_column(window_width, cx))
+                    .child(match self.details.as_ref().filter(|_| !wide) {
+                        Some(row) => self.details_column(row, dial_width(window_width), cx),
+                        None if !wide && self.speed_dial_open => {
+                            self.speed_dial_column(dial_width(window_width), cx)
+                        }
+                        None => self.dial_column(window_width, cx),
+                    })
                     .child(div().w(px(1.)).h_full().flex_none().bg(theme::border()))
                     .child(self.history_column(window_height, cx))
-                    .when(shows_speed_dial(window_width), |columns| {
+                    .when(wide, |columns| {
                         columns
                             .child(div().w(px(1.)).h_full().flex_none().bg(theme::border()))
-                            .child(self.speed_dial_column(cx))
+                            .child(match self.details.as_ref() {
+                                Some(row) => self.details_column(row, SPEED_DIAL_WIDTH, cx),
+                                None => self.speed_dial_column(SPEED_DIAL_WIDTH, cx),
+                            })
                     }),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use gpui_kit::{
+        AppContext as _, Modifiers, TestAppContext, VisualTestContext, WindowOptions, px, size,
+    };
+    use store::Store;
+
+    use super::{
+        CALLS_DETAILS_TAG, CALLS_SPEED_DIAL_TAG, CALLS_SPEED_DIAL_TOGGLE_TAG, CallsPage,
+        DETAILS_BACK_TAG,
+    };
+    use crate::app_state::{AppState, Mode};
+    use crate::call::ListEntry;
+
+    #[gpui_kit::test]
+    fn a_click_on_a_call_shows_its_details_and_calls_nobody(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let mode = Mode {
+            demo: true,
+            ..Mode::default()
+        };
+        let app = cx.new(|_| AppState::new(store, mode));
+        app.update(cx, |state, cx| {
+            state.refresh_call_history(cx);
+            state.rebuild_calls_list(cx);
+        });
+        let page_app = app.clone();
+        let (handle, _) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| CallsPage::new(page_app, window, cx))
+            })
+            .unwrap()
+        });
+        let mut visual = VisualTestContext::from_window(handle, cx);
+        visual.simulate_resize(size(px(1400.), px(900.)));
+        visual.run_until_parked();
+        let click = |visual: &mut VisualTestContext, tag: &'static str| {
+            let bounds = visual.debug_bounds(tag).expect(tag);
+            visual.simulate_click(bounds.center(), Modifiers::default());
+            visual.run_until_parked();
+        };
+        click(&mut visual, "call-demo-call-2");
+        assert!(visual.debug_bounds(CALLS_DETAILS_TAG).is_some());
+        assert!(visual.debug_bounds(CALLS_SPEED_DIAL_TAG).is_none());
+        app.read_with(&visual, |state, _| assert!(state.call.is_none()));
+        click(&mut visual, DETAILS_BACK_TAG);
+        assert!(visual.debug_bounds(CALLS_SPEED_DIAL_TAG).is_some());
+
+        visual.simulate_resize(size(px(1000.), px(900.)));
+        visual.run_until_parked();
+        assert!(visual.debug_bounds(CALLS_SPEED_DIAL_TAG).is_none());
+        click(&mut visual, CALLS_SPEED_DIAL_TOGGLE_TAG);
+        assert!(visual.debug_bounds(CALLS_SPEED_DIAL_TAG).is_some());
+        click(&mut visual, CALLS_SPEED_DIAL_TOGGLE_TAG);
+        assert!(visual.debug_bounds(CALLS_SPEED_DIAL_TAG).is_none());
+    }
+
+    #[gpui_kit::test]
+    fn the_search_filters_the_history_until_the_page_is_built_again(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let mode = Mode {
+            demo: true,
+            ..Mode::default()
+        };
+        let app = cx.new(|_| AppState::new(store, mode));
+        app.update(cx, |state, cx| {
+            state.refresh_call_history(cx);
+            state.rebuild_calls_list(cx);
+        });
+        let page_app = app.clone();
+        let (handle, page) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| CallsPage::new(page_app, window, cx))
+            })
+            .unwrap()
+        });
+        let mut visual = VisualTestContext::from_window(handle, cx);
+        visual.simulate_resize(size(px(1400.), px(900.)));
+        visual.run_until_parked();
+        let entries = |visual: &VisualTestContext| {
+            app.read_with(visual, |state, _| state.calls_list.entries().to_vec())
+        };
+        let all = entries(&visual);
+        let search = page.read_with(&visual, |page, _| page.search.clone());
+        visual.update(|window, cx| search.update(cx, |state, cx| state.focus(window, cx)));
+        visual.simulate_input("nobody has this name");
+        visual.run_until_parked();
+        assert!(matches!(entries(&visual)[0], ListEntry::Empty(_)));
+        visual.update(|window, cx| {
+            let app = app.clone();
+            cx.new(|cx| CallsPage::new(app, window, cx))
+        });
+        assert_eq!(entries(&visual), all);
     }
 }

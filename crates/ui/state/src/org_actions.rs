@@ -16,18 +16,26 @@ pub enum OpenTarget {
     Channel(usize),
     /// A chat or channel by id; waits until a sync has brought it into the sidebar.
     Conversation(String),
+    /// A message of a chat or channel, from a notification. Waits until the org knows the chat.
+    Message {
+        conversation_id: String,
+        message_id: String,
+    },
+    /// The Activity tab.
+    Activity,
 }
 
 /// What the window does for an org: show it, or leave it after Microsoft refused its sign-in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OrgRequest {
-    /// Show `org`, then open `open_conversation` once that org knows it.
-    Show {
-        org: Org,
-        open_conversation: Option<String>,
-    },
+    /// Show `org`, then open `open` once that org knows it.
+    Show { org: Org, open: Option<OpenTarget> },
     /// Open the target in the org that knows it.
     Open(OpenTarget),
+    /// Show the account with this name, or the default one.
+    Account(Option<String>),
+    /// Show this org of its account and open the target there, from another account's window.
+    OpenHere(OpenTarget),
     /// Go back to the home org, stop the refused guest org and say so.
     Refused(String),
     /// The guest org removed the account: close it if it is open, and drop it from the list.
@@ -81,12 +89,23 @@ impl AppState {
     }
 
     /// Orgs to offer in the account menu; a single org needs no switcher, like Teams.
-    pub fn switchable_orgs(&self) -> &[Org] {
-        if self.orgs.list.len() > 1 {
-            &self.orgs.list
-        } else {
-            &[]
+    pub fn switchable_orgs(&self) -> Vec<&Org> {
+        let on = |org: &&Org| self.orgs.is_on(org);
+        let orgs: Vec<&Org> = self.orgs.list.iter().filter(on).collect();
+        if orgs.len() > 1 { orgs } else { Vec::new() }
+    }
+
+    /// Takes which orgs of the account are switched off. Only the org the account shows saves it.
+    pub fn take_orgs_off(&mut self, off: Vec<String>, save: bool, cx: &mut Context<Self>) {
+        if self.orgs.off == off {
+            return;
         }
+        self.orgs.off = off;
+        if save {
+            self.save_orgs(&self.orgs);
+        }
+        cx.emit(AppEvent::Status);
+        cx.notify();
     }
 
     /// Chats with new messages in `org`, for the account menu; zero for this state's own org.
@@ -113,23 +132,63 @@ impl AppState {
     /// Whether any org in the switcher needs the user to sign in again.
     pub fn any_org_needs_sign_in(&self) -> bool {
         self.switchable_orgs()
-            .iter()
+            .into_iter()
             .any(|org| self.org_needs_sign_in(org))
     }
 
-    /// Switches the window to `org` in place. `open_conversation` opens that chat once the org has loaded.
-    pub fn switch_org(
-        &mut self,
-        org: &Org,
-        open_conversation: Option<&str>,
-        cx: &mut Context<Self>,
-    ) {
-        if self.orgs.is_active(org) && open_conversation.is_none() {
+    /// Switches the window to `org` in place.
+    pub fn switch_org(&mut self, org: &Org, cx: &mut Context<Self>) {
+        if self.orgs.is_active(org) {
             return;
         }
         cx.emit(AppEvent::Org(OrgRequest::Show {
             org: org.clone(),
-            open_conversation: open_conversation.map(str::to_owned),
+            open: None,
+        }));
+    }
+
+    /// Shows `org` of this account, also from another account's window.
+    pub fn bring_org(&mut self, org: &Org, cx: &mut Context<Self>) {
+        cx.emit(AppEvent::Org(OrgRequest::Show {
+            org: org.clone(),
+            open: None,
+        }));
+    }
+
+    /// Brings this org to the window with its Activity tab, also from another account.
+    pub fn show_activity_here(&mut self, cx: &mut Context<Self>) {
+        cx.emit(AppEvent::Org(OrgRequest::OpenHere(OpenTarget::Activity)));
+    }
+
+    /// Brings this org to the window, also from another account, and opens the message.
+    pub fn show_message_here(
+        &mut self,
+        conversation_id: String,
+        message_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let target = OpenTarget::Message {
+            conversation_id,
+            message_id,
+        };
+        cx.emit(AppEvent::Org(OrgRequest::OpenHere(target)));
+    }
+
+    /// Switches the window to `org` and opens the message a notification stands for once the org
+    /// knows its chat.
+    pub fn switch_org_to_message(
+        &mut self,
+        org: &Org,
+        conversation_id: String,
+        message_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        cx.emit(AppEvent::Org(OrgRequest::Show {
+            org: org.clone(),
+            open: Some(OpenTarget::Message {
+                conversation_id,
+                message_id,
+            }),
         }));
     }
 
@@ -139,7 +198,7 @@ impl AppState {
             return;
         }
         if let Some(home) = self.orgs.list.iter().find(|org| !org.guest).cloned() {
-            self.switch_org(&home, None, cx);
+            self.switch_org(&home, cx);
         }
     }
 
@@ -231,6 +290,7 @@ impl AppState {
             self.call_output = crate::call::load_output(&self.store);
             self.second_ringer = crate::call::second_ringer::load_second_ringer(&self.store);
             self.headset_buttons = crate::call::headset_buttons::load_headset_buttons(&self.store);
+            self.incoming_noise = crate::call::incoming_noise::load_incoming_noise(&self.store);
             self.reload_chat_settings(cx);
             self.refresh_caption_attribution(cx);
             self.reload_spellcheck_settings(cx);
@@ -242,6 +302,8 @@ impl AppState {
             // a Graph preflight can finish before another view observes us.
             self.cancel_org_foreground_operations();
         }
+        // A header lets go of its call when it is hidden, and follows it again when it shows.
+        cx.emit(AppEvent::LiveMeeting);
     }
 
     fn save_orgs(&self, orgs: &Orgs) -> bool {
@@ -250,7 +312,7 @@ impl AppState {
         }
         let saved = Orgs::path(&self.account).map(|path| orgs.save(&path));
         if let Some(Err(error)) = &saved {
-            crate::diagnostics::record(format!(
+            self.diagnostics.record(format!(
                 "orgs: {} not saved: {error}",
                 app_base::orgs::ORGS_FILE
             ));

@@ -1,3 +1,4 @@
+use app_ui_kit::spoken::read_news;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::{Dialog, DialogFooter};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -122,30 +123,29 @@ impl CreateTeamForm {
         .detach();
         cx.notify();
     }
+}
 
-    fn privacy_options(&self, cx: &mut Context<Self>) -> Div {
-        let option = |id: &'static str, label: String, privacy: TeamPrivacy| {
-            Radio::new(id)
-                .label(label)
-                .checked(self.privacy == privacy)
-                .on_click(cx.listener(move |form, _, _, cx| {
-                    form.privacy = privacy;
-                    cx.notify();
-                }))
-        };
-        v_flex()
-            .gap(px(OPTION_GAP))
-            .child(option(
-                "create-team-private",
-                tr("team_dialog.private"),
-                TeamPrivacy::Private,
-            ))
-            .child(option(
-                "create-team-public",
-                tr("team_dialog.public"),
-                TeamPrivacy::Public,
-            ))
-    }
+/// The choice between a private and a public team.
+pub(super) fn privacy_options<T: 'static>(
+    id: &str,
+    chosen: TeamPrivacy,
+    cx: &Context<T>,
+    choose: impl Fn(&mut T, TeamPrivacy) + Copy + 'static,
+) -> Div {
+    let option = |kind: &str, privacy: TeamPrivacy| {
+        Radio::new(SharedString::from(format!("{id}-{kind}")))
+            .label(tr(&format!("team_dialog.{kind}")))
+            .checked(chosen == privacy)
+            .on_click(cx.listener(move |form, _, window, cx| {
+                choose(form, privacy);
+                window.refresh();
+                cx.notify();
+            }))
+    };
+    v_flex()
+        .gap(px(OPTION_GAP))
+        .child(option("private", TeamPrivacy::Private))
+        .child(option("public", TeamPrivacy::Public))
 }
 
 impl Render for CreateTeamForm {
@@ -157,17 +157,26 @@ impl Render for CreateTeamForm {
             .child(labeled(&tr("team_dialog.name"), Input::new(&self.name)))
             .when_some(problem, |form, problem| {
                 form.child(
-                    div()
+                    read_news("team-problem", problem)
                         .text_size(theme::text_small())
-                        .text_color(theme::red_soft())
-                        .child(problem),
+                        .text_color(theme::red_soft()),
                 )
             })
             .child(labeled(
                 &tr("channel_dialog.description_optional"),
                 Input::new(&self.description),
             ))
-            .child(labeled(&tr("team_dialog.kind"), self.privacy_options(cx)))
+            .child(labeled(
+                &tr("team_dialog.kind"),
+                privacy_options(
+                    "create-team",
+                    self.privacy,
+                    cx,
+                    |form: &mut Self, privacy| {
+                        form.privacy = privacy;
+                    },
+                ),
+            ))
     }
 }
 

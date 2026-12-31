@@ -4,8 +4,8 @@ use super::super::composer::{EditPreview, MAX_REPLIES, Outgoing, ReplyPreview};
 use crate::app_state::Selection;
 use crate::notice::short_error;
 use crate::outbox::{
-    Delivered, deliver, deliver_personal, new_outbox_id, outbox_record, outgoing_of,
-    refresh_personal_conversation,
+    Delivered, client_message_id, deliver, deliver_again, deliver_personal, new_outbox_id,
+    outbox_record, outgoing_of, refresh_personal_conversation,
 };
 use crate::pending_rows::pending_row;
 use crate::rows::{Delivery, Row, message_draft_with_mentions, reply_excerpt};
@@ -26,7 +26,118 @@ enum NewChatResult {
     },
 }
 
+/// The first message of a chat that could not be created. No chat can hold it, so it waits for the
+/// next look into New chat.
+pub(super) struct UnsentNewChat {
+    recipients: Vec<super::super::new_chat::Pick>,
+    topic: Option<String>,
+    outgoing: Outgoing,
+    error: String,
+}
+
+/// People and text of a new chat that was left before its first message.
+pub(super) struct StartedNewChat {
+    recipients: Vec<super::super::new_chat::Pick>,
+    group_name: String,
+    outgoing: Option<Outgoing>,
+}
+
 impl ConversationView {
+    /// Call before the screen of the new chat is cleared. A chat that exists already keeps its
+    /// text itself.
+    pub(super) fn keep_started_new_chat(&mut self, cx: &mut Context<Self>) {
+        let discarded = self
+            .app
+            .update(cx, |state, _| std::mem::take(&mut state.new_chat_discarded));
+        if discarded
+            || !self.draft_active
+            || self.current.is_some()
+            || self.draft_created.is_some()
+            || self.unsent_new_chat.is_some()
+            || self.has_draft_pending()
+        {
+            return;
+        }
+        let draft = self.draft.read(cx);
+        let recipients = draft.chips().to_vec();
+        let group_name = draft.group_name(cx);
+        let outgoing = self.composer.read(cx).unsent(cx).map(|mut outgoing| {
+            // Leaving the box deletes what it had uploaded.
+            outgoing.files.clear();
+            outgoing
+        });
+        if recipients.is_empty() && group_name.is_empty() && outgoing.is_none() {
+            return;
+        }
+        self.started_new_chat = Some(StartedNewChat {
+            recipients,
+            group_name,
+            outgoing,
+        });
+        self.tell_new_chat_kept(cx);
+    }
+
+    fn tell_new_chat_kept(&self, cx: &mut Context<Self>) {
+        let kept = self.started_new_chat.is_some();
+        self.app.update(cx, |state, cx| {
+            state.new_chat_kept = kept;
+            cx.emit(crate::app_state::AppEvent::Sidebar);
+            cx.notify();
+        });
+    }
+
+    pub(super) fn show_started_new_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let kept = self.app.read(cx).new_chat_kept;
+        let Some(started) = self.started_new_chat.take().filter(|_| kept) else {
+            return;
+        };
+        self.draft.update(cx, |draft, cx| {
+            draft.set_group_name(&started.group_name, window, cx);
+            draft.set_chips(started.recipients, cx);
+        });
+        if let Some(outgoing) = started.outgoing {
+            self.composer
+                .update(cx, |composer, cx| composer.restore(&outgoing, window, cx));
+        }
+        self.tell_new_chat_kept(cx);
+    }
+
+    /// Call before the screen of the new chat is cleared.
+    pub(super) fn keep_unsent_new_chat(&mut self, cx: &App) {
+        let failed = self.pending.iter().find_map(|row| match &row.delivery {
+            Delivery::Failed(error) if row.key.starts_with(PENDING_KEY_PREFIX) => {
+                Some((self.pending_outgoing.get(&row.key)?.clone(), error.clone()))
+            }
+            _ => None,
+        });
+        if let Some((outgoing, error)) = failed {
+            let draft = self.draft.read(cx);
+            self.unsent_new_chat = Some(UnsentNewChat {
+                recipients: draft.chips().to_vec(),
+                topic: Some(draft.group_name(cx)).filter(|name| !name.is_empty()),
+                outgoing,
+                error,
+            });
+        }
+    }
+
+    pub(super) fn show_unsent_new_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(unsent) = self.unsent_new_chat.take() else {
+            return;
+        };
+        self.draft.update(cx, |draft, cx| {
+            draft.set_chips(unsent.recipients, cx);
+            draft.set_group_name(unsent.topic.as_deref().unwrap_or_default(), window, cx);
+        });
+        let key = self.next_pending_key();
+        self.push_pending(key.clone(), Utc::now(), &unsent.outgoing, None, cx);
+        if let Some(row) = self.pending.iter_mut().find(|row| row.key == key) {
+            row.delivery = Delivery::Failed(unsent.error);
+        }
+        self.draft_error = Some(crate::i18n::tr("conversation.notice.create_failed"));
+        self.rebuild(true, cx);
+    }
+
     pub(super) fn submit_main(
         &mut self,
         mut outgoing: Outgoing,
@@ -53,6 +164,15 @@ impl ConversationView {
             None => self.send(outgoing, window, cx),
         }
     }
+    pub(super) fn read_kept_unread(&self, cx: &mut Context<Self>) {
+        if self.recap_only {
+            return;
+        }
+        if let Some(chat_id) = self.conversation_id() {
+            self.app
+                .update(cx, |state, cx| state.read_kept_unread(&chat_id, cx));
+        }
+    }
     pub(super) fn typing_root(&self) -> Option<String> {
         match self.current.as_ref().map(|current| &current.mode) {
             Some(ViewMode::Thread(root_id)) => Some(root_id.clone()),
@@ -71,6 +191,7 @@ impl ConversationView {
         else {
             return;
         };
+        let log = state.diagnostics.clone();
         drop(runtime::spawn(async move {
             let sent = engine
                 .send_typing(&conversation_id, thread_root_id.as_deref())
@@ -78,7 +199,7 @@ impl ConversationView {
             if let Err(error) = sent
                 && cfg!(debug_assertions)
             {
-                crate::diagnostics::record(format!("typing indicator not sent: {error}"));
+                log.record(format!("typing indicator not sent: {error}"));
             }
         }));
     }
@@ -304,6 +425,17 @@ impl ConversationView {
         let Some(current) = self.current.as_ref() else {
             return;
         };
+        if outgoing.exceeds_message_size_limit() {
+            self.discard_outbox_row(&id, cx);
+            self.restore_unsent(
+                &crate::i18n::tr("conversation.notice.message_too_large"),
+                &outgoing,
+                reply_root.as_deref(),
+                window,
+                cx,
+            );
+            return;
+        }
         if mode.read_only || mode.demo {
             self.restore_unsent(
                 &crate::i18n::tr("conversation.notice.read_only_nothing_sent"),
@@ -328,6 +460,7 @@ impl ConversationView {
         let conversation_id = current.selection.conversation_id().to_owned();
         let (target, thread_root_id) = self.outbox_route(reply_root.clone());
         let created_at = Utc::now();
+        let tried_before = store.outbox_conversation(&id).ok().flatten().is_some();
         self.push_pending(
             id.clone(),
             created_at,
@@ -347,6 +480,7 @@ impl ConversationView {
         ) {
             store.put_outbox(&record).ok();
         }
+        self.read_kept_unread(cx);
         self.notice = None;
         self.rebuild(false, cx);
         if self.in_feed() {
@@ -419,12 +553,67 @@ impl ConversationView {
         };
 
         let (app, conversation) = (self.app.clone(), conversation_id.clone());
+        let outbox_id = id.clone();
+        let receiver = runtime::spawn(async move {
+            let thread_root_id = thread_root_id.as_deref();
+            if tried_before {
+                deliver_again(
+                    &engine,
+                    &outbox_id,
+                    &conversation_id,
+                    target,
+                    thread_root_id,
+                    &outgoing,
+                )
+                .await
+            } else {
+                deliver(
+                    &engine,
+                    &outbox_id,
+                    &conversation_id,
+                    target,
+                    thread_root_id,
+                    &outgoing,
+                )
+                .await
+            }
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = receiver.await;
+            settle_send(&this, &app, &id, conversation, result, cx);
+        })
+        .detach();
+    }
+    /// For a message that was prepared in a chat the user has left since then.
+    pub(super) fn send_to_other_chat(
+        &mut self,
+        conversation_id: String,
+        outgoing: Outgoing,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let state = self.app.read(cx);
+        let Some(engine) = state.engine.clone() else {
+            return;
+        };
+        let (id, target) = (new_outbox_id(), OutboxTarget::Flat);
+        let record = outbox_record(&id, &conversation_id, target, None, &outgoing, Utc::now());
+        if let Some(record) = record {
+            state.store.put_outbox(&record).ok();
+        }
+        self.app.update(cx, |state, cx| {
+            state.read_kept_unread(&conversation_id, cx);
+            state.begin_outbox_compose(id.clone())
+        });
+        let (app, conversation, outbox_id) =
+            (self.app.clone(), conversation_id.clone(), id.clone());
         let receiver = runtime::spawn(async move {
             deliver(
                 &engine,
+                &outbox_id,
                 &conversation_id,
                 target,
-                thread_root_id.as_deref(),
+                None,
                 &outgoing,
             )
             .await
@@ -511,6 +700,16 @@ impl ConversationView {
                 .update(cx, |draft, cx| draft.focus_query(window, cx));
             return;
         }
+        if outgoing.exceeds_message_size_limit() {
+            self.restore_unsent(
+                &crate::i18n::tr("conversation.notice.message_too_large"),
+                &outgoing,
+                None,
+                window,
+                cx,
+            );
+            return;
+        }
         if self
             .pending
             .iter()
@@ -561,7 +760,7 @@ impl ConversationView {
             );
             return;
         };
-        let user_ids: Vec<String> = recipients.into_iter().map(|pick| pick.user_id).collect();
+        let user_ids: Vec<String> = recipients.iter().map(|pick| pick.user_id.clone()).collect();
         let known_chat = self
             .draft_created
             .as_ref()
@@ -573,9 +772,21 @@ impl ConversationView {
         self.draft_error = None;
         self.notice = None;
         let key = self.next_pending_key();
-        self.push_pending(key.clone(), Utc::now(), &outgoing, None, cx);
+        let created_at = Utc::now();
+        self.push_pending(key.clone(), created_at, &outgoing, None, cx);
         self.rebuild(true, cx);
+        let unsent = UnsentNewChat {
+            recipients,
+            topic: topic.clone(),
+            outgoing: outgoing.clone(),
+            error: String::new(),
+        };
         let recipients_for_finish = user_ids.clone();
+        let to_edit = outgoing.files_to_edit();
+        let (app, store) = (self.app.clone(), self.app.read(cx).store.clone());
+        let outbox_id = new_outbox_id();
+        app.update(cx, |state, _| state.begin_outbox_compose(outbox_id.clone()));
+        let row_id = outbox_id.clone();
         let receiver = runtime::spawn(async move {
             let chat_id = match known_chat {
                 Some(chat_id) => chat_id,
@@ -595,24 +806,44 @@ impl ConversationView {
                     }
                 }
             };
+            let extras = teams_core::MessageExtras {
+                client_message_id: client_message_id(&row_id),
+                ..outgoing.extras()
+            };
+            // From here on the message is in the queue of its chat, like any other.
+            if let Some(record) = outbox_record(
+                &row_id,
+                &chat_id,
+                OutboxTarget::Flat,
+                None,
+                &outgoing,
+                created_at,
+            ) {
+                store.put_outbox(&record).ok();
+            }
             let sent = engine
                 .send_message_with_rekey(
                     &chat_id,
                     &outgoing.html(),
                     None,
                     &outgoing.mentions,
-                    &outgoing.extras(),
+                    &extras,
                 )
                 .await;
             let sent = match sent {
                 Ok(sent) => sent,
                 Err(error) => {
+                    let error = short_error(&error);
+                    store.mark_outbox_failed(&row_id, &error).ok();
+                    // The failed send may have found that the chat has another id by now.
+                    let queued = store.outbox_conversation(&row_id).ok().flatten();
                     return NewChatResult::Failed {
-                        created: Some(chat_id),
-                        error: short_error(&error),
+                        created: Some(queued.unwrap_or(chat_id)),
+                        error,
                     };
                 }
             };
+            store.delete_outbox(&row_id).ok();
             if let Some(preview) = &outgoing.link_preview {
                 let _ = engine
                     .attach_link_preview(
@@ -630,8 +861,24 @@ impl ConversationView {
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = receiver.await;
+            app.update(cx, |state, cx| {
+                state.end_outbox_compose(&outbox_id, false, cx);
+                if let Ok(
+                    NewChatResult::Failed {
+                        created: Some(chat_id),
+                        ..
+                    }
+                    | NewChatResult::Sent { chat_id, .. },
+                ) = &result
+                {
+                    state.outbox_changed(chat_id.clone(), cx);
+                }
+                if let Ok(NewChatResult::Sent { chat_id, .. }) = &result {
+                    state.give_edit_access(chat_id.clone(), to_edit, cx);
+                }
+            });
             this.update_in(cx, |this, _, cx| {
-                this.finish_new_chat(&key, recipients_for_finish, result, cx)
+                this.finish_new_chat(&key, recipients_for_finish, unsent, result, cx)
             })
             .ok();
         })
@@ -650,16 +897,29 @@ impl ConversationView {
         &mut self,
         key: &str,
         user_ids: Vec<String>,
+        unsent: UnsentNewChat,
         result: Result<NewChatResult, tokio::sync::oneshot::error::RecvError>,
         cx: &mut Context<Self>,
     ) {
-        if !self.draft_active || !self.pending.iter().any(|row| row.key == key) {
-            return;
-        }
         let outcome = result.unwrap_or(NewChatResult::Failed {
             created: None,
             error: "cancelled".to_owned(),
         });
+        if !self.draft_active || !self.pending.iter().any(|row| row.key == key) {
+            if let NewChatResult::Failed { created, error } = outcome {
+                log::warn!("chat: new chat not started: {error}");
+                let notice = if created.is_some() {
+                    "conversation.notice.send_failed"
+                } else {
+                    self.unsent_new_chat = Some(UnsentNewChat { error, ..unsent });
+                    "conversation.notice.create_failed"
+                };
+                self.app.update(cx, |state, cx| {
+                    state.raise_notice(crate::i18n::tr(notice), None, cx)
+                });
+            }
+            return;
+        }
         match outcome {
             NewChatResult::Sent {
                 requested,
@@ -681,26 +941,37 @@ impl ConversationView {
                     state.select(Selection::Chat(chat_id), cx);
                 });
             }
-            NewChatResult::Failed { created, error } => {
-                // A failed send may already have rekeyed the 1:1. Retry from the sidebar or
-                // probe again; only a group needs its created id to avoid creating a second one.
-                self.draft_created = created
-                    .clone()
-                    .filter(|_| user_ids.len() != 1)
-                    .map(|id| (user_ids, id));
+            NewChatResult::Failed {
+                created: Some(chat_id),
+                error,
+            } => {
+                log::warn!("chat: first message not sent: {error}");
+                self.show_failed_first_message(chat_id, cx);
+            }
+            NewChatResult::Failed {
+                created: None,
+                error,
+            } => {
                 log::warn!("chat: new chat not started: {error}");
                 if let Some(row) = self.pending.iter_mut().find(|row| row.key == key) {
                     row.delivery = Delivery::Failed(error);
                 }
-                self.draft_error = Some(if created.is_some() {
-                    crate::i18n::tr("conversation.notice.send_failed")
-                } else {
-                    crate::i18n::tr("conversation.notice.create_failed")
-                });
+                self.draft_error = Some(crate::i18n::tr("conversation.notice.create_failed"));
                 self.rebuild(false, cx);
             }
         }
     }
+
+    /// The chat exists, and shows the message that didn't go out.
+    pub(super) fn show_failed_first_message(&mut self, chat_id: String, cx: &mut Context<Self>) {
+        self.clear_pending();
+        self.app.update(cx, |state, cx| {
+            state.reload_sidebar(cx);
+            state.select(Selection::Chat(chat_id), cx);
+        });
+        self.say_after_opening(crate::i18n::tr("message_row.send_failed"), cx);
+    }
+
     pub(super) fn send_demo_new_chat(
         &mut self,
         outgoing: &Outgoing,
@@ -787,11 +1058,13 @@ impl ConversationView {
             teams_core::Draft::from_spans_with_mentions(&spans, &teams_core::mentions(&record))
         };
         if in_chat {
-            // A chat edit keeps its people and bots; an Everyone mention stays text as before.
+            // A chat edit keeps its people, contacts and bots; an Everyone mention stays text as before.
             mentions.retain(|mention| {
                 matches!(
                     mention.target,
-                    graph::MentionTarget::User { .. } | graph::MentionTarget::Bot { .. }
+                    graph::MentionTarget::User { .. }
+                        | graph::MentionTarget::Contact { .. }
+                        | graph::MentionTarget::Bot { .. }
                 )
             });
         } else {
@@ -808,7 +1081,8 @@ impl ConversationView {
             images: Vec::new(),
             files: Vec::new(),
             link_preview: None,
-            importance: Default::default(),
+            importance: record.importance,
+            share_in_main: false,
         };
         self.show_main_composer(cx);
         self.composer
@@ -830,7 +1104,7 @@ impl ConversationView {
         let post = !in_chat && self.in_feed() && record.reply_to_id.is_none();
         Some(Outgoing {
             banner: None,
-            draft: teams_core::Draft::from_markdown(text),
+            draft: crate::emoji::draft_from_markdown(text, &self.app.read(cx).custom_emoji),
             subject: None,
             mentions: mentions
                 .iter()
@@ -847,6 +1121,7 @@ impl ConversationView {
             files: Vec::new(),
             link_preview: None,
             importance: Default::default(),
+            share_in_main: false,
         })
     }
 
@@ -874,6 +1149,7 @@ impl ConversationView {
             self.begin_edit(&key, window, cx);
         }
     }
+
     pub(super) fn send_edit(
         &mut self,
         outgoing: Outgoing,
@@ -906,18 +1182,37 @@ impl ConversationView {
         if self.saving_edits.contains(&edit.message_id) && proposal_id.is_some() {
             return;
         }
+        if outgoing.exceeds_message_size_limit() {
+            self.notice = Some(crate::i18n::tr("conversation.notice.message_too_large"));
+            if proposal_id.is_none() {
+                self.show_main_composer(cx);
+                self.composer
+                    .update(cx, |composer, cx| composer.restore(&outgoing, window, cx));
+            }
+            cx.notify();
+            return;
+        }
         let original = self.own_record(&edit.message_id, cx);
         let preserved = original
             .as_ref()
             .map(teams_core::edit_preserved)
             .unwrap_or_default();
+        let mut added = outgoing.extras();
+        added.importance = (original.as_ref())
+            .filter(|record| proposal_id.is_none() && record.importance != outgoing.importance)
+            .map(|_| outgoing.importance.graph_value());
         let text_html = outgoing.html();
         if (proposal_id.is_none() || mode.demo)
             && let Some(mut record) = original.clone()
         {
-            record.body_html = preserved.wrap_body_html(&text_html);
+            // A new picture shows once Teams has it.
+            record.body_html = preserved.wrap_body_html(&without_new_images(&text_html));
             record.edited_at = Some(Utc::now());
             record.subject = edited_subject(record.subject, subject.as_deref());
+            if proposal_id.is_none() {
+                record.importance = outgoing.importance;
+                teams_core::add_files(&mut record, &added.files);
+            }
             let _ = store.upsert_messages(std::slice::from_ref(&record));
             if record.subject.is_none() {
                 let _ = store.clear_message_subject(&conversation_id, &record.message_id);
@@ -963,18 +1258,22 @@ impl ConversationView {
                         .map_err(|error| short_error(&error));
                 }
                 engine
-                    .edit_post_html(
+                    .edit_post_with(
                         &conversation_id,
                         &edit.message_id,
                         &text_html,
                         &mentions,
                         subject.as_deref(),
+                        &added,
                     )
                     .await
                     .map_err(|error| short_error(&error))
             } else {
                 let session = personal_session.expect("personal session");
                 let messages = chatsvc::personal::messages(&session);
+                let (text_html, mention_entries) =
+                    teams_core::personal_mentions(&text_html, &mentions)
+                        .map_err(|error| short_error(&error))?;
                 let (personal_html, qtd_msgs) = personal_edit_html(&preserved, &text_html);
                 chatsvc::personal::edit_html_with_quotes(
                     &messages,
@@ -982,6 +1281,7 @@ impl ConversationView {
                     &edit.message_id,
                     &personal_html,
                     qtd_msgs.as_deref(),
+                    Some(&mention_entries),
                 )
                 .await
                 .map_err(|error| error.to_string())
@@ -989,7 +1289,11 @@ impl ConversationView {
         });
         let window_handle = window.window_handle();
         cx.spawn(async move |this, cx| {
-            let failed = !matches!(receiver.await, Ok(Ok(())));
+            let saved = receiver.await;
+            if let Ok(Err(error)) = &saved {
+                log::warn!("chat: edit not saved: {error}");
+            }
+            let failed = !matches!(saved, Ok(Ok(())));
             if failed
                 && !agent_edit
                 && let Some(record) = &original
@@ -1133,6 +1437,17 @@ fn edited_subject(stored: Option<String>, edited: Option<&str>) -> Option<String
     }
 }
 
+fn without_new_images(html: &str) -> String {
+    let mut rest = html;
+    let mut kept = String::with_capacity(html.len());
+    while let Some((before, after)) = rest.split_once("<img src=\"../hostedContents/") {
+        kept.push_str(before);
+        rest = after.split_once('>').map_or("", |(_, after)| after);
+    }
+    kept.push_str(rest);
+    kept
+}
+
 fn personal_edit_html(
     preserved: &teams_core::EditPreserved,
     text_html: &str,
@@ -1178,6 +1493,9 @@ fn settle_send(
         let told = crate::agent_direct::delivery_result(&result);
         cx.update(|_, cx| crate::agent_api::settle_delivery(id, told, cx))
             .ok();
+    }
+    if matches!(result, Ok(Ok(_))) {
+        app.update(cx, |state, cx| state.give_sent_edit_access(id, cx));
     }
     let mut result = Some(result);
     let handed = this.update(cx, |this, cx| {

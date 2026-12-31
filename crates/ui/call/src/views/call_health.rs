@@ -1,10 +1,11 @@
+use app_ui_kit::spoken::{SpokenControl as _, counted, joined, read_heading, read_text};
 use calling::NetworkLevel;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
 
-use super::call_banner::{banner_text, call_banner};
+use super::call_banner::{banner_text, call_banner, close_button};
 use super::call_organizer::pill;
 use super::camera_menu::MENU_WIDTH;
 use super::widgets::symbol;
@@ -23,7 +24,7 @@ pub const HEALTH_BANNER_TAG: &str = "shell/islands/main/call-health-banner";
 pub const HEALTH_ACTION_TAG: &str = "shell/islands/main/call-health-banner/action";
 pub const HEALTH_CLOSE_TAG: &str = "shell/islands/main/call-health-banner/close";
 
-fn dark_text() -> Hsla {
+pub(super) fn dark_text() -> Hsla {
     hsla(0., 0., 0.08, 1.)
 }
 
@@ -63,20 +64,22 @@ fn signal_bars(level: NetworkLevel) -> Div {
         }))
 }
 
-fn section_title(title: String) -> Div {
-    div()
+fn section_title(title: String) -> Stateful<Div> {
+    read_heading(title.clone(), title)
         .text_size(theme::text_small())
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(theme::text_muted())
-        .child(title)
 }
 
-fn row(label: impl Into<SharedString>, value: String) -> Div {
+fn row(label: impl Into<SharedString>, value: String) -> Stateful<Div> {
+    let label = label.into();
     h_flex()
+        .id(label.clone())
+        .text_reading(counted(&label, &value))
         .w_full()
         .justify_between()
         .text_size(theme::text_label())
-        .child(div().text_color(theme::text_muted()).child(label.into()))
+        .child(div().text_color(theme::text_muted()).child(label))
         .child(value)
 }
 
@@ -132,10 +135,9 @@ fn health_popover(model: &CallModel) -> Div {
         .p(px(POPOVER_PADDING))
         .gap(px(12.))
         .child(
-            div()
+            read_heading("title", tr("calls.health.title"))
                 .text_size(px(15.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(tr("calls.health.title")),
+                .font_weight(FontWeight::SEMIBOLD),
         )
         .child(
             v_flex()
@@ -149,16 +151,14 @@ fn health_popover(model: &CallModel) -> Div {
                 .gap(px(6.))
                 .child(section_title(tr("calls.health.encryption")))
                 .child(
-                    div()
+                    read_text("secured", tr("calls.health.secured"))
                         .text_size(theme::text_label())
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(tr("calls.health.secured")),
+                        .font_weight(FontWeight::SEMIBOLD),
                 )
                 .children(transport.map(|line| {
-                    div()
+                    read_text(line.clone(), line)
                         .text_size(theme::text_label())
                         .text_color(theme::text_muted())
-                        .child(line)
                 })),
         )
 }
@@ -173,6 +173,10 @@ pub fn health_indicator(app: &Entity<AppState>, model: &CallModel) -> Option<Any
             .offset(px(8.))
             .trigger(
                 Button::new("call-health")
+                    .accessibility_label(joined([
+                        tr("calls.health.title"),
+                        level_text(level).to_owned(),
+                    ]))
                     .ghost()
                     .p_0()
                     .h(px(INDICATOR_HEIGHT))
@@ -223,7 +227,7 @@ pub fn health_banner(app: &Entity<AppState>, model: &CallModel) -> Option<AnyEle
                             .min_w_0()
                             .flex_shrink_1()
                             .debug_selector(|| HEALTH_ACTION_TAG.into())
-                            .on_click(move |_, _, cx| {
+                            .on_press(move |_, _, cx| {
                                 action_app.update(cx, |state, cx| match banner {
                                     HealthBanner::Network => {
                                         state.set_call_incoming_video(false, cx)
@@ -233,19 +237,9 @@ pub fn health_banner(app: &Entity<AppState>, model: &CallModel) -> Option<AnyEle
                             }),
                     )
                     .child(
-                        div()
-                            .id("call-health-close")
+                        close_button("call-health-close")
                             .debug_selector(|| HEALTH_CLOSE_TAG.into())
-                            .size(px(24.))
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .justify_center()
-                            .rounded_full()
-                            .cursor_pointer()
-                            .hover(|button| button.bg(dark_text().opacity(0.12)))
-                            .child(symbol("close", 16., dark_text()))
-                            .on_click(move |_, _, cx| {
+                            .on_press(move |_, _, cx| {
                                 close_app.update(cx, |state, cx| {
                                     state.close_call_health_banner(banner, cx)
                                 })

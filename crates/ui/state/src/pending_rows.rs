@@ -42,6 +42,7 @@ pub fn pending_row(
         series: Series::default(),
         time: app_base::format::clock_label(&created_at.with_timezone(&Local)),
         day_header: None,
+        group_day: None,
         blocks: pending_blocks(outgoing),
         mentions_me: false,
         jumbo: (outgoing.replies.is_empty()
@@ -51,6 +52,7 @@ pub fn pending_row(
         .flatten(),
         edited: false,
         deleted: false,
+        expired: false,
         reactions: Vec::new(),
         images: outgoing
             .images
@@ -74,6 +76,7 @@ pub fn pending_row(
         sent_previews: Vec::new(),
         voice_notes: Vec::new(),
         thread: None,
+        replied_in: None,
         adaptive_cards: Vec::new(),
         link_preview: outgoing.link_preview.clone(),
         meeting_link: teams_core::meeting_link_in_html(&outgoing.html()),
@@ -98,6 +101,8 @@ pub fn pending_row(
         receipt_label: None,
         own: true,
         forwarded: false,
+        bot_notes: None,
+        policy_mark: None,
         translation: None,
         call: None,
     }
@@ -129,6 +134,7 @@ mod tests {
             files: Vec::new(),
             link_preview: None,
             importance: Default::default(),
+            share_in_main: false,
         };
         let row = pending_row(
             "key".to_owned(),

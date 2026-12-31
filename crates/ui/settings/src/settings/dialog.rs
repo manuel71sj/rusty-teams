@@ -1,6 +1,7 @@
 use app_calendar_state::CalendarState;
 use app_ui_kit::settings_controls::PAGE_PADDING;
 use app_ui_kit::settings_search;
+use app_ui_kit::spoken::{SpokenControl as _, announcement, read_heading};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -17,7 +18,7 @@ use super::nav::{NavLayout, NavSearch, first_match, label, matches, render_nav};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use super::sign_in_browser_form::SignInBrowserForm;
 use super::translation_provider_form::TranslationProviderForm;
-use super::{about, appearance, calendar, calls, chats, files, general, notifications};
+use super::{about, accounts, appearance, calendar, calls, chats, files, general, notifications};
 use crate::active_locale::localized_input;
 use crate::agents::AgentsSettings;
 use crate::app_state::AppState;
@@ -30,6 +31,9 @@ use crate::views::settings_rows::ROW_INSET;
 use crate::views::widgets::icon;
 use crate::window_corners::WindowCorners as _;
 
+use super::people_list::{PeopleKind, PeopleList};
+use super::privacy::PrivacyView;
+
 pub const BODY_SCROLL_DIVIDER: &str = "settings/main/body/divider-scroll";
 const BACKDROP_OPACITY: f32 = 0.55;
 pub(super) const PANEL_RADIUS: f32 = 10.;
@@ -39,6 +43,7 @@ const COMPACT_BELOW_WIDTH: f32 = 1100.;
 const COMPACT_BELOW_HEIGHT: f32 = 720.;
 const NAV_WIDTH: f32 = 280.;
 const PADDING: f32 = 24.;
+const MAX_WIDTH: f32 = NAV_WIDTH + CONTENT_MAX_WIDTH + 2. * PADDING;
 const SEARCH_HEIGHT: f32 = 32.;
 
 pub enum SettingsDialogEvent {
@@ -48,14 +53,17 @@ pub enum SettingsDialogEvent {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DialogMetrics {
     pub inset: f32,
+    pub width: f32,
     pub nav_width: f32,
     pub padding: f32,
 }
 
 pub fn metrics(window_width: f32, window_height: f32) -> DialogMetrics {
     let compact = window_width < COMPACT_BELOW_WIDTH || window_height < COMPACT_BELOW_HEIGHT;
+    let inset = if compact { 24. } else { 48. };
     DialogMetrics {
-        inset: if compact { 24. } else { 48. },
+        inset,
+        width: (window_width - 2. * inset).min(MAX_WIDTH),
         nav_width: NAV_WIDTH,
         padding: PADDING,
     }
@@ -79,6 +87,8 @@ pub struct SettingsDialog {
     section: SettingsSection,
     devices: Option<Entity<DevicesView>>,
     help: Option<Entity<HelpView>>,
+    privacy: Option<Entity<PrivacyView>>,
+    interpreters: Option<Entity<PeopleList>>,
     mcp: Option<Entity<McpView>>,
     agents: Option<Entity<AgentsSettings>>,
     google_client: Option<Entity<GoogleClientForm>>,
@@ -128,6 +138,8 @@ impl SettingsDialog {
             section,
             devices: None,
             help: None,
+            privacy: None,
+            interpreters: None,
             mcp: None,
             agents: None,
             google_client: None,
@@ -165,20 +177,45 @@ impl SettingsDialog {
                 self.help = Some(cx.new(|cx| HelpView::new(app, cx)));
             } else if let Some(help) = self.help.as_ref() {
                 help.update(cx, |view, cx| {
-                    view.reload_bundles();
+                    view.reload_bundles(cx);
                     cx.notify();
                 });
             }
         } else {
             self.help = None;
         }
+        if section == SettingsSection::Appearance {
+            if self.interpreters.is_none() {
+                let (app, kind) = (self.app.clone(), PeopleKind::SignInterpreters);
+                self.interpreters = Some(cx.new(|cx| PeopleList::new(app, kind, window, cx)));
+            }
+        } else {
+            self.interpreters = None;
+        }
+        if section == SettingsSection::Privacy {
+            if self.privacy.is_none() {
+                let app = self.app.clone();
+                self.privacy = Some(cx.new(|cx| PrivacyView::new(app, window, cx)));
+            }
+        } else {
+            self.privacy = None;
+        }
         if section == SettingsSection::Calls {
-            self.app
-                .update(cx, |state, cx| state.refresh_caption_attribution(cx));
+            self.app.update(cx, |state, cx| {
+                state.refresh_caption_attribution(cx);
+                state.refresh_second_call(cx);
+            });
         }
         if section == SettingsSection::Mcp && self.mcp.is_none() {
             let app = self.app.clone();
-            self.mcp = Some(cx.new(|cx| McpView::new(app, window, cx)));
+            let mcp = cx.new(|cx| McpView::new(app, window, cx));
+            cx.observe(&mcp, |dialog, _, cx| {
+                if dialog.section == SettingsSection::Mcp {
+                    cx.notify();
+                }
+            })
+            .detach();
+            self.mcp = Some(mcp);
         }
         if section == SettingsSection::Agents && self.agents.is_none() {
             self.agents = crate::agents::runs_handle(cx)
@@ -299,8 +336,19 @@ impl SettingsDialog {
                 notifications::render(&self.center, &self.app, &self.calendar, cx)
                     .into_any_element()
             }
-            SettingsSection::Appearance => appearance::render(&self.app, cx).into_any_element(),
+            SettingsSection::Appearance => {
+                let sign_language = self.app.read(cx).sign_language().enabled;
+                let interpreters = self.interpreters.clone().filter(|_| sign_language);
+                appearance::render(&self.app, cx)
+                    .children(interpreters)
+                    .into_any_element()
+            }
             SettingsSection::Chats => chats::render(&self.app, cx).into_any_element(),
+            SettingsSection::Privacy => self
+                .privacy
+                .clone()
+                .map_or_else(|| div().into_any_element(), |view| view.into_any_element()),
+            SettingsSection::Accounts => accounts::render(&self.app, cx).into_any_element(),
             SettingsSection::Files => files::render(&self.app, cx).into_any_element(),
             SettingsSection::Calls => calls::render(&self.center, &self.app, cx).into_any_element(),
             SettingsSection::Calendar => {
@@ -353,11 +401,12 @@ impl SettingsDialog {
                     .line_height(px(28.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme::text())
-                    .child(label(self.section)),
+                    .child(read_heading("settings-page-title", label(self.section))),
             )
             .child(
                 div()
                     .id("settings-close")
+                    .button_named(tr("common.close"))
                     .debug_selector(|| "settings/main/header/close".into())
                     .size(px(CLOSE_SIZE))
                     .flex_none()
@@ -367,7 +416,7 @@ impl SettingsDialog {
                     .rounded(px(6.))
                     .cursor_pointer()
                     .hover(|button| button.bg(theme::popup_hover()))
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(SettingsDialogEvent::Close)))
+                    .on_press(cx.listener(|_, _, _, cx| cx.emit(SettingsDialogEvent::Close)))
                     .child(icon(IconName::X, 16., theme::text_muted())),
             )
     }
@@ -475,13 +524,15 @@ impl Render for SettingsDialog {
             .child(
                 h_flex()
                     .id("settings-dialog")
+                    .role(Role::Dialog)
+                    .aria_label(tr("common.settings"))
                     .debug_selector(|| "settings".into())
                     .track_focus(&self.focus_handle)
                     .on_key_down(cx.listener(Self::on_key_down))
                     .absolute()
                     .top(px(metrics.inset))
-                    .left(px(metrics.inset))
-                    .right(px(metrics.inset))
+                    .left((viewport.width - px(metrics.width)) / 2.)
+                    .w(px(metrics.width))
                     .bottom(px(metrics.inset))
                     .overflow_hidden()
                     .rounded(px(PANEL_RADIUS))
@@ -489,6 +540,13 @@ impl Render for SettingsDialog {
                     .text_color(theme::text())
                     .occlude()
                     .child(nav)
+                    .when(
+                        !query.trim().is_empty() && matches(self.section, &query),
+                        |dialog| {
+                            // Typing can show another page.
+                            dialog.child(announcement("settings-found-page", label(self.section)))
+                        },
+                    )
                     .child(
                         v_flex()
                             .debug_selector(|| "settings/main".into())
@@ -496,6 +554,9 @@ impl Render for SettingsDialog {
                             .min_w_0()
                             .h_full()
                             .child(self.header(metrics, cx))
+                            .when(self.section == SettingsSection::Mcp, |panel| {
+                                panel.children(super::mcp::save_warning(cx))
+                            })
                             .child(with_top_edge(body, &self.body_scroll, BODY_SCROLL_DIVIDER)),
                     ),
             )
@@ -511,6 +572,8 @@ mod tests {
     fn small_windows_get_the_compact_inset() {
         assert_eq!(metrics(1280., 800.).inset, 48.);
         assert_eq!(metrics(960., 640.).inset, 24.);
+        assert_eq!(metrics(960., 640.).width, 912.);
+        assert_eq!(metrics(2560., 1440.).width, 1072.);
         assert_eq!(metrics(1280., 640.).inset, 24.);
     }
 

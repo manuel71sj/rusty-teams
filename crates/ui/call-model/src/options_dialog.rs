@@ -40,8 +40,24 @@ impl OptionsDialog {
         }
     }
 
+    /// Only an organization that asks for a reason needs this.
+    pub fn label_reason_missing(&self) -> bool {
+        matches!((&self.original, &self.draft), (Some(original), Some(draft))
+            if draft.lowers_label_without_reason(original))
+    }
+
+    pub fn set_label_reason(&mut self, reason: String) {
+        if let Some(label) =
+            (self.draft.as_mut()).and_then(|draft| draft.sensitivity_label.as_mut())
+        {
+            label.lowering_reason = Some(reason);
+        }
+    }
+
     pub fn can_save(&self) -> bool {
-        !self.saving && !self.changes().is_empty()
+        let ready = matches!((&self.original, &self.draft), (Some(original), Some(draft))
+            if draft.is_ready(original));
+        !self.saving && ready && !self.changes().is_empty()
     }
 
     pub fn begin_save(&mut self) -> Option<Vec<OptionWrite>> {

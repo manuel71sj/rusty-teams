@@ -2,6 +2,8 @@ use serde_json::{Value, json};
 
 use crate::roster::{AttendeeLimits, MeetingRole};
 use crate::signaling::{Callee, MEETING_MESSAGE_ID, MeetingTarget};
+use crate::together::{TOGETHER_BOT_MRI, TOGETHER_STATE};
+use crate::transfer::Replacement;
 use crate::trouter_events::{CallbackLinks, find_key};
 
 const SPOTLIGHT: &str = "spotlight";
@@ -41,6 +43,8 @@ pub struct MeetingCapability {
     pub recorder_option: RecorderOption,
     pub allow_cloud_recording: Option<bool>,
     pub allow_transcription: Option<bool>,
+    /// The label of the organization on the meeting.
+    pub sensitivity_label: Option<uuid::Uuid>,
 }
 
 impl MeetingCapability {
@@ -65,6 +69,9 @@ impl MeetingCapability {
         }
         if let Some(allowed) = capability["allowTranscription"].as_bool() {
             self.allow_transcription = Some(allowed);
+        }
+        if let Some(label) = capability["sensitivityLabelId"].as_str() {
+            self.sensitivity_label = uuid::Uuid::parse_str(label).ok().filter(|id| !id.is_nil());
         }
         *self != before
     }
@@ -244,6 +251,21 @@ pub fn spotlight_body(from: Value, sequence_number: u32, mri: &str, own_mri: &st
     body
 }
 
+/// Applies together mode for everyone: a state on the bot that draws it.
+pub fn together_for_all_body(from: Value, sequence_number: u32, own_mri: &str) -> Value {
+    json!({
+        "from": from,
+        "publishedState": {
+            "stateType": TOGETHER_STATE,
+            "level": "user",
+            "content": {"pinningUserMri": own_mri},
+            "sequenceNumber": sequence_number,
+        },
+        "scope": SPECIFIED,
+        "to": [{"id": TOGETHER_BOT_MRI}],
+    })
+}
+
 pub fn lock_body(from: Value, locked: bool, sequence_number: u32) -> Value {
     json!({"from": from, "meetingSettings": {"lockMeeting": locked}, "sequenceNumber": sequence_number})
 }
@@ -279,6 +301,8 @@ pub fn attendee_state_body(
 pub struct Invitee {
     pub callee: Callee,
     pub participant_id: String,
+    /// The other call this person is taken out of when two calls are merged.
+    pub replaces: Option<Replacement>,
 }
 
 pub fn group_chat_for(thread_id: &str, meeting: bool) -> Value {
@@ -293,11 +317,16 @@ pub fn add_link_name(has_thread: bool) -> &'static str {
     }
 }
 
+/// How the room was found, as Teams counts it.
+const FOUND_BY_BLUETOOTH: u8 = 1;
+
+/// A room that gets the code it sends out itself takes the call without ringing.
 pub fn add_participants_body(
     from: Value,
     invitees: &[Invitee],
     group_chat: Value,
     meeting: Option<&MeetingTarget>,
+    room_code: Option<u16>,
     callbacks: &CallbackLinks,
 ) -> Value {
     let to: Vec<Value> = invitees
@@ -308,19 +337,27 @@ pub fn add_participants_body(
                 "displayName": invitee.callee.display_name,
                 "participantId": invitee.participant_id,
             });
-            if meeting.is_some() {
+            if let Some(replaces) = &invitee.replaces {
+                person["replacementDetails"] = replaces.details();
+            }
+            if meeting.is_some() && room_code.is_none() {
                 person["invitationPreferences"] = json!({"requestedMeetingRoles": [PRESENTER]});
             }
             person
         })
         .collect();
-    let invitation_data = match meeting {
+    let mut invitation_data = match meeting {
         Some(meeting) => {
             json!({"invitationData": {"meetingInfo": {"organizerId": meeting.organizer_id, "tenantId": meeting.tenant_id}}})
         }
         None => json!({}),
     };
-    json!({
+    if let Some(code) = room_code {
+        invitation_data["invitationData"]["proximitySource"] = json!(FOUND_BY_BLUETOOTH);
+        invitation_data["invitationData"]["deviceType"] = json!("computer");
+        invitation_data["invitationData"]["autoAcceptAuthorization"] = json!({"token": code});
+    }
+    let mut body = json!({
         "disableUnmute": false,
         "participants": {"from": from, "to": to},
         "participantInvitationData": invitation_data,
@@ -331,7 +368,14 @@ pub fn add_participants_body(
             "addParticipantSuccess": callbacks.conversation("addParticipantSuccess"),
             "addParticipantFailure": callbacks.conversation("addParticipantFailure"),
         },
-    })
+    });
+    // Teams names the call to replace once: with the person, or for the whole request.
+    if invitees.iter().any(|invitee| invitee.replaces.is_some())
+        && let Some(fields) = body.as_object_mut()
+    {
+        fields.remove("replacementDetails");
+    }
+    body
 }
 
 #[cfg(test)]
@@ -493,12 +537,14 @@ mod tests {
                 display_name: "Ana".into(),
             },
             participant_id: "p-1".into(),
+            replaces: None,
         }];
         let body = add_participants_body(
             from(),
             &invitees,
             group_chat_for(&meeting.thread_id, true),
             Some(&meeting),
+            None,
             &callbacks(),
         );
         assert_eq!(body["participants"]["to"][0]["id"], "8:orgid:ana");
@@ -537,11 +583,13 @@ mod tests {
                 display_name: "Bo".into(),
             },
             participant_id: "p-2".into(),
+            replaces: None,
         }];
         let body = add_participants_body(
             from(),
             &invitees,
             group_chat_for("19:group@thread.v2", false),
+            None,
             None,
             &callbacks(),
         );
@@ -585,6 +633,21 @@ mod tests {
         assert!(!state.apply(&json!({"other": 1})));
         assert!(state.apply(&json!({"meetingCapability": {"lockMeeting": false, "attendeeRestrictions": "UnRestricted"}})));
         assert_eq!(state, MeetingCapability::default());
+    }
+
+    #[test]
+    fn the_capability_reads_the_sensitivity_label_and_keeps_it_until_told() {
+        const LABEL: &str = "11111111-2222-3333-4444-555555555555";
+        let mut state = MeetingCapability::default();
+        let labelled = |id: &str| json!({"meetingCapability": {"sensitivityLabelId": id}});
+        assert!(state.apply(&labelled(LABEL)));
+        assert!(state.apply(&json!({"meetingCapability": {"lockMeeting": true}})));
+        assert_eq!(
+            state.sensitivity_label.map(|id| id.to_string()).as_deref(),
+            Some(LABEL)
+        );
+        assert!(state.apply(&labelled("00000000-0000-0000-0000-000000000000")));
+        assert_eq!(state.sensitivity_label, None);
     }
 
     #[test]

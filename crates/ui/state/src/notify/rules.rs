@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use calling::Progress;
 use chrono::{DateTime, Utc};
-use store::{ChannelNotificationLevel, ChannelNotifications, MessageImportance};
+use store::{ChannelNotificationLevel, ChannelNotifications, MeetingAnswer, MessageImportance};
 use teams_core::{
     ActivityAlert, DesktopNotifications, ImageRef, MeetingChatNotifications,
     NotificationAccountSettings, NotificationPreset, PreviewEmoji, TextPreview,
@@ -72,6 +72,86 @@ impl Corner {
     }
 }
 
+/// How long a notification stays, with the times Teams offers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Stay {
+    /// Mentions stay longer than other messages.
+    #[default]
+    Automatic,
+    Seconds(u16),
+}
+
+impl Stay {
+    pub const ALL: [Stay; 7] = [
+        Stay::Automatic,
+        Stay::Seconds(5),
+        Stay::Seconds(7),
+        Stay::Seconds(15),
+        Stay::Seconds(30),
+        Stay::Seconds(60),
+        Stay::Seconds(300),
+    ];
+
+    pub fn label(self) -> String {
+        use app_base::ui_locale::{tr, tr_with};
+        let count = |count: u16| count.to_string();
+        match self {
+            Stay::Automatic => tr("settings.notifications.stay_automatic"),
+            Stay::Seconds(60) => tr("settings.notifications.stay_minute"),
+            Stay::Seconds(seconds) if seconds > 60 => tr_with(
+                "settings.notifications.stay_minutes",
+                &[("count", &count(seconds / 60))],
+            ),
+            Stay::Seconds(seconds) => tr_with(
+                "settings.notifications.stay_seconds",
+                &[("count", &count(seconds))],
+            ),
+        }
+    }
+
+    pub fn key(self) -> String {
+        match self {
+            Stay::Automatic => "automatic".to_owned(),
+            Stay::Seconds(seconds) => seconds.to_string(),
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Stay> {
+        Stay::ALL.into_iter().find(|stay| stay.key() == key)
+    }
+}
+
+/// How much room a message notification takes, with the two sizes of Teams.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ToastSize {
+    #[default]
+    Comfy,
+    /// One line of text, with the reply button beside it.
+    Compact,
+}
+
+impl ToastSize {
+    pub const ALL: [ToastSize; 2] = [ToastSize::Comfy, ToastSize::Compact];
+
+    pub fn label(self) -> String {
+        app_base::ui_locale::tr(match self {
+            ToastSize::Comfy => "settings.notifications.size_comfy",
+            ToastSize::Compact => "settings.notifications.size_compact",
+        })
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            ToastSize::Comfy => "comfy",
+            ToastSize::Compact => "compact",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<ToastSize> {
+        ToastSize::ALL.into_iter().find(|size| size.key() == key)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
     /// Master switch: no toast, desktop notification, sound, flash, ring or reminder at all.
@@ -81,6 +161,8 @@ pub struct Settings {
     pub in_app_only: bool,
     pub account: NotificationAccountSettings,
     pub corner: Corner,
+    pub stay: Stay,
+    pub size: ToastSize,
     pub flash: bool,
     pub system_notifications: bool,
     pub unread_badge: bool,
@@ -113,6 +195,8 @@ impl Default for Settings {
             in_app_only: false,
             account: NotificationAccountSettings::default(),
             corner: Corner::BottomRight,
+            stay: Stay::Automatic,
+            size: ToastSize::Comfy,
             flash: true,
             system_notifications: cfg!(target_os = "linux"),
             unread_badge: true,
@@ -138,7 +222,7 @@ const MAX_ARRIVAL_PICTURES: usize = 4;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Preview {
     Text(String),
-    /// Text with org emoji, whose pictures the toast draws in place of their `:name:`.
+    /// Text with org emoji, whose pictures the toast draws in place of their `:name:`, or mentions.
     EmojiText(TextPreview),
     Image,
 }
@@ -155,6 +239,13 @@ impl Preview {
     pub fn emoji(&self) -> &[PreviewEmoji] {
         match self {
             Preview::EmojiText(preview) => &preview.emoji,
+            Preview::Text(_) | Preview::Image => &[],
+        }
+    }
+
+    pub fn mentions(&self) -> &[std::ops::Range<usize>] {
+        match self {
+            Preview::EmojiText(preview) => &preview.mentions,
             Preview::Text(_) | Preview::Image => &[],
         }
     }
@@ -197,7 +288,10 @@ pub struct ChannelSignals {
 pub struct ChatSignals {
     pub meeting: bool,
     pub participated: bool,
+    /// How I answered the invitation of a meeting chat. `None`: not known yet.
+    pub meeting_answer: Option<MeetingAnswer>,
     pub desktop: DesktopNotifications,
+    pub from_priority_contact: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -227,6 +321,11 @@ impl Incoming {
         self.kind == ChatKind::Direct
     }
 
+    /// Teams counts priority contacts only in a chat with that one person.
+    pub fn is_priority(&self) -> bool {
+        self.is_direct() && self.chat.from_priority_contact
+    }
+
     pub fn is_urgent(&self) -> bool {
         self.importance == MessageImportance::Urgent
     }
@@ -240,11 +339,17 @@ pub struct Environment {
     pub paused: bool,
     pub own_busy: bool,
     pub in_call: bool,
+    /// What the menu of the running meeting says, instead of the setting for all calls.
+    pub muted_for_meeting: Option<bool>,
 }
 
 impl Environment {
     pub fn busy(&self) -> bool {
         self.in_call || self.own_busy
+    }
+
+    fn muted_by_call(&self, settings: &Settings) -> bool {
+        self.in_call && self.muted_for_meeting.unwrap_or(settings.mute_in_calls)
     }
 }
 
@@ -360,11 +465,17 @@ fn account_toasts(account: &NotificationAccountSettings, incoming: &Incoming) ->
         let everyone = incoming.mentions_everyone && account.everyone_mentions.shows_banner();
         return personal || everyone;
     }
+    let quiet = |setting: MeetingChatNotifications| match setting {
+        MeetingChatNotifications::Mute => true,
+        MeetingChatNotifications::MuteUntilJoin => !chat.participated,
+        MeetingChatNotifications::Unmute => false,
+    };
     let meeting_muted = chat.meeting
-        && match account.meeting_chats {
-            MeetingChatNotifications::Mute => true,
-            MeetingChatNotifications::MuteUntilJoin => !chat.participated,
-            MeetingChatNotifications::Unmute => false,
+        && match chat.meeting_answer {
+            Some(MeetingAnswer::Unmuted) => false,
+            Some(MeetingAnswer::NotComing) => !chat.participated,
+            Some(MeetingAnswer::Accepted) => quiet(account.accepted_meetings),
+            Some(MeetingAnswer::Open) | None => quiet(account.open_meetings),
         };
     !meeting_muted
         && (chat.desktop == DesktopNotifications::On || account.chat_messages.shows_banner())
@@ -383,23 +494,28 @@ const SILENT: Decision = Decision {
 /// Teams lets urgent messages through Do not disturb ("You'll only get notifications for urgent messages and from your priority contacts").
 pub fn decide(settings: &Settings, incoming: &Incoming, environment: Environment) -> Decision {
     let urgent = incoming.is_urgent();
+    let breaks_through = urgent || incoming.is_priority();
     let suppressed = settings.all_off
         || !alerts(&settings.account, incoming)
         || !channel_toasts(&settings.account, incoming)
         || environment.chat_in_foreground
         || environment.system_quiet
-        || (environment.own_do_not_disturb && !urgent)
+        || (environment.own_do_not_disturb && !breaks_through)
         || environment.paused
-        || (settings.mute_in_calls && environment.in_call)
+        || environment.muted_by_call(settings)
         || (!urgent && !account_toasts(&settings.account, incoming));
     if suppressed {
         return SILENT;
     }
     let busy_allows = settings.sounds.sound_when_busy || !environment.busy();
+    let normal_sound = match environment.own_do_not_disturb {
+        true => settings.sounds.urgent_sound,
+        false => settings.sounds.notification_sound,
+    };
     let urgent_sound = urgent && settings.sounds.urgent_sound && busy_allows;
     Decision {
         toast: true,
-        sound: urgent_sound || (!urgent && settings.sounds.notification_sound && busy_allows),
+        sound: urgent_sound || (!urgent && normal_sound && busy_allows),
         urgent_sound,
     }
 }
@@ -415,7 +531,7 @@ pub fn decide_proposal(
         || environment.system_quiet
         || environment.own_do_not_disturb
         || environment.paused
-        || (settings.mute_in_calls && environment.in_call);
+        || environment.muted_by_call(settings);
     if suppressed {
         return SILENT;
     }
@@ -523,6 +639,7 @@ mod tests {
         let preview = Preview::EmojiText(TextPreview {
             text: ":ship:".into(),
             emoji: vec![emoji("https://example.com/ship.png"), emoji(&org)],
+            ..TextPreview::default()
         });
         let fetched: Vec<_> = preview
             .arrival_pictures()
@@ -547,6 +664,7 @@ mod tests {
         let preview = Preview::EmojiText(TextPreview {
             text: "abcdef".into(),
             emoji,
+            ..TextPreview::default()
         });
         let fetched: Vec<_> = preview
             .arrival_pictures()
@@ -675,6 +793,39 @@ mod tests {
         ] {
             assert_eq!(decide(&Settings::default(), &group(), environment), SILENT);
         }
+    }
+
+    #[test]
+    fn a_priority_contact_passes_do_not_disturb_only_in_the_chat_with_them() {
+        let dnd = Environment {
+            own_do_not_disturb: true,
+            ..Default::default()
+        };
+        let from = |kind, from_priority_contact| Incoming {
+            kind,
+            chat: ChatSignals {
+                from_priority_contact,
+                ..ChatSignals::default()
+            },
+            ..group()
+        };
+        let mut settings = Settings::default();
+        settings.sounds.urgent_sound = true;
+        let shown = decide(&settings, &from(ChatKind::Direct, true), dnd);
+        assert!(shown.toast && shown.sound && !shown.urgent_sound);
+        settings.sounds.urgent_sound = false;
+        let quiet = decide(&settings, &from(ChatKind::Direct, true), dnd);
+        assert!(quiet.toast && !quiet.sound);
+        assert_eq!(
+            decide(&settings, &from(ChatKind::Direct, false), dnd),
+            SILENT
+        );
+        assert_eq!(decide(&settings, &from(group().kind, true), dnd), SILENT);
+        settings.all_off = true;
+        assert_eq!(
+            decide(&settings, &from(ChatKind::Direct, true), dnd),
+            SILENT
+        );
     }
 
     fn urgent() -> Incoming {
@@ -887,6 +1038,26 @@ mod tests {
     }
 
     #[test]
+    fn the_choice_for_a_meeting_wins_over_the_setting_for_calls() {
+        for setting in [false, true] {
+            let settings = Settings {
+                mute_in_calls: setting,
+                ..Default::default()
+            };
+            for muted in [false, true] {
+                let meeting = Environment {
+                    in_call: true,
+                    muted_for_meeting: Some(muted),
+                    ..Default::default()
+                };
+                assert_eq!(decide(&settings, &group(), meeting).toast, !muted);
+                let proposal = decide_proposal(&settings, DesktopNotifications::On, meeting);
+                assert_eq!(proposal.toast, !muted);
+            }
+        }
+    }
+
+    #[test]
     fn muted_chat_only_alerts_and_notifies_for_mentions() {
         let mut muted = group();
         muted.muted = true;
@@ -1037,12 +1208,34 @@ mod tests {
 
     #[test]
     fn meeting_chat_mute_and_unmute() {
-        let muted = with_account(|account| account.meeting_chats = MeetingChatNotifications::Mute);
+        let muted = with_account(|account| account.open_meetings = MeetingChatNotifications::Mute);
         assert!(!toasts(&muted, &meeting_chat(true)));
         assert!(toasts(&muted, &mention(meeting_chat(true))));
         let unmuted =
-            with_account(|account| account.meeting_chats = MeetingChatNotifications::Unmute);
+            with_account(|account| account.open_meetings = MeetingChatNotifications::Unmute);
         assert!(toasts(&unmuted, &meeting_chat(false)));
+    }
+
+    #[test]
+    fn a_meeting_chat_follows_my_answer_to_the_invitation() {
+        let answered = |answer: MeetingAnswer| {
+            let mut message = meeting_chat(false);
+            message.chat.meeting_answer = Some(answer);
+            message
+        };
+        let standard = Settings::default();
+        assert!(toasts(&standard, &answered(MeetingAnswer::Accepted)));
+        assert!(!toasts(&standard, &answered(MeetingAnswer::Open)));
+        assert!(!toasts(&standard, &answered(MeetingAnswer::NotComing)));
+        assert!(toasts(&standard, &answered(MeetingAnswer::Unmuted)));
+        let muted = with_account(|account| {
+            account.accepted_meetings = MeetingChatNotifications::Mute;
+            account.open_meetings = MeetingChatNotifications::Unmute;
+        });
+        assert!(!toasts(&muted, &answered(MeetingAnswer::Accepted)));
+        assert!(toasts(&muted, &answered(MeetingAnswer::Open)));
+        assert!(!toasts(&muted, &answered(MeetingAnswer::NotComing)));
+        assert!(toasts(&muted, &answered(MeetingAnswer::Unmuted)));
     }
 
     #[test]

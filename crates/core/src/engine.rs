@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use chatsvc::{ChatApp, ConversationRef, ConversationState, TrouterEndpoint};
+use chatsvc::{ChatApp, ConversationRef, ConversationState, TeamPrivacy, TrouterEndpoint};
 use chrono::{DateTime, Duration, Utc};
 use graph::{DriveFolder, Graph, MESSAGE_PAGE_SIZE, Message};
 use store::{
@@ -90,6 +90,9 @@ pub struct SidebarSummary {
     pub teams: usize,
     pub channels: usize,
     pub failed_teams: usize,
+    /// The read marks were read, and with them when channels had their last post. A recent refresh
+    /// reads those of the conversations with the latest activity.
+    pub marks_read: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -150,6 +153,7 @@ pub struct SyncEngine<R: Remote = Graph> {
     pub(crate) settings_writes: UserWrites,
     /// Makes a refresh's check and its cache store one step against a write's own store.
     pub(crate) folder_write_lock: tokio::sync::Mutex<()>,
+    pub(crate) channel_layout_lock: tokio::sync::Mutex<()>,
     /// The newest expand or collapse of each section, so an older one never stores over it.
     pub(crate) folder_toggles: std::sync::Mutex<std::collections::HashMap<String, u64>>,
     /// Per section, when its last expand or collapse started or finished, on `folder_toggle_seq`.
@@ -163,17 +167,34 @@ pub struct SyncEngine<R: Remote = Graph> {
     /// Threads channels whose feed was read since the app started: the first sync of the others
     /// reads it even when no reply came, and so does the one after a read that failed.
     pub(crate) feed_read: Mutex<HashSet<String>>,
+    /// When the `rcmetadata` list of a channel was last read, since the app started.
+    pub(crate) rc_read_at: Mutex<HashMap<String, std::time::Instant>>,
+    /// Channels whose `rcmetadata` list is being read right now: a second read of one waits for
+    /// nothing and does not start, so an older answer never lands after a newer one.
+    pub(crate) rc_in_flight: Mutex<HashSet<String>>,
     /// Group pictures this app just set, by chat id: a chat listing fetched before the change landed
     /// would otherwise put the old picture back.
     pub(crate) set_pictures: Mutex<HashMap<String, (String, std::time::Instant)>>,
+    /// The privacy this app gave a team, and when: Graph answers with the old one for some minutes.
+    pub(crate) set_privacy: Mutex<HashMap<String, (TeamPrivacy, std::time::Instant)>>,
+    /// When a message of each listed chat last changed, by the last listing.
+    pub(crate) chat_changes: Mutex<HashMap<String, DateTime<Utc>>>,
+    /// What the first row of the last listing was sorted by, channels included.
+    pub(crate) listed_up_to: Mutex<Option<DateTime<Utc>>>,
     pub(crate) confirmed_reads: Mutex<crate::confirmed_reads::ConfirmedReads>,
+    /// By chat id: whoever holds the lock is sending a read mark or an unread mark.
+    pub(crate) mark_turns: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Apart from the chats: their listing is another request and may lag behind chatsvc.
     pub(crate) confirmed_channel_reads: Mutex<crate::confirmed_reads::ConfirmedReads>,
+    /// Scheduled messages that "Send now" posted already, by draft id.
+    pub(crate) posted_scheduled: Mutex<std::collections::HashSet<String>>,
     pub(crate) images_in_flight: Mutex<HashSet<String>>,
     pub(crate) image_files: Option<Arc<ImageFileCache>>,
     pub(crate) directory_cache: Mutex<DirectoryCache>,
     pub(crate) mention_cache: MentionCache,
     preview_changed: AtomicBool,
+    /// Conversations with a name written since their last [`Self::announce`].
+    senders_named: Mutex<HashSet<String>>,
     pub(crate) receipts: ReceiptCache,
     pub(crate) channel_folders: Mutex<HashMap<String, DriveFolder>>,
     pub(crate) home_engine: Option<Arc<Self>>,
@@ -235,6 +256,7 @@ impl<R: Remote> SyncEngine<R> {
             layout_writes: UserWrites::default(),
             settings_writes: UserWrites::default(),
             folder_write_lock: tokio::sync::Mutex::new(()),
+            channel_layout_lock: tokio::sync::Mutex::new(()),
             folder_toggles: std::sync::Mutex::default(),
             folder_toggles_touched: std::sync::Mutex::default(),
             folder_toggle_seq: AtomicU64::new(0),
@@ -245,14 +267,22 @@ impl<R: Remote> SyncEngine<R> {
             presence_subscribing: tokio::sync::Mutex::new(()),
             avatars_in_flight: Mutex::new(HashSet::new()),
             feed_read: Mutex::new(HashSet::new()),
+            rc_read_at: Mutex::new(HashMap::new()),
+            rc_in_flight: Mutex::new(HashSet::new()),
+            set_privacy: Mutex::new(HashMap::new()),
             set_pictures: Mutex::new(HashMap::new()),
+            chat_changes: Mutex::default(),
+            listed_up_to: Mutex::default(),
             confirmed_reads: Mutex::default(),
+            mark_turns: Mutex::default(),
             confirmed_channel_reads: Mutex::default(),
+            posted_scheduled: Mutex::default(),
             images_in_flight: Mutex::new(HashSet::new()),
             image_files: None,
             directory_cache: Mutex::new(DirectoryCache::new()),
             mention_cache: MentionCache::default(),
             preview_changed: AtomicBool::new(false),
+            senders_named: Mutex::new(HashSet::new()),
             receipts: ReceiptCache::default(),
             channel_folders: Mutex::new(HashMap::new()),
             home_engine: None,
@@ -368,7 +398,80 @@ impl<R: Remote> SyncEngine<R> {
         let cache_changed = self.attach_delta_links(conversation_id, &mut delta).await
             | self.backfill_links(conversation_id).await;
         self.announce(conversation_id, cache_changed);
+        self.name_senders(conversation_id).await;
         Ok(delta)
+    }
+
+    /// Also for messages stored earlier. Teams names the author of a post by the id where Graph
+    /// sends `orgid:<id>` as the name.
+    pub(crate) async fn name_senders(&self, conversation_id: &str) {
+        let named = async {
+            let unknown = self.name_known_senders(conversation_id)?;
+            if !unknown.is_empty() {
+                let names = self.remote.user_names(&unknown).await;
+                self.store_names(conversation_id, &names)?;
+            }
+            Ok::<_, Error>(())
+        };
+        if let Err(error) = named.await {
+            self.report(format!("cannot name the senders: {error}"));
+        }
+        self.announce(conversation_id, false);
+    }
+
+    /// Without a request. Returns who is still without a name.
+    fn name_known_senders(&self, conversation_id: &str) -> Result<Vec<String>> {
+        let mut unnamed = self.store.unnamed_senders(conversation_id)?;
+        if unnamed.is_empty() {
+            return Ok(unnamed);
+        }
+        let names = self.store.display_names(&unnamed)?;
+        unnamed.retain(|user_id| !names.contains_key(user_id));
+        self.store_names(conversation_id, &names)?;
+        Ok(unnamed)
+    }
+
+    /// The next [`Self::announce`] tells about it, also when the work around this is given up.
+    fn store_names(&self, conversation_id: &str, names: &HashMap<String, String>) -> Result<()> {
+        if self.store.name_senders(conversation_id, names)? {
+            self.senders_named
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(conversation_id.to_owned());
+        }
+        Ok(())
+    }
+
+    /// [`Self::name_senders`], also in `records`, which were read before it.
+    pub(crate) async fn name_records(
+        &self,
+        conversation_id: &str,
+        records: &mut [MessageRecord],
+    ) -> Result<()> {
+        self.name_senders(conversation_id).await;
+        self.copy_stored_names(conversation_id, records)
+    }
+
+    fn copy_stored_names(
+        &self,
+        conversation_id: &str,
+        records: &mut [MessageRecord],
+    ) -> Result<()> {
+        let unnamed: Vec<String> = records
+            .iter()
+            .filter(|record| record.sender_id.is_some() && record.sender_name.is_none())
+            .map(|record| record.message_id.clone())
+            .collect();
+        if unnamed.is_empty() {
+            return Ok(());
+        }
+        let mut stored = self.store.messages_by_id(conversation_id, &unnamed)?;
+        for record in records {
+            if let Some(stored) = stored.remove(&record.message_id) {
+                record.sender_name = stored.sender_name;
+            }
+        }
+        Ok(())
     }
 
     pub async fn fetch_until_cached(
@@ -416,6 +519,7 @@ impl<R: Remote> SyncEngine<R> {
             Conversation::Chat => self.refresh_chat_thread(conversation_id, root_id).await?,
         };
         self.announce(conversation_id, !delta.is_empty());
+        self.name_senders(conversation_id).await;
         Ok(delta)
     }
 
@@ -507,7 +611,9 @@ impl<R: Remote> SyncEngine<R> {
                 }
             };
             if !records.is_empty() {
+                let mut records = records;
                 self.announce(conversation_id, true);
+                self.name_records(conversation_id, &mut records).await?;
                 return Ok(records);
             }
             // A page that moved nothing (an older link this client does not follow) would be read
@@ -684,8 +790,9 @@ impl<R: Remote> SyncEngine<R> {
             return Ok(Conversation::Chat);
         }
         if let Some(channel) = self.store.channel(conversation_id)? {
+            let host = self.store.channel_host(conversation_id)?;
             return Ok(Conversation::Channel {
-                team_id: channel.team_id,
+                team_id: host.unwrap_or(channel.team_id),
             });
         }
         if self.store.chat(conversation_id)?.is_some() {
@@ -1054,11 +1161,24 @@ impl<R: Remote> SyncEngine<R> {
         fill_unknown: bool,
     ) -> Result<Delta> {
         records.retain(|record| !changes.kept.contains(&record.message_id));
+        // Before the change is announced, so a notification and the chat list have the name.
+        if let Some(record) = records.iter().find(|record| record.sender_name.is_none()) {
+            let conversation_id = record.conversation_id.clone();
+            // The messages are stored already, so a failure here must not fail the load.
+            if let Err(error) = self.name_ingested(&conversation_id, &mut records) {
+                self.report(format!("cannot name the senders: {error}"));
+            }
+        }
         self.update_chat_preview(&records, fill_unknown)?;
         Ok(Delta {
             added: sorted(changes.added),
             updated: sorted(changes.updated),
         })
+    }
+
+    fn name_ingested(&self, conversation_id: &str, records: &mut [MessageRecord]) -> Result<()> {
+        self.name_known_senders(conversation_id)?;
+        self.copy_stored_names(conversation_id, records)
     }
 
     /// A call keeps the older line but moves the chat time to the call, like Teams.
@@ -1105,7 +1225,12 @@ impl<R: Remote> SyncEngine<R> {
     }
 
     pub(crate) fn announce(&self, conversation_id: &str, changed: bool) {
-        if changed {
+        let named = self
+            .senders_named
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(conversation_id);
+        if changed || named {
             let _ = self.events.send(CoreEvent::MessagesChanged {
                 conversation_id: conversation_id.to_owned(),
             });

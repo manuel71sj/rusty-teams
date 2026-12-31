@@ -15,13 +15,16 @@ use super::activity_panel::{ActivityPanel, ActivityPanelEvent};
 use super::app_hooks::{AppHooks, UserInputHandle, pop_out_conversation};
 use super::calendar_event_dialog::{EventPeek, EventPeekEvent};
 use super::calendar_view::CalendarView;
+use super::call_controls::ring_chat;
 use super::call_pop_out::on_share_view_keys;
 use super::calls_page::CallsPage;
 use super::chat_pop_out;
+use super::citation_card::{CitationCard, CitationClosed};
 use super::cold_start_email::ColdStartEmailPrompt;
 use super::connection_banner::{render_connection_banner, render_pending_call_banner};
 use super::conversation::{ConversationView, any_unsent_message, hosted_conversation};
-use super::dialog_overlay::render_task_dialog;
+use super::dialog_overlay::{render_task_dialog, render_url_dialog};
+use super::document_page::DocumentPage;
 use super::downloads_dialog::downloads_button;
 use super::forward_dialog::{ForwardDialog, ForwardDialogEvent};
 use super::join_team_page::{JoinTeamList, JoinTeamPage};
@@ -68,7 +71,10 @@ use crate::user_activity::{self, UserInput};
 use crate::window_corners::WindowCorners as _;
 use app_ui_kit::layout::{ISLAND_GAP, rail_collapsed, rail_space};
 use app_ui_kit::render::hooks::RenderHooks;
+use app_ui_kit::render::link_menu::DocumentOpener;
+use app_ui_kit::spoken::SpokenControl as _;
 use gpui_kit::prelude::FluentBuilder as _;
+use state::documents;
 
 /// Closing the main window quits the app unless it goes to the tray. During a call
 /// that quit asks first: the window stays and the quit question takes over.
@@ -91,6 +97,7 @@ pub fn bind_keys(cx: &mut App) {
             Scope::GlobalOverTextFields,
             Scope::OutsideTextFields,
             Scope::OutsideMacTextFields,
+            Scope::MeetingForm,
         ],
     );
     super::calendar_view::bind_keys(cx);
@@ -119,23 +126,40 @@ pub fn install_globals(state: &Entity<AppState>, user_input: Arc<UserInput>, cx:
             }
         },
         pop_out: chat_pop_out::pop_out,
-        loaded_orgs: |cx| {
-            crate::loaded_orgs::handle(cx)
-                .map(|orgs| orgs.read(cx).states())
-                .unwrap_or_default()
-        },
+        active_pop_out: chat_pop_out::active_target,
+        loaded_orgs: crate::loaded_accounts::states,
+        accounts: crate::loaded_accounts::homes,
+        show_account: crate::loaded_accounts::show_account,
+        set_org_on: crate::loaded_accounts::set_org_on,
+        can_add_account: crate::loaded_accounts::can_add_account,
+        add_account: crate::loaded_accounts::add_account,
         activity_for,
+        open_activity,
         confirm_sign_out: crate::sign_out::confirm,
         quit_would_ask: crate::quit::would_ask,
         request_quit: |cx| crate::quit::request(crate::quit::QuitFrom::MainWindow, cx),
         main_window: |cx| {
-            cx.windows()
-                .into_iter()
-                .find(|handle| handle.downcast::<crate::loaded_orgs::MainRoot>().is_some())
+            cx.windows().into_iter().find(|handle| {
+                handle
+                    .downcast::<crate::loaded_accounts::MainRoot>()
+                    .is_some()
+            })
         },
     });
+    cx.set_global(app_base::open_link::WebLinks(|url, cx| {
+        let url = url.to_owned();
+        // The state may be updating right now.
+        cx.defer(move |cx| {
+            let handle = &cx.global::<crate::app_state::AppHandle>().0;
+            let store = handle.read(cx).store.clone();
+            crate::external_browser::open_url(cx, &store, &url);
+        });
+    }));
     cx.set_global(RenderHooks {
-        open_profile_link: super::profile_card::open_profile_link,
+        open_profile_link: |url, position, cx| {
+            super::profile_card::open_profile_link(url, position, cx)
+                || super::citation_card::open_citation_link(url, position, cx)
+        },
         jump_to_quoted,
         inline_image,
         open_link,
@@ -161,12 +185,10 @@ fn open_link(url: &str, cx: &mut App) {
     }
     if let Some(handle) = cx.try_global::<crate::app_state::AppHandle>() {
         let text = opening_link_text(url);
-        let browser = crate::external_browser::load(&handle.0.read(cx).store);
-        handle
-            .0
-            .clone()
-            .update(cx, |state, cx| state.raise_notice(text, None, cx));
-        crate::external_browser::open_url_for_browser(cx, &browser, url);
+        handle.0.clone().update(cx, |state, cx| {
+            state.raise_notice(text, None, cx);
+            state.open_checked_link(url, cx);
+        });
         return;
     }
     app_base::open_link::open_url(cx, url);
@@ -279,6 +301,25 @@ pub fn activity_for(state: &Entity<AppState>, cx: &App) -> Option<Entity<Activit
         .map(|(_, activity)| activity.clone())
 }
 
+/// The activity feed of a loaded org, also of one that never showed.
+fn open_activity(
+    state: &Entity<AppState>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<Entity<ActivityCenter>> {
+    if let Some(activity) = activity_for(state, cx) {
+        return Some(activity);
+    }
+    if !cx.has_global::<KeptParts>() {
+        return None;
+    }
+    let activity = cx.new(|cx| ActivityCenter::new(state.clone(), window, cx));
+    cx.global_mut::<KeptParts>()
+        .activities
+        .push((state.clone(), activity.clone()));
+    Some(activity)
+}
+
 /// The call windows, once the first main window made them.
 pub fn call_windows(cx: &App) -> Option<Entity<CallWindows>> {
     cx.try_global::<KeptParts>()
@@ -326,12 +367,15 @@ pub struct AppShell {
     sidebar: Entity<SidebarView>,
     calendar: Entity<CalendarView>,
     quick_pane: Entity<QuickViewPane>,
+    document_page: Entity<DocumentPage>,
     manage_team_page: Entity<ManageTeamPage>,
     join_team_list: Entity<JoinTeamList>,
     join_team_page: Entity<JoinTeamPage>,
     search_page: Entity<SearchPageView>,
     calls_page: Entity<CallsPage>,
     calendar_shown: bool,
+    list_shown: bool,
+    document_shown: bool,
     calls_shown: bool,
     shown_quick_view: Option<QuickView>,
     conversation: Entity<ConversationView>,
@@ -347,8 +391,10 @@ pub struct AppShell {
     agent_dialog: Option<Entity<StartDialog>>,
     settings_dialog: Option<Entity<SettingsDialog>>,
     profile_card: Option<Entity<ProfileCard>>,
+    citation_card: Option<Entity<CitationCard>>,
     focus_handle: FocusHandle,
     open_target: Option<OpenTarget>,
+    message_to_open: Option<(Selection, String)>,
     /// Set while `open_target` is one a second process asked for.
     open_request: Option<OpenRequest>,
     /// The view of the last run this window opened with.
@@ -363,6 +409,7 @@ pub struct AppShell {
     history: NavHistory<navigation::Place>,
     /// A Back or Forward step is opening its place; the changes it makes are not new places.
     stepping: bool,
+    nav_menu: Option<navigation::NavMenu>,
     /// A check for a new place waits until the current changes have settled.
     place_queued: bool,
     /// The selection Activity was entered with: until an item there opens another conversation,
@@ -399,6 +446,7 @@ fn shell_event(event: &AppEvent) -> bool {
             | AppEvent::Sidebar
             | AppEvent::Selection
             | AppEvent::ShowConversation
+            | AppEvent::Document
             | AppEvent::Directory
             | AppEvent::TaskDialog
             | AppEvent::Forward
@@ -407,6 +455,7 @@ fn shell_event(event: &AppEvent) -> bool {
             | AppEvent::Calendar(_)
             | AppEvent::Settings(_)
             | AppEvent::Profile
+            | AppEvent::Citation
             | AppEvent::Ring
             | AppEvent::MissedCall(_)
             | AppEvent::MeetingReminder
@@ -486,6 +535,8 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let shell_window = window.window_handle();
+        state.update(cx, |state, _| state.url_dialog_window = Some(shell_window));
         let kept = cx.try_global::<KeptParts>().cloned();
         let reopened = kept.is_some();
         let kept_activity = kept.as_ref().and_then(|kept| {
@@ -495,33 +546,39 @@ impl AppShell {
                 .map(|(_, activity)| activity.clone())
         });
         // A guest org shown for the first time in this run.
-        let new_org = reopened && kept_activity.is_none();
+        let first_views = state.read(cx).call_media.is_none();
+        let new_org = reopened && first_views;
+        if first_views {
+            let call_media = cx.new(|_| CallMedia);
+            state.update(cx, |state, _| state.call_media = Some(call_media));
+        }
         let activity = match kept_activity {
             Some(activity) => {
                 activity.update(cx, |activity, _| activity.attach_main_window(window));
                 activity
             }
             None => {
-                if state.read(cx).call_media.is_none() {
-                    let call_media = cx.new(|_| CallMedia);
-                    state.update(cx, |state, _| state.call_media = Some(call_media));
-                }
                 let activity = cx.new(|cx| ActivityCenter::new(state.clone(), window, cx));
-                if let Some(kept) = &kept {
+                if reopened {
                     cx.global_mut::<KeptParts>()
                         .activities
                         .push((state.clone(), activity.clone()));
-                    if state.read(cx).shown {
-                        kept.notifications.update(cx, |notifications, cx| {
-                            notifications.use_activity(activity.clone(), cx)
-                        });
-                    }
                 }
                 activity
             }
         };
+        if let Some(kept) = kept.as_ref().filter(|_| new_org && state.read(cx).shown) {
+            kept.notifications.update(cx, |notifications, cx| {
+                notifications.use_activity(activity.clone(), cx)
+            });
+        }
         let activity_panel = cx.new(|cx| ActivityPanel::new(state.clone(), activity.clone(), cx));
         let quick_pane = cx.new(|cx| QuickViewPane::new(state.clone(), activity.clone(), cx));
+        let document_page = cx.new(|cx| DocumentPage::new(state.clone(), cx));
+        if state.read(cx).web_pages.is_some() || state.read(cx).mode.demo {
+            state.update(cx, |state, _| state.shows_documents = true);
+            cx.set_global(DocumentOpener(documents::open_link_in_app));
+        }
         let manage_team_page = cx.new(|cx| ManageTeamPage::new(state.clone(), window, cx));
         let join_team_list = cx.new(|cx| JoinTeamList::new(state.clone(), window, cx));
         let join_team_page = cx.new(|cx| JoinTeamPage::new(state.clone(), window, cx));
@@ -543,7 +600,14 @@ impl AppShell {
                         conversation_id,
                         message_id,
                     } = event;
-                    this.open_message(conversation_id, message_id, cx);
+                    if !crate::agent_api::open_in_home_org(
+                        &this.state,
+                        conversation_id,
+                        message_id,
+                        cx,
+                    ) {
+                        this.open_message(conversation_id, message_id, cx);
+                    }
                 },
             )
         });
@@ -611,6 +675,9 @@ impl AppShell {
             window,
             |this, _, event: &SidebarEvent, window, cx| match event {
                 SidebarEvent::RestoreFocus => this.restore_focus(window, cx),
+                SidebarEvent::FocusConversation => this
+                    .conversation
+                    .update(cx, |conversation, cx| conversation.take_focus(window, cx)),
                 SidebarEvent::TabChanged => {
                     this.note_activity_entry(cx);
                     this.close_rail_flyout(cx);
@@ -656,6 +723,7 @@ impl AppShell {
                 }
                 if matches!(event, AppEvent::Selection) {
                     this.drop_outdated_open_request(cx);
+                    this.drop_message_of_left_chat(cx);
                     this.save_view_soon(cx);
                     this.reopen_restored_thread(window, cx);
                     // After the thread of the last run is queued to reopen: one place, with it.
@@ -682,6 +750,9 @@ impl AppShell {
                 }
                 if matches!(event, AppEvent::Profile) {
                     this.open_profile_card(window, cx);
+                }
+                if matches!(event, AppEvent::Citation) {
+                    this.open_citation_card(window, cx);
                 }
                 if shell_event(event) {
                     cx.notify();
@@ -723,6 +794,9 @@ impl AppShell {
         let escape_observation = cx.observe_keystrokes(|this, event, _, cx| {
             this.user_input.touch();
             if event.keystroke.key == "escape" && event.action.is_none() {
+                // The page takes Escape itself while it has the keyboard; this covers the frame.
+                this.state
+                    .update(cx, |state, cx| state.close_url_dialog(cx));
                 this.close_rail_flyout(cx);
                 this.state
                     .update(cx, |state, cx| state.escape_call_fullscreen(cx));
@@ -769,12 +843,15 @@ impl AppShell {
             sidebar,
             calendar,
             quick_pane,
+            document_page,
             manage_team_page,
             join_team_list,
             join_team_page,
             search_page,
             calls_page,
             calendar_shown: false,
+            list_shown: false,
+            document_shown: false,
             calls_shown: false,
             shown_quick_view: None,
             conversation,
@@ -790,8 +867,10 @@ impl AppShell {
             agent_dialog: None,
             settings_dialog: None,
             profile_card: None,
+            citation_card: None,
             focus_handle,
             open_target,
+            message_to_open: None,
             open_request: None,
             restored_view: None,
             list_drag: None,
@@ -799,6 +878,7 @@ impl AppShell {
             _save_view: None,
             history: NavHistory::default(),
             stepping: false,
+            nav_menu: None,
             place_queued: false,
             activity_entered_with: None,
             starting_hidden: false,
@@ -906,7 +986,7 @@ impl AppShell {
                 });
             });
         }
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor().timer(updater::POLL_INTERVAL).await;
@@ -930,7 +1010,10 @@ impl AppShell {
         shell
     }
 
-    #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(windows, target_os = "linux", target_os = "macos")),
+        allow(dead_code)
+    )]
     fn poll_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.state.read(cx).shown {
             return;
@@ -942,7 +1025,7 @@ impl AppShell {
         ) {
             return;
         }
-        if updater::updates_disabled() {
+        if updater::swap_forbidden() {
             return;
         }
         let include_prereleases = crate::linux_update::nightly(cx);
@@ -990,11 +1073,11 @@ impl AppShell {
         }
         let idle = updater::is_idle(IdleInputs {
             window_active: window.is_window_active() || cx.active_window().is_some(),
-            unsent_message: any_unsent_message(cx),
-            in_call: crate::loaded_orgs::call_holder(cx).is_some(),
+            unsent_message: any_unsent_message(cx) || self.state.read(cx).document.is_some(),
+            in_call: crate::loaded_accounts::call_holder(cx).is_some(),
         });
-        // On Linux only the user restarts: the update dialog or the title bar button.
-        if idle && cfg!(not(target_os = "linux")) {
+        // On Linux and macOS only the user restarts: the update dialog or the title bar button.
+        if idle && cfg!(windows) {
             self.restart_into_update(cx);
         }
     }
@@ -1037,7 +1120,9 @@ impl AppShell {
     }
 
     pub(crate) fn restart_into_update(&mut self, cx: &mut Context<Self>) {
-        if self.update == UpdateStatus::Installing {
+        if self.update == UpdateStatus::Installing
+            || crate::loaded_accounts::call_holder(cx).is_some()
+        {
             return;
         }
         let Some(paths) = updater::current_paths() else {
@@ -1048,7 +1133,7 @@ impl AppShell {
         let include_prereleases = crate::linux_update::nightly(cx);
         let running_tag = app_base::version::release_tag();
         if !demo_ready
-            && (updater::updates_disabled()
+            && (updater::swap_forbidden()
                 || !paths.update_exe.exists()
                 || !paths.version_file.exists()
                 || crate::linux_update::discard_unallowed_staged(cx)
@@ -1068,17 +1153,21 @@ impl AppShell {
             .read(cx)
             .pending_link_to_keep()
             .map(str::to_owned);
+        let may_restart = crate::linux_update::ask_before_restart(cx);
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
                     if demo_ready {
-                        updater::install_and_relaunch(&paths, open_link.as_deref()).map(|()| true)
+                        updater::install_and_relaunch(&paths, open_link.as_deref(), || {
+                            may_restart().then_some(())
+                        })
                     } else {
                         app_base::release_feed::install_allowed_staged(
                             &paths,
                             running_tag,
                             include_prereleases,
                             open_link.as_deref(),
+                            may_restart,
                         )
                     }
                 })
@@ -1232,6 +1321,7 @@ impl AppShell {
     /// Opens `target` once this org's chat list knows it.
     pub(crate) fn open_later(&mut self, target: OpenTarget, cx: &mut Context<Self>) {
         self.open_request = None;
+        self.message_to_open = None;
         self.open_target = Some(target);
         self.apply_open_target(cx);
     }
@@ -1314,6 +1404,60 @@ impl AppShell {
         }
     }
 
+    /// Opens the message a notification stands for, also in a chat that is missing from the list.
+    fn show_requested_message(
+        &mut self,
+        conversation_id: &str,
+        message_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let state = self.state.read(cx);
+        let Some(selection) = selection_for_or_store(&state.sidebar, &state.store, conversation_id)
+        else {
+            return;
+        };
+        let connected = state.engine.is_some() || state.mode.demo;
+        self.show_open_target(selection.clone(), cx);
+        if connected {
+            self.state.update(cx, |state, cx| {
+                state.open_message(selection, message_id, cx)
+            });
+        } else if !message_id.is_empty() {
+            self.message_to_open = Some((selection, message_id));
+        }
+    }
+
+    /// An org that is only just being opened cannot load the message yet: its chat shows meanwhile.
+    fn open_waiting_message(&mut self, cx: &mut Context<Self>) {
+        if self.message_to_open.is_none() || self.state.read(cx).engine.is_none() {
+            return;
+        }
+        let Some((selection, message_id)) = self.message_to_open.take() else {
+            return;
+        };
+        // The user may have opened something else since.
+        if self.searchable_conversation(cx).as_ref() == Some(&selection) {
+            self.state.update(cx, |state, cx| {
+                state.open_message(selection, message_id, cx)
+            });
+        }
+    }
+
+    /// The user opened another chat or New chat: coming back to this one later is no wish for the
+    /// message.
+    fn drop_message_of_left_chat(&mut self, cx: &App) {
+        let state = self.state.read(cx);
+        self.message_to_open
+            .take_if(|(waiting, _)| state.new_chat || state.selection.as_ref() != Some(waiting));
+    }
+
+    /// The user left this org: opening the message now would bring its window back.
+    pub(crate) fn drop_message_to_open(&mut self) {
+        self.message_to_open = None;
+        self.open_target
+            .take_if(|target| matches!(target, OpenTarget::Message { .. }));
+    }
+
     pub(crate) fn take_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus_handle, cx);
     }
@@ -1321,11 +1465,29 @@ impl AppShell {
     fn apply_open_target(&mut self, cx: &mut Context<Self>) {
         self.state
             .update(cx, |state, cx| state.open_pending_link(cx));
+        self.open_waiting_message(cx);
         let Some(target) = &self.open_target else {
             return;
         };
+        if let OpenTarget::Message {
+            conversation_id,
+            message_id,
+        } = target
+        {
+            let (conversation_id, message_id) = (conversation_id.clone(), message_id.clone());
+            self.show_requested_message(&conversation_id, message_id, cx);
+            return;
+        }
+        if *target == OpenTarget::Activity {
+            self.drop_open_request();
+            self.open_target = None;
+            self.sidebar
+                .update(cx, |sidebar, cx| sidebar.show_activity(cx));
+            return;
+        }
         let sidebar = &self.state.read(cx).sidebar;
         let selection = match target {
+            OpenTarget::Activity => None,
             OpenTarget::Chat(index) => sidebar
                 .chats
                 .get(*index)
@@ -1336,7 +1498,11 @@ impl AppShell {
                 .flat_map(|team| team.channels.iter())
                 .nth(*index)
                 .map(|channel| Selection::Channel(channel.id.clone())),
-            OpenTarget::Conversation(id) => crate::app_state::selection_for(sidebar, id),
+            OpenTarget::Conversation(id)
+            | OpenTarget::Message {
+                conversation_id: id,
+                ..
+            } => crate::app_state::selection_for(sidebar, id),
         };
         let Some(selection) = selection else {
             return;
@@ -1643,6 +1809,7 @@ impl AppShell {
             return;
         };
         self.close_lightbox(window, cx);
+        self.citation_card = None;
         if let Some(card) = &self.profile_card {
             card.update(cx, |card, cx| {
                 card.move_to(request.user_id, request.anchor, window, cx)
@@ -1655,14 +1822,38 @@ impl AppShell {
             &card,
             window,
             |this, _, _: &ProfileCardEvent, window, cx| {
-                this.profile_card = None;
-                gpui_kit::component::set_overlay_text_selection_scope(None, window, cx);
+                this.drop_profile_card(window, cx);
                 this.restore_focus(window, cx);
                 cx.notify();
             },
         )
         .detach();
         self.profile_card = Some(card);
+        cx.notify();
+    }
+
+    fn drop_profile_card(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.profile_card.take().is_some() {
+            gpui_kit::component::set_overlay_text_selection_scope(None, window, cx);
+        }
+    }
+
+    fn open_citation_card(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let request = self
+            .state
+            .update(cx, |state, _| state.citation_request.take());
+        let Some((citation, anchor)) = request else {
+            return;
+        };
+        self.drop_profile_card(window, cx);
+        let card = cx.new(|cx| CitationCard::new(citation, anchor, window, cx));
+        cx.subscribe_in(&card, window, |this, _, _: &CitationClosed, window, cx| {
+            this.citation_card = None;
+            this.restore_focus(window, cx);
+            cx.notify();
+        })
+        .detach();
+        self.citation_card = Some(card);
         cx.notify();
     }
 
@@ -1701,16 +1892,21 @@ impl AppShell {
         cx.notify();
     }
 
-    fn start_call_in_open_chat(&mut self, with_video: bool, cx: &mut Context<Self>) {
-        self.state.update(cx, |state, cx| {
-            if let Some(Selection::Chat(chat_id)) = state.selection.clone() {
-                if with_video {
-                    state.start_chat_video_call(&chat_id, cx);
-                } else {
-                    state.start_chat_call(&chat_id, cx);
-                }
-            }
-        });
+    fn start_call_in_open_chat(
+        &mut self,
+        with_video: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(Selection::Chat(chat_id)) = self.state.read(cx).selection.clone() else {
+            return;
+        };
+        if with_video {
+            self.state
+                .update(cx, |state, cx| state.start_chat_video_call(&chat_id, cx));
+        } else {
+            ring_chat(&self.state, &chat_id, false, window, cx);
+        }
     }
 
     pub(crate) fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -1729,6 +1925,7 @@ impl AppShell {
     fn open_dialogs(&self, cx: &App) -> usize {
         [
             self.state.read(cx).task_dialog.is_some(),
+            self.state.read(cx).url_dialog.is_some(),
             self.forward_dialog.is_some(),
             self.status_dialog.is_some(),
             self.shortcuts_dialog.is_some(),
@@ -1746,7 +1943,8 @@ impl AppShell {
         let hides_conversation = state.quick_view.is_some()
             || state.manage_team.is_some()
             || state.join_teams.is_some()
-            || state.search_page.is_some();
+            || state.search_page.is_some()
+            || state.document.is_some();
         !hides_conversation && self.conversation.read(cx).picks_cloud_files(cx)
     }
 
@@ -1763,6 +1961,7 @@ impl AppShell {
             || self.lightbox.is_some()
             || self.switcher.is_some()
             || self.profile_card.is_some()
+            || self.citation_card.is_some()
             || self.calendar_event_peek.is_some()
             || self.shows_cloud_picker(cx)
             || window.has_active_dialog(cx)
@@ -1771,15 +1970,16 @@ impl AppShell {
     /// Runs a shortcut of the chat list, or passes the key on while the list is covered or closed.
     fn act_on_list(
         &mut self,
-        action: fn(&mut SidebarView, &mut Context<SidebarView>),
+        action: impl FnOnce(&mut SidebarView, &mut Window, &mut Context<SidebarView>),
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.covers_list(window, cx) || !self.sidebar.read(cx).shows_list() {
+        if self.covers_list(window, cx) || !self.list_shown {
             cx.propagate();
             return;
         }
-        self.sidebar.update(cx, action);
+        self.sidebar
+            .update(cx, |sidebar, cx| action(sidebar, window, cx));
     }
 
     fn close_lightbox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1823,18 +2023,14 @@ impl AppShell {
             |this, _, event: &ForwardDialogEvent, window, cx| {
                 this.forward_dialog = None;
                 this.restore_focus(window, cx);
-                if let ForwardDialogEvent::Sent { target, title } = event {
+                if let ForwardDialogEvent::Sent { target, notice } = event {
                     let target = target.clone();
                     let open = NoticeAction::new(&tr("common.open"), move |state, cx| {
                         state.show_conversation(target.clone(), cx)
                     });
                     this.state.update(cx, |state, cx| {
                         state.cancel_forward_selection(cx);
-                        state.raise_notice(
-                            tr_with("forward.sent_to", &[("title", title)]),
-                            Some(open),
-                            cx,
-                        )
+                        state.raise_notice(notice.clone(), Some(open), cx)
                     });
                 }
                 cx.notify();
@@ -1847,7 +2043,7 @@ impl AppShell {
 }
 
 impl AppShell {
-    fn render_splash(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_splash(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         if self.state.read(cx).mode.needs_email_prompt {
             // The cold-start email prompt (ADR 0031) owns the screen instead; there is no
             // backend/browser running yet for the splash's connection/browser-sign-in facts.
@@ -1889,7 +2085,11 @@ impl AppShell {
                 self.splash.hide();
                 cx.spawn(async move |this, cx| {
                     cx.background_executor().timer(splash::CONTENT_RISE).await;
-                    this.update(cx, |_, cx| cx.notify()).ok();
+                    this.update(cx, |this, cx| {
+                        this.splash.free_logo(None, cx);
+                        cx.notify();
+                    })
+                    .ok();
                 })
                 .detach();
             }
@@ -1905,13 +2105,13 @@ impl AppShell {
             .map(|label| {
                 super::connection_banner::banner_button("splash-way-home", label)
                     .debug_selector(|| "shell/splash-way-home".into())
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .on_press(cx.listener(|this, _, _, cx| {
                         this.state.update(cx, |state, cx| state.leave_guest_org(cx))
                     }))
                     .into_any_element()
             });
         let corners = gpui_kit::component::window_corner_radii(window, cx);
-        self.splash.render(&phase, way_home, corners, cx)
+        self.splash.render(&phase, way_home, corners, window, cx)
     }
 
     fn islands(
@@ -1923,6 +2123,7 @@ impl AppShell {
         manage_team_open: bool,
         join_team_open: bool,
         search_open: bool,
+        document_open: bool,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -1965,6 +2166,7 @@ impl AppShell {
                     }),
             )
             .child(match () {
+                _ if document_open => self.document_page.clone().into_any_element(),
                 _ if search_open => self
                     .search_page
                     .clone()
@@ -2085,10 +2287,22 @@ impl Render for AppShell {
         let chats_tab = self.sidebar.read(cx).tab() == SidebarTab::Chats;
         let calls_tab = self.sidebar.read(cx).tab() == SidebarTab::Calls;
         let splash = self.render_splash(window, cx);
-        let search_open = self.state.read(cx).search_page.is_some();
-        let calendar_open = calendar_tab && !search_open;
-        let calls_open = calls_tab && !search_open;
-        let show_sidebar = !calendar_open && !calls_open && !search_open;
+        self.document_page
+            .update(cx, |page, cx| page.sync(window, cx));
+        let document_open = self.state.read(cx).document.is_some();
+        if self.document_shown && !document_open {
+            // The keys were in the web view, which is gone.
+            cx.defer_in(window, |this, window, cx| {
+                if !in_open_popover(window) && !this.covers_calendar(window, cx) {
+                    this.restore_focus(window, cx);
+                }
+            });
+        }
+        self.document_shown = document_open;
+        let search_open = !document_open && self.state.read(cx).search_page.is_some();
+        let calendar_open = calendar_tab && !search_open && !document_open;
+        let calls_open = calls_tab && !search_open && !document_open;
+        let show_sidebar = !calendar_open && !calls_open && !search_open && !document_open;
         let quick_view_open = chats_tab && self.state.read(cx).quick_view.is_some();
         let manage_team_open =
             !calendar_tab && !calls_tab && self.state.read(cx).manage_team.is_some();
@@ -2101,11 +2315,25 @@ impl Render for AppShell {
         if self.calendar_shown && !calendar_open && self.calendar.read(cx).has_focus(window) {
             window.focus(&self.focus_handle, cx);
         }
+        self.list_shown = show_sidebar && !join_team_open && self.sidebar.read(cx).shows_list();
+        if !self.list_shown && self.sidebar.read(cx).has_focus(window) {
+            window.focus(&self.focus_handle, cx);
+        }
         self.sync_shown(
             calendar_open,
             calls_open,
-            calendar_open || calls_open || quick_view_open || team_page_open || search_open,
-            calendar_open || calls_open || team_page_open || search_open || !quick_view_open,
+            calendar_open
+                || calls_open
+                || quick_view_open
+                || team_page_open
+                || search_open
+                || document_open,
+            calendar_open
+                || calls_open
+                || team_page_open
+                || search_open
+                || document_open
+                || !quick_view_open,
             calendar_covered,
             cx,
         );
@@ -2120,9 +2348,13 @@ impl Render for AppShell {
             .map(|banner| {
                 render_connection_banner(
                     banner,
+                    state.connection_news(),
                     rail_space(window_width),
                     cx.listener(|this, _, _, cx| {
                         this.state.update(cx, |state, cx| {
+                            if state.sign_in_again(cx) {
+                                return;
+                            }
                             if state.banner_action_signs_in()
                                 && let Some(browser) = &state.browser
                             {
@@ -2176,9 +2408,9 @@ impl Render for AppShell {
         let title_bar = render_title_bar(
             show_apps,
             crate::active_appearance::current(cx).app_icon,
-            state
-                .account
-                .name()
+            // Only an app of its own (`--account`) carries the name it was started with.
+            (state.account.name())
+                .filter(|_| !crate::loaded_accounts::can_add_account(cx))
                 .map(|name| SharedString::from(name.to_owned())),
             mode_label(state.mode),
             navigation,
@@ -2189,7 +2421,7 @@ impl Render for AppShell {
                 ),
                 downloads,
                 Some(settings_more),
-                own_status_button(&self.state, state),
+                own_status_button(&self.state, state, cx),
             ]
             .into_iter()
             .flatten(),
@@ -2295,6 +2527,7 @@ impl Render for AppShell {
                 this.state.update(cx, |state, cx| {
                     state.close_quick_view(cx);
                     state.close_search_page(cx);
+                    state.close_document(cx);
                 });
                 this.conversation
                     .update(cx, |conversation, cx| conversation.open_find(window, cx));
@@ -2335,10 +2568,15 @@ impl Render for AppShell {
                     .update(cx, |sidebar, cx| sidebar.clear_filters(window, cx));
             }))
             .on_action(cx.listener(|this, _: &MarkAllRead, window, cx| {
-                this.act_on_list(SidebarView::mark_list_read, window, cx)
+                if this.covers_list(window, cx) || !this.sidebar.read(cx).shows_list() {
+                    cx.propagate();
+                    return;
+                }
+                this.sidebar
+                    .update(cx, |sidebar, cx| sidebar.ask_mark_list_read(window, cx))
             }))
             .on_action(cx.listener(|this, _: &CollapseAllSections, window, cx| {
-                this.act_on_list(SidebarView::collapse_list, window, cx)
+                this.act_on_list(|list, _, cx| list.collapse_list(cx), window, cx)
             }))
             .on_action(cx.listener(|this, _: &OpenChannelsTab, window, cx| {
                 this.close_lightbox(window, cx);
@@ -2394,11 +2632,11 @@ impl Render for AppShell {
                 this.state
                     .update(cx, |state, cx| state.open_call_lobby_list(cx));
             }))
-            .on_action(cx.listener(|this, _: &StartAudioCall, _, cx| {
-                this.start_call_in_open_chat(false, cx);
+            .on_action(cx.listener(|this, _: &StartAudioCall, window, cx| {
+                this.start_call_in_open_chat(false, window, cx);
             }))
-            .on_action(cx.listener(|this, _: &StartVideoCall, _, cx| {
-                this.start_call_in_open_chat(true, cx);
+            .on_action(cx.listener(|this, _: &StartVideoCall, window, cx| {
+                this.start_call_in_open_chat(true, window, cx);
             }))
             .on_action(
                 cx.listener(|this, _: &ZoomIn, _, cx| change_zoom(&this.state, WindowZoom::In, cx)),
@@ -2414,6 +2652,10 @@ impl Render for AppShell {
             .on_action(cx.listener(|this, _: &JumpToLastReadOrNewest, _, cx| {
                 if this.lightbox.is_some() {
                     cx.propagate();
+                    return;
+                }
+                if let Some(event) = &this.calendar_event_peek {
+                    event.update(cx, |event, cx| event.join(cx));
                     return;
                 }
                 this.conversation.update(cx, |conversation, cx| {
@@ -2455,6 +2697,7 @@ impl Render for AppShell {
                             manage_team_open,
                             join_team_open,
                             search_open,
+                            document_open,
                             window,
                             cx,
                         ),
@@ -2468,6 +2711,7 @@ impl Render for AppShell {
             .children(self.lightbox.clone())
             .children(self.switcher.clone())
             .children(render_task_dialog(self.state.read(cx), window, cx))
+            .children(render_url_dialog(self.state.read(cx), window, cx))
             .children(self.forward_dialog.clone())
             .children(self.status_dialog.clone())
             .children(self.calendar_event_peek.clone())
@@ -2475,6 +2719,7 @@ impl Render for AppShell {
             .children(self.agent_dialog.clone())
             .children(self.settings_dialog.clone())
             .children(self.profile_card.clone())
+            .children(self.citation_card.clone())
             .child(self.in_app_notifications.clone())
             .child(crate::frame_log::probe("last"))
     }

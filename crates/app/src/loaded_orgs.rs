@@ -1,6 +1,6 @@
-//! The orgs of the account loaded in the window: the home org's state, every guest org opened so
-//! far, and the one the window shows. Switching shows another org's views in place; the others
-//! keep syncing behind it and stay loaded until the app quits.
+//! The orgs of one loaded account: the home org's state, every guest org opened so far, and the one
+//! the account shows. Switching shows another org's views in place; the others keep syncing behind
+//! it and stay loaded until the app quits. What spans accounts is in [`crate::loaded_accounts`].
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -12,10 +12,12 @@ use store::Store;
 use store::account::Account;
 
 use crate::account_session::{self, SessionEvents};
-use crate::app_state::{AppEvent, AppHandle, AppState, Mode, selection_for_or_store};
+use crate::app_state::{
+    AppEvent, AppHandle, AppState, Mode, WebViewProfile, selection_for_or_store,
+};
 use crate::backend::OpenOrg;
 use crate::org_actions::OrgRequest;
-use crate::views::shell::{AppShell, OpenTarget, Startup};
+use crate::views::shell::OpenTarget;
 
 /// What a guest org's state needs from the session that opened the home org.
 pub struct GuestSetup {
@@ -28,6 +30,8 @@ pub struct GuestSetup {
     pub browser: Option<crate::linux_browser::BrowserHost>,
     #[cfg(windows)]
     pub task_dialog_host: Option<Arc<webview::WebViewTransport>>,
+    pub web_pages: Option<WebViewProfile>,
+    pub diagnostics: app_base::diagnostics::SessionDiagnostics,
 }
 
 impl GuestSetup {
@@ -58,10 +62,10 @@ impl GuestSetup {
                 None => account_session::data_path(&self.account, &file),
             };
             if restarted {
-                account_session::open_store_after_restart(&path)?
+                account_session::open_store_after_restart(&path, &self.account)?
             } else {
                 // The window waits for it.
-                Store::open(&path)?
+                Store::open_in_account(&path, &self.account)?
             }
         };
         store.take_app_settings_from(home_store);
@@ -89,6 +93,8 @@ impl GuestSetup {
                     .map(crate::webview_sign_in::WebViewSignIn::control);
                 state.task_dialog_host = self.task_dialog_host.clone();
             }
+            state.web_pages = self.web_pages.clone();
+            state.use_diagnostics(self.diagnostics.clone());
             state
         }))
     }
@@ -110,77 +116,72 @@ pub struct LoadedOrgs {
     home: Entity<AppState>,
     guests: Vec<Guest>,
     shown: Entity<AppState>,
+    /// The window shows this account.
+    on_screen: bool,
     /// Guest orgs that removed the account while they held a call: they close when it ends.
     gone_after_call: HashSet<String>,
+    /// Guest orgs that ran when they were switched off.
+    stopped: HashSet<String>,
     _subscription: Subscription,
 }
 
 pub enum LoadedOrgsEvent {
-    /// The window shows another org, or should open `open` in the one it shows.
-    Shown { open: Option<OpenTarget> },
-    /// A second process asked for this chat or channel; the window shows its org already.
+    /// The account shows another org, or should open `open` in the one it shows. `asked`: the
+    /// window goes there too when it shows another account.
+    Shown {
+        open: Option<OpenTarget>,
+        asked: bool,
+    },
+    /// A second process asked for this chat or channel.
     Open(OpenTarget),
+    /// Another account was asked for.
+    Account(Option<String>),
+    /// An org's call started or ended, or an org came or went.
+    Call,
+    /// This org takes a call: every other one hangs up.
+    HangUpElsewhere(Entity<AppState>),
     /// A guest org was stopped; its views go.
     Closed(Entity<AppState>),
 }
 
 impl EventEmitter<LoadedOrgsEvent> for LoadedOrgs {}
 
-struct LoadedOrgsHandle(Entity<LoadedOrgs>);
-
-impl Global for LoadedOrgsHandle {}
-
-/// Holds the home org's state and shows the guest org the window showed last time, if any.
-pub fn install(home: Entity<AppState>, setup: GuestSetup, cx: &mut App) -> Entity<LoadedOrgs> {
-    // The mailbox settings it reads also set the date format, so it does not wait for its tab.
-    app_calendar_state::calendar(&home, cx);
-    crate::agent_api::watch(&home, cx);
-    let start = setup.start_org.clone();
-    let orgs = cx.new(|cx| LoadedOrgs {
-        setup,
-        home: home.clone(),
-        guests: Vec::new(),
-        shown: home.clone(),
-        gone_after_call: HashSet::new(),
-        _subscription: cx.subscribe(&home, LoadedOrgs::on_state_event),
-    });
-    cx.set_global(LoadedOrgsHandle(orgs.clone()));
-    if let Some(org) = start {
-        orgs.update(cx, |orgs, cx| orgs.show(&org, None, true, cx));
-    }
-    orgs
-}
-
-/// The loaded org that holds the call, if one does.
-pub fn call_holder(cx: &App) -> Option<Entity<AppState>> {
-    handle(cx)?
-        .read(cx)
-        .states()
-        .into_iter()
-        .find(|state| state.read(cx).call.is_some())
-}
-
-/// Whether any loaded org has a call, also one on hold or still connecting.
-pub fn any_in_call(cx: &App) -> bool {
-    handle(cx).is_some_and(|orgs| {
-        orgs.read(cx)
-            .states()
-            .iter()
-            .any(|state| state.read(cx).in_call())
-    })
-}
-
-/// The org a quit or a sign-out asks about: the one that holds the call, else the shown one.
-pub fn call_or_shown(cx: &App) -> Option<Entity<AppState>> {
-    call_holder(cx).or_else(|| Some(handle(cx)?.read(cx).shown().clone()))
-}
-
-pub fn handle(cx: &App) -> Option<Entity<LoadedOrgs>> {
-    cx.try_global::<LoadedOrgsHandle>()
-        .map(|handle| handle.0.clone())
-}
-
 impl LoadedOrgs {
+    pub fn new(
+        home: Entity<AppState>,
+        setup: GuestSetup,
+        on_screen: bool,
+        cx: &mut Context<Self>,
+    ) -> LoadedOrgs {
+        // The mailbox settings it reads also set the date format, so it does not wait for its tab.
+        app_calendar_state::calendar(&home, cx);
+        crate::agent_api::watch(&home, cx);
+        if !on_screen {
+            home.update(cx, |state, cx| state.set_shown(false, cx));
+        }
+        LoadedOrgs {
+            setup,
+            home: home.clone(),
+            guests: Vec::new(),
+            shown: home.clone(),
+            on_screen,
+            gone_after_call: HashSet::new(),
+            stopped: HashSet::new(),
+            _subscription: cx.subscribe(&home, LoadedOrgs::on_state_event),
+        }
+    }
+
+    /// Shows the guest org the account showed when the app last ran, if any.
+    pub fn show_start_org(&mut self, cx: &mut Context<Self>) {
+        if let Some(org) = self.setup.start_org.clone() {
+            self.show(&org, None, true, cx);
+        }
+    }
+
+    pub fn home(&self) -> &Entity<AppState> {
+        &self.home
+    }
+
     pub fn shown(&self) -> &Entity<AppState> {
         &self.shown
     }
@@ -199,24 +200,27 @@ impl LoadedOrgs {
         cx: &mut Context<Self>,
     ) {
         match event {
-            AppEvent::Org(OrgRequest::Show {
-                org,
-                open_conversation,
-            }) => self.show(org, open_conversation.clone(), false, cx),
-            AppEvent::Org(OrgRequest::Open(target)) => self.open(target, cx),
+            AppEvent::Org(OrgRequest::Show { org, open }) => {
+                self.show(org, open.clone(), false, cx)
+            }
+            AppEvent::Org(OrgRequest::Open(target)) => {
+                cx.emit(LoadedOrgsEvent::Open(target.clone()))
+            }
+            AppEvent::Org(OrgRequest::OpenHere(target)) => {
+                self.show_state(state, Some(target.clone()), true, cx)
+            }
+            AppEvent::Org(OrgRequest::Account(slot)) => {
+                cx.emit(LoadedOrgsEvent::Account(slot.clone()))
+            }
             AppEvent::Org(OrgRequest::Refused(tenant_id)) => self.leave_refused(tenant_id, cx),
             AppEvent::Org(OrgRequest::Gone(tenant_id)) => self.leave_gone(tenant_id, cx),
             AppEvent::Org(OrgRequest::HangUpElsewhere) => {
-                for other in self.states().into_iter().filter(|other| *other != state) {
-                    other.update(cx, |state, cx| {
-                        if state.call.is_some() {
-                            state.leave_call(cx);
-                        }
-                    });
-                }
+                cx.emit(LoadedOrgsEvent::HangUpElsewhere(state))
             }
-            // Asked for in a chat window that stayed open when the user switched orgs.
-            AppEvent::ShowConversation if state != self.shown => self.show_state(state, None, cx),
+            // Asked for in a chat window that stayed open when the user switched orgs or accounts.
+            AppEvent::ShowConversation if state != self.shown || !self.on_screen => {
+                self.show_state(state, None, true, cx)
+            }
             AppEvent::Status | AppEvent::OrgMessage(_) if state == self.home => {
                 self.share_account_orgs(cx);
                 self.start_waiting(cx);
@@ -226,7 +230,7 @@ impl LoadedOrgs {
                 self.shown.update(cx, |_, cx| cx.emit(AppEvent::RailOrder));
             }
             AppEvent::Sidebar => self.share_unread(&state, cx),
-            AppEvent::Call => self.follow_call(cx),
+            AppEvent::Call => cx.emit(LoadedOrgsEvent::Call),
             _ => {}
         }
     }
@@ -234,10 +238,14 @@ impl LoadedOrgs {
     fn show(
         &mut self,
         org: &Org,
-        open_conversation: Option<String>,
+        open: Option<OpenTarget>,
         restarted: bool,
         cx: &mut Context<Self>,
     ) {
+        // An older notification can still lead to an org that is switched off.
+        if !self.home.read(cx).orgs.is_on(org) {
+            self.set_org_on(org, true, cx);
+        }
         let mut orgs = self.home.read(cx).orgs.clone();
         orgs.activate(org);
         // An org that is not a guest tenant (any more) is the home org: never its cache twice.
@@ -249,33 +257,26 @@ impl LoadedOrgs {
             match self.open_guest(org, restarted, cx) {
                 Ok(state) => state,
                 Err(error) => {
-                    app_base::diagnostics::record(format!(
-                        "orgs: the cache of a guest org cannot be opened: {}",
-                        error.without_path()
-                    ));
-                    self.shown
-                        .update(cx, |state, cx| state.announce_unopened_org(org, &error, cx));
+                    self.shown.update(cx, |state, cx| {
+                        state.diagnostics.record(format!(
+                            "orgs: the cache of a guest org cannot be opened: {}",
+                            error.without_path()
+                        ));
+                        state.announce_unopened_org(org, &error, cx);
+                    });
                     return;
                 }
             }
         };
         // A chat of a guest org that is no longer listed (a notification from before) is not
         // looked up in the home org.
-        let open_conversation = open_conversation.filter(|_| !org.guest || target != self.home);
-        self.show_state(target, open_conversation.map(OpenTarget::Conversation), cx);
-    }
-
-    /// A target no loaded org knows waits in the shown one.
-    fn open(&mut self, target: &OpenTarget, cx: &mut Context<Self>) {
-        if let Some(org) = self.org_with(target, cx).filter(|org| *org != self.shown) {
-            self.show_state(org, None, cx);
-        }
-        cx.emit(LoadedOrgsEvent::Open(target.clone()));
+        let open = open.filter(|_| !org.guest || target != self.home);
+        self.show_state(target, open, !restarted, cx);
     }
 
     /// The org whose cache holds the conversation, the shown one first: every org has its own notes
     /// chat under the same id.
-    fn org_with(&self, target: &OpenTarget, cx: &App) -> Option<Entity<AppState>> {
+    pub fn org_with(&self, target: &OpenTarget, cx: &App) -> Option<Entity<AppState>> {
         let OpenTarget::Conversation(id) = target else {
             return None;
         };
@@ -291,25 +292,36 @@ impl LoadedOrgs {
         &mut self,
         target: Entity<AppState>,
         open: Option<OpenTarget>,
+        asked: bool,
         cx: &mut Context<Self>,
     ) {
+        self.switch_to(target, cx);
+        cx.emit(LoadedOrgsEvent::Shown { open, asked });
+    }
+
+    /// The account shows `target` from now on, without telling the window.
+    pub fn switch_to(&mut self, target: Entity<AppState>, cx: &mut Context<Self>) {
         if target != self.shown {
-            let previous = std::mem::replace(&mut self.shown, target.clone());
-            previous.update(cx, |state, cx| {
-                state.set_shown(false, cx);
-                cx.notify();
-            });
-            target.update(cx, |state, cx| {
-                state.set_shown(true, cx);
-                cx.emit(AppEvent::Status);
-                cx.notify();
-            });
-            cx.set_global(AppHandle(target.clone()));
-            if let Some(center) = crate::views::shell::notification_center(cx) {
-                center.update(cx, |center, cx| center.show(&target, cx));
+            let previous = std::mem::replace(&mut self.shown, target);
+            if self.on_screen {
+                leave_screen(&previous, cx);
+                take_screen(&self.shown, cx);
             }
         }
-        cx.emit(LoadedOrgsEvent::Shown { open });
+        cx.notify();
+    }
+
+    /// The window shows this account from now on, or no longer.
+    pub fn set_on_screen(&mut self, on_screen: bool, cx: &mut Context<Self>) {
+        if self.on_screen == on_screen {
+            return;
+        }
+        self.on_screen = on_screen;
+        if on_screen {
+            take_screen(&self.shown, cx);
+        } else {
+            leave_screen(&self.shown, cx);
+        }
         cx.notify();
     }
 
@@ -344,7 +356,7 @@ impl LoadedOrgs {
         let home = self.home.clone();
         self.share_unread(&home, cx);
         self.share_unread(&state, cx);
-        self.follow_call(cx);
+        cx.emit(LoadedOrgsEvent::Call);
         Ok(state)
     }
 
@@ -373,33 +385,6 @@ impl LoadedOrgs {
             }
             guest.open = Some(open);
         }
-    }
-
-    /// One call at a time across orgs: the others refuse a second one, and the call windows and
-    /// call sounds follow the org that holds the call.
-    pub(crate) fn follow_call(&mut self, cx: &mut Context<Self>) {
-        let states = self.states();
-        let holder = states
-            .iter()
-            .find(|state| state.read(cx).call.is_some())
-            .cloned();
-        for state in &states {
-            let elsewhere = holder.as_ref().is_some_and(|holder| holder != state);
-            state.update(cx, |state, _| state.call_elsewhere = elsewhere);
-        }
-        let target = holder.unwrap_or_else(|| self.home.clone());
-        for state in &states {
-            state.read(cx).sync_call_presence();
-        }
-        if let Some(center) = crate::views::shell::notification_center(cx) {
-            center.update(cx, |center, cx| center.follow_call(&target, cx));
-        }
-        if let Some(windows) = crate::views::shell::call_windows(cx) {
-            windows.update(cx, |windows, _| windows.follow(&target));
-        }
-        // Deferred: it reads the loaded orgs, which are being updated here.
-        #[cfg(target_os = "macos")]
-        cx.defer(move |cx| crate::mac_terminate::note_calls(&target, cx));
     }
 
     /// A call, or a call report still waiting for the engine's diagnostics, as on sign-out.
@@ -452,6 +437,40 @@ impl LoadedOrgs {
         self.share_account_orgs(cx);
     }
 
+    /// The switch of a guest org in the settings. Switched off, a loaded org stops; the one in
+    /// the window and one in a call stay on.
+    pub fn set_org_on(&mut self, org: &Org, on: bool, cx: &mut Context<Self>) {
+        let shown =
+            self.on_screen && (self.shown.read(cx).org()).is_some_and(|shown| shown.id == org.id);
+        if !on && (!org.guest || shown || self.guest_busy(&org.id, cx)) {
+            return;
+        }
+        let mut orgs = self.home.read(cx).orgs.clone();
+        orgs.set_on(&org.id, on);
+        if on {
+            // The watch of an org that was opened once does not start again; its sync does.
+            if self.stopped.remove(&org.id)
+                && let Err(error) = self.open_guest(org, false, cx)
+            {
+                self.shown.update(cx, |state, cx| {
+                    state.announce_unopened_org(org, &error, cx);
+                });
+            }
+        } else if self.close_guest(&org.id, cx) {
+            self.stopped.insert(org.id.clone());
+        }
+        for state in self.states() {
+            let save = state == self.shown;
+            state.update(cx, |state, cx| {
+                if !on {
+                    state.org_unread.remove(&org.id);
+                }
+                state.take_orgs_off(orgs.off.clone(), save, cx);
+            });
+        }
+        cx.notify();
+    }
+
     /// Stops a loaded guest org and shows the home org if it was shown. False when not loaded.
     fn close_guest(&mut self, tenant_id: &str, cx: &mut Context<Self>) -> bool {
         let Some(index) = self
@@ -466,19 +485,20 @@ impl LoadedOrgs {
             .state
             .update(cx, |state, _| state.clear_call_presence());
         if guest.state == self.shown {
-            self.show_state(self.home.clone(), None, cx);
+            self.show_state(self.home.clone(), None, false, cx);
         }
         if let Some(center) = crate::views::shell::notification_center(cx) {
             center.update(cx, |center, cx| center.forget_org(&guest.state, cx));
         }
         cx.emit(LoadedOrgsEvent::Closed(guest.state.clone()));
         crate::views::shell::forget_org_parts(&guest.state, cx);
+        crate::views::chat_pop_out::close_windows_of(&guest.state, cx);
         for state in self.states() {
             state.update(cx, |state, _| {
                 state.org_unread.remove(tenant_id);
             });
         }
-        self.follow_call(cx);
+        cx.emit(LoadedOrgsEvent::Call);
         true
     }
 
@@ -568,119 +588,32 @@ impl LoadedOrgs {
     }
 }
 
-/// The main window's root: the shown org's views. Each org keeps its own views once shown, so
-/// switching back finds its chat, scroll position and drafts as they were.
-pub struct MainRoot {
-    shells: Vec<(Entity<AppState>, Entity<AppShell>)>,
-    shown: Entity<AppShell>,
-    _subscription: Subscription,
-    _focus_lost: Subscription,
+fn leave_screen(state: &Entity<AppState>, cx: &mut App) {
+    state.update(cx, |state, cx| {
+        state.set_shown(false, cx);
+        state.close_document(cx);
+        // The dialog's page is drawn over the window, so it may not outlive its org there.
+        state.close_url_dialog(cx);
+        cx.notify();
+    });
 }
 
-impl MainRoot {
-    pub fn new(
-        open_target: Option<OpenTarget>,
-        startup: Startup,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> MainRoot {
-        let orgs = handle(cx).expect("loaded orgs are installed before the main window");
-        let state = orgs.read(cx).shown().clone();
-        let shell = cx.new(|cx| AppShell::new(state.clone(), open_target, startup, window, cx));
-        orgs.update(cx, |orgs, cx| orgs.follow_call(cx));
-        let root = MainRoot {
-            shells: vec![(state, shell.clone())],
-            shown: shell,
-            _subscription: cx.subscribe_in(&orgs, window, Self::on_orgs_event),
-            _focus_lost: cx.on_focus_lost(window, Self::refocus_shown_shell),
-        };
-        root.claim_close(window, cx);
-        root
-    }
-
-    fn on_orgs_event(
-        &mut self,
-        orgs: &Entity<LoadedOrgs>,
-        event: &LoadedOrgsEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        match event {
-            LoadedOrgsEvent::Shown { open } => {
-                let state = orgs.read(cx).shown().clone();
-                let known = self
-                    .shells
-                    .iter()
-                    .find(|(known, _)| *known == state)
-                    .map(|(_, shell)| shell.clone());
-                let shell = match known {
-                    Some(shell) => {
-                        shell.update(cx, |shell, cx| {
-                            shell.take_focus(window, cx);
-                            if let Some(open) = open.clone() {
-                                shell.open_later(open, cx);
-                            }
-                        });
-                        shell
-                    }
-                    None => {
-                        let shell = cx.new(|cx| {
-                            AppShell::new(
-                                state.clone(),
-                                open.clone(),
-                                Startup::default(),
-                                window,
-                                cx,
-                            )
-                        });
-                        self.shells.push((state, shell.clone()));
-                        self.claim_close(window, cx);
-                        shell
-                    }
-                };
-                self.shown = shell;
-                self.drop_open_requests_behind(cx);
-                cx.notify();
-            }
-            LoadedOrgsEvent::Open(target) => self
-                .shown
-                .update(cx, |shell, cx| shell.open_requested(target.clone(), cx)),
-            LoadedOrgsEvent::Closed(state) => self.shells.retain(|(known, _)| known != state),
-        }
-    }
-
-    /// A chat asked for in an org the user left must not open there unseen.
-    fn drop_open_requests_behind(&self, cx: &mut Context<Self>) {
-        for (_, shell) in self.shells.iter().filter(|(_, shell)| *shell != self.shown) {
-            shell.update(cx, |shell, _| shell.drop_open_request());
-        }
-    }
-
-    /// A focused element can vanish, like a call button when the call ends; shortcuts then
-    /// still need the shell.
-    fn refocus_shown_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.shown
-            .update(cx, |shell, cx| shell.restore_focus(window, cx));
-    }
-
-    /// The platform keeps one close handler per window, the last one set: every new shell sets its
-    /// own, so the root sets it again for whichever shell it shows.
-    fn claim_close(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let root = cx.weak_entity();
-        window.on_window_should_close(cx, move |window, cx| {
-            root.update(cx, |root, cx| {
-                root.shown
-                    .update(cx, |shell, cx| shell.may_close(window, cx))
-            })
-            .unwrap_or(true)
-        });
+fn take_screen(state: &Entity<AppState>, cx: &mut App) {
+    state.update(cx, |state, cx| {
+        state.set_shown(true, cx);
+        cx.emit(AppEvent::Status);
+        cx.notify();
+    });
+    cx.set_global(AppHandle(state.clone()));
+    if let Some(center) = crate::views::shell::notification_center(cx) {
+        center.update(cx, |center, cx| center.show(state, cx));
     }
 }
 
-impl Render for MainRoot {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div().size_full().child(self.shown.clone())
-    }
+#[cfg(test)]
+fn install(home: Entity<AppState>, setup: GuestSetup, cx: &mut App) -> Entity<LoadedOrgs> {
+    let accounts = crate::loaded_accounts::install(home, setup, cx);
+    accounts.read(cx).orgs()[0].clone()
 }
 
 #[cfg(test)]
@@ -730,6 +663,8 @@ mod tests {
             browser: None,
             #[cfg(windows)]
             task_dialog_host: None,
+            web_pages: None,
+            diagnostics: Default::default(),
         };
         let orgs = cx.update(|cx| install(home.clone(), setup, cx));
         cx.run_until_parked();
@@ -777,12 +712,93 @@ mod tests {
         cx.update(|cx| {
             assert_eq!(orgs.read(cx).states(), vec![home.clone()]);
             assert!(home.read(cx).org_needs_sign_in(&guest));
-            home.update(cx, |state, cx| state.switch_org(&guest, None, cx));
+            home.update(cx, |state, cx| state.switch_org(&guest, cx));
         });
         cx.run_until_parked();
         cx.update(|cx| {
             assert_eq!(orgs.read(cx).states().len(), 2);
             assert!(!home.read(cx).org_needs_sign_in(&guest));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_guest_org_switched_off_stops_and_tells_nothing_until_it_is_on_again(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let mode = Mode {
+            demo: true,
+            ..Mode::default()
+        };
+        let guest = org("00000000-0000-4000-8000-00000000fab1", "Fabrikam", true);
+        let home = cx.update(|cx| {
+            cx.new(|_| {
+                let mut state = AppState::new(Arc::new(Store::open_in_memory().unwrap()), mode);
+                state.orgs.list = vec![org("home", "Contoso", false), guest.clone()];
+                state
+            })
+        });
+        let setup = GuestSetup {
+            account: Account::named("loaded-orgs-off-test").unwrap(),
+            mode,
+            database: None,
+            start_org: Some(guest.clone()),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            browser: None,
+            #[cfg(windows)]
+            task_dialog_host: None,
+            web_pages: None,
+            diagnostics: Default::default(),
+        };
+        let orgs = cx.update(|cx| install(home.clone(), setup, cx));
+        cx.run_until_parked();
+        let set = |on: bool, cx: &mut TestAppContext| {
+            orgs.update(cx, |orgs, cx| orgs.set_org_on(&guest, on, cx));
+            cx.run_until_parked();
+        };
+        set(false, cx);
+        cx.update(|cx| {
+            assert_eq!(orgs.read(cx).states().len(), 2, "the shown org stays on");
+            assert!(home.read(cx).orgs.off.is_empty());
+            home.update(cx, |state, cx| {
+                let home = state.orgs.list[0].clone();
+                cx.emit(AppEvent::Org(crate::org_actions::OrgRequest::Show {
+                    org: home,
+                    open: None,
+                }));
+            });
+        });
+        cx.run_until_parked();
+
+        set(false, cx);
+        cx.update(|cx| {
+            assert_eq!(orgs.read(cx).states(), vec![home.clone()]);
+            assert!(home.read(cx).switchable_orgs().is_empty());
+            assert!(home.read(cx).org_unread.is_empty());
+        });
+
+        set(true, cx);
+        cx.update(|cx| {
+            assert_eq!(orgs.read(cx).states().len(), 2);
+            assert_eq!(*orgs.read(cx).shown(), home);
+            assert_eq!(home.read(cx).switchable_orgs().len(), 2);
+        });
+
+        set(false, cx);
+        home.update(cx, |state, cx| state.switch_org(&guest, cx));
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!(orgs.read(cx).shown().read(cx).org(), Some(&guest));
+            assert!(home.read(cx).orgs.off.is_empty());
+        });
+
+        // The window shows another account: this one goes back to its home org.
+        orgs.update(cx, |orgs, cx| orgs.set_on_screen(false, cx));
+        set(false, cx);
+        cx.update(|cx| {
+            assert_eq!(orgs.read(cx).states(), vec![home.clone()]);
+            assert_eq!(*orgs.read(cx).shown(), home);
+            assert!(!home.read(cx).orgs.is_on(&guest));
         });
     }
 
@@ -814,6 +830,8 @@ mod tests {
             browser: None,
             #[cfg(windows)]
             task_dialog_host: None,
+            web_pages: None,
+            diagnostics: Default::default(),
         };
         let orgs = cx.update(|cx| install(home.clone(), setup, cx));
         cx.run_until_parked();
@@ -827,7 +845,7 @@ mod tests {
                 assert!(state.register_org_leave_cancellation(epoch, &pending));
                 assert!(state.register_org_leave_cancellation(epoch, &second));
             });
-            orgs.update(cx, |orgs, cx| orgs.show_state(home.clone(), None, cx));
+            orgs.update(cx, |orgs, cx| orgs.show_state(home.clone(), None, true, cx));
             // No render, Status callback or background poll is needed.
             assert!(pending.load(Ordering::Acquire));
             assert!(second.load(Ordering::Acquire));
@@ -837,7 +855,9 @@ mod tests {
                 assert!(!state.register_org_leave_cancellation(epoch, &hidden));
             });
             assert!(hidden.load(Ordering::Acquire));
-            orgs.update(cx, |orgs, cx| orgs.show_state(shown.clone(), None, cx));
+            orgs.update(cx, |orgs, cx| {
+                orgs.show_state(shown.clone(), None, true, cx)
+            });
             assert!(shown.read(cx).shown);
             let current_epoch = shown.read(cx).org_visibility_epoch();
             assert_ne!(current_epoch, epoch);
@@ -879,6 +899,8 @@ mod tests {
             browser: None,
             #[cfg(windows)]
             task_dialog_host: None,
+            web_pages: None,
+            diagnostics: Default::default(),
         };
         let orgs = cx.update(|cx| install(home.clone(), setup, cx));
         cx.run_until_parked();
@@ -952,6 +974,8 @@ mod tests {
             browser: None,
             #[cfg(windows)]
             task_dialog_host: None,
+            web_pages: None,
+            diagnostics: Default::default(),
         };
         let orgs = cx.update(|cx| install(home.clone(), setup, cx));
         cx.run_until_parked();
@@ -1016,6 +1040,7 @@ mod tests {
         let mut orgs = app_base::orgs::Orgs {
             active: None,
             list: vec![org("home", "Contoso", false), guest.clone()],
+            ..Default::default()
         };
         let listed = orgs.clone();
         orgs.activate(&guest);
@@ -1039,6 +1064,8 @@ mod tests {
             browser: None,
             #[cfg(windows)]
             task_dialog_host: None,
+            web_pages: None,
+            diagnostics: Default::default(),
         };
         let orgs = cx.update(|cx| install(home.clone(), setup, cx));
         cx.run_until_parked();
@@ -1049,7 +1076,7 @@ mod tests {
             assert!(notice.text.contains("Fabrikam"), "{}", notice.text);
             home.update(cx, |state, cx| {
                 state.dismiss_notice(cx);
-                state.switch_org(&guest, None, cx);
+                state.switch_org(&guest, cx);
             });
         });
         cx.run_until_parked();

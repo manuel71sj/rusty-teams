@@ -126,9 +126,13 @@ fn confirm_with(
         state.update(cx, |state, cx| state.raise_notice(tr(key), None, cx));
         return;
     }
-    let state = crate::loaded_orgs::call_or_shown(cx).unwrap_or_else(|| state.clone());
+    let state = state.clone();
     let app = [("app", app_base::APP_NAME)];
-    let mut description = tr_with("sign_out.body", &app);
+    let mut description = format!(
+        "{}\n\n{}",
+        tr_with("sign_out.body", &app),
+        tr("sign_out.stays")
+    );
     if let Some(change) = &change {
         let accounts = [
             ("signed_in", change.signed_in.as_str()),
@@ -137,7 +141,11 @@ fn confirm_with(
         let other_account = tr_with("sign_out.other_account", &accounts);
         description = format!("{other_account}\n\n{description}");
     }
-    if state.read(cx).in_call() {
+    let email = &state.read(cx).own_email;
+    if crate::loaded_accounts::homes(cx).len() > 1 && !email.is_empty() {
+        description = format!("{email}\n\n{description}");
+    }
+    if crate::loaded_accounts::any_in_call(cx) {
         description = format!("{description}\n\n{}", tr("sign_out.in_call"));
     }
     let next_email = change.map(|change| change.typed);
@@ -173,17 +181,20 @@ fn custom_session(arguments: impl IntoIterator<Item = String>) -> bool {
 /// Hangs up a running call and waits for it to end, then restarts into the sign-out. With
 /// `next_email` that is the one of the work account alone, and the next start signs in with it.
 fn start(state: Entity<AppState>, next_email: Option<String>, cx: &mut App) {
-    if !state.read(cx).in_call() {
+    let caller = crate::loaded_accounts::states(cx)
+        .into_iter()
+        .find(|state| state.read(cx).in_call());
+    let Some(caller) = caller else {
         restart(&state, next_email.as_deref(), cx);
         return;
-    }
-    state.update(cx, |state, cx| state.hang_up_all(cx));
+    };
+    caller.update(cx, |caller, cx| caller.hang_up_all(cx));
     let started = Instant::now();
     cx.spawn(async move |cx| {
         loop {
             let waiting = cx.update(|cx| {
-                let state = state.read(cx);
-                state.in_call() || state.call_reports_awaiting_diagnostics()
+                let caller = caller.read(cx);
+                caller.in_call() || caller.call_reports_awaiting_diagnostics()
             });
             if !waiting || started.elapsed() >= HANG_UP_WAIT {
                 break;
@@ -196,6 +207,14 @@ fn start(state: Entity<AppState>, next_email: Option<String>, cx: &mut App) {
 }
 
 fn restart(state: &Entity<AppState>, next_email: Option<&str>, cx: &mut App) {
+    let homes = crate::loaded_accounts::homes(cx);
+    if let [first, next, ..] = homes.as_slice()
+        && next_email.is_none()
+        && first.read(cx).account == state.read(cx).account
+        && let Err(error) = (first.read(cx).store).hand_app_settings_to(&next.read(cx).store)
+    {
+        app_base::diagnostics::record(format!("sign-out: app settings not kept: {error}"));
+    }
     let arguments = match next_email {
         Some(_) => state.read(cx).context_switch_arguments(false, true),
         None => app_base::start_flags::current_restart_arguments(),
@@ -207,7 +226,7 @@ fn restart(state: &Entity<AppState>, next_email: Option<&str>, cx: &mut App) {
         .ok_or_else(|| std::io::Error::other("no data folder"));
     let request = folder.and_then(|folder| leave_request(&folder, next_email));
     let result = request.and_then(|(marker, earlier)| {
-        let spawned = std::env::current_exe().and_then(|exe| {
+        let spawned = app_base::updater::running_program().and_then(|exe| {
             std::process::Command::new(exe)
                 .args(arguments)
                 .env(
@@ -272,6 +291,11 @@ fn leftover_path(account: &Account) -> Option<PathBuf> {
     account
         .data_local_dir()
         .map(|folder| folder.join(LEFTOVER_FILE))
+}
+
+/// Whether the next start signs `account` out of both contexts.
+pub fn is_pending(account: &Account) -> bool {
+    marker_path(account).is_some_and(|path| path.exists())
 }
 
 /// Runs at start, before the store, the orgs and the sign-in browser open: after a sign-out,
@@ -536,7 +560,7 @@ fn remove_work_files(
     let listed = profiles_gone()
         .and_then(|()| work_paths(data_dir))
         .and_then(|paths| {
-            remove_calendar_credentials(&paths);
+            remove_saved_credentials(&paths);
             // Listed again: opening a cache may have left its journal files.
             work_paths(data_dir)
         });
@@ -856,7 +880,7 @@ fn remove_remaining(paths: &[PathBuf]) -> RemovalOutcome {
         .cloned()
         .collect();
     // Credentials only when a cache path is still listed.
-    remove_calendar_credentials(&targets);
+    remove_saved_credentials(&targets);
     let mut errors = Vec::new();
     let mut remaining = Vec::new();
     for (path, error) in held {
@@ -927,9 +951,9 @@ fn cache_suffix(name: &str) -> Option<&str> {
     .then_some(suffix)
 }
 
-/// Calendar credentials sit in the OS keyring, outside the files, for every org.
-fn remove_calendar_credentials(targets: &[PathBuf]) {
-    let accounts: Vec<store::CalendarAccounts> = targets
+/// Calendar credentials and the keys of AI providers sit in the OS keyring, outside the files.
+fn remove_saved_credentials(targets: &[PathBuf]) {
+    let stores: Vec<store::Store> = targets
         .iter()
         .filter(|path| {
             path.file_name()
@@ -938,14 +962,34 @@ fn remove_calendar_credentials(targets: &[PathBuf]) {
                 == Some("")
         })
         .filter_map(|path| store::Store::open(path).ok())
-        .filter_map(|store| store.meta(store::CALENDAR_ACCOUNTS_KEY).ok().flatten())
+        .collect();
+    let saved = |key| {
+        stores
+            .iter()
+            .filter_map(move |store| store.meta(key).ok().flatten())
+    };
+    let accounts: Vec<_> = saved(store::CALENDAR_ACCOUNTS_KEY)
         .filter_map(|json| store::CalendarAccounts::from_json(&json).ok())
         .collect();
-    if accounts.is_empty() {
+    let agent_keys: Vec<_> = saved(agents::SETTINGS_KEY)
+        .filter_map(|json| agents::AgentSettings::from_json(&json).ok())
+        .flat_map(|settings| settings.agents)
+        .map(|agent| agent.key_id)
+        .filter(|key_id| !key_id.is_empty())
+        .collect();
+    drop(stores);
+    if accounts.is_empty() && agent_keys.is_empty() {
         return;
     }
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
+        for key_id in agent_keys {
+            if let Err(error) = app_agents_state::agents::provider_keys::delete(&key_id) {
+                app_base::diagnostics::record(format!(
+                    "sign-out: key of an AI provider not removed: {error}"
+                ));
+            }
+        }
         for accounts in accounts {
             for account in accounts.caldav_accounts {
                 if let Err(error) = crate::caldav_credentials::delete_password(&account.id) {
@@ -970,7 +1014,7 @@ fn remove_calendar_credentials(targets: &[PathBuf]) {
 }
 
 fn remove_account_credentials(account: &Account, targets: &[PathBuf]) {
-    remove_calendar_credentials(targets);
+    remove_saved_credentials(targets);
     remove_translation_credentials(account, targets);
 }
 

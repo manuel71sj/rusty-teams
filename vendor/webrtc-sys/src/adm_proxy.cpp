@@ -25,6 +25,8 @@
 #if defined(WEBRTC_MAC) && !defined(WEBRTC_IOS)
 #include <cstdlib>
 #include <cstring>
+
+#include "livekit/mac_capture_buffer.h"
 #endif
 
 #if defined(__ANDROID__)
@@ -42,6 +44,9 @@ AdmProxy::AdmProxy(const webrtc::Environment& env, webrtc::Thread* worker_thread
   // The proxy must be constructed on the worker thread so the synthetic ADM
   // created below binds to it.
   RTC_DCHECK_RUN_ON(worker_thread_);
+#if defined(WEBRTC_MAC) && !defined(WEBRTC_IOS)
+  LinkMacCaptureBufferFix();
+#endif
 
   // Create the synthetic ADM for synthetic mode. SyntheticAudioDevice pumps
   // the WebRTC audio pipeline without platform audio, allowing FFI callbacks
@@ -606,7 +611,10 @@ int32_t AdmProxy::PlayoutDeviceName(uint16_t index,
                                     char name[webrtc::kAdmMaxDeviceNameSize],
                                     char guid[webrtc::kAdmMaxGuidSize]) {
   return WithPlatformAdm<int32_t>(-1, [&](webrtc::AudioDeviceModule& adm) {
-    return adm.PlayoutDeviceName(index, name, guid);
+    const int32_t result = adm.PlayoutDeviceName(index, name, guid);
+    // WebRTC's PulseAudio module leaves a long default name without a NUL.
+    name[webrtc::kAdmMaxDeviceNameSize - 1] = '\0';
+    return result;
   });
 }
 
@@ -614,7 +622,10 @@ int32_t AdmProxy::RecordingDeviceName(uint16_t index,
                                       char name[webrtc::kAdmMaxDeviceNameSize],
                                       char guid[webrtc::kAdmMaxGuidSize]) {
   return WithPlatformAdm<int32_t>(-1, [&](webrtc::AudioDeviceModule& adm) {
-    return adm.RecordingDeviceName(index, name, guid);
+    const int32_t result = adm.RecordingDeviceName(index, name, guid);
+    // WebRTC's PulseAudio module leaves a long default name without a NUL.
+    name[webrtc::kAdmMaxDeviceNameSize - 1] = '\0';
+    return result;
   });
 }
 

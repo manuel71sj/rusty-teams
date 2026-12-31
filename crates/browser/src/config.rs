@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU16, Ordering};
 
 use crate::error::BrowserError;
 
@@ -429,11 +431,27 @@ pub(crate) enum BrowserSearch {
     },
 }
 
+/// The debugging port, the same one for every clone: a new number reaches all of them.
+#[derive(Debug, Clone)]
+pub struct Port(Arc<AtomicU16>);
+
+impl Port {
+    pub fn get(&self) -> u16 {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+impl From<u16> for Port {
+    fn from(port: u16) -> Self {
+        Port(Arc::new(AtomicU16::new(port)))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub platform: Platform,
     pub engine: Engine,
-    pub port: u16,
+    port: Port,
     pub profile: String,
     pub mode_file: PathBuf,
     profile_parent: String,
@@ -628,7 +646,7 @@ impl Config {
                 Config {
                     platform,
                     engine: Engine::Chromium,
-                    port,
+                    port: port.into(),
                     debug_port_forced: false,
                     chromium_profile_override: None,
                     // Built with the platform's '/' like with_profile_name, not the
@@ -655,7 +673,7 @@ impl Config {
                 Config {
                     platform,
                     engine: Engine::Chromium,
-                    port,
+                    port: port.into(),
                     debug_port_forced: false,
                     chromium_profile_override: None,
                     profile: format!("{}/{}", path_text(&data_dir), PROFILE_NAME),
@@ -684,7 +702,7 @@ impl Config {
                 Config {
                     platform,
                     engine: Engine::Chromium,
-                    port,
+                    port: port.into(),
                     debug_port_forced: false,
                     chromium_profile_override: None,
                     profile: format!("{local}\\{PROFILE_NAME}"),
@@ -698,8 +716,27 @@ impl Config {
         Ok(config)
     }
 
+    pub fn port(&self) -> u16 {
+        self.port.get()
+    }
+
+    pub(crate) fn shared_port(&self) -> Port {
+        self.port.clone()
+    }
+
+    /// Call right before the browser starts. A Firefox can be driven by any program that knows the
+    /// port and is faster than the app, and the number of an earlier start can be known.
+    pub(crate) fn renew_port(&self) {
+        let ours = matches!(self.platform, Platform::Linux | Platform::Macos)
+            && self.engine == Engine::Firefox
+            && !self.debug_port_forced;
+        if ours && let Some(port) = crate::launch::random_free_port() {
+            self.port.0.store(port, Ordering::Release);
+        }
+    }
+
     pub fn with_port(mut self, port: u16) -> Config {
-        self.port = port;
+        self.port = port.into();
         self
     }
 
@@ -707,7 +744,7 @@ impl Config {
     /// Any program on the computer can drive a browser through that port, so only a developer
     /// asks for it ([`DEBUG_PORT_ENV`]).
     pub fn with_debug_port(mut self, port: u16) -> Config {
-        self.port = port;
+        self.port = port.into();
         self.debug_port_forced = true;
         self
     }
@@ -1096,13 +1133,35 @@ mod tests {
     }
 
     #[test]
+    fn every_start_of_a_firefox_has_a_new_port_that_all_clones_see() {
+        let firefox = Config {
+            engine: Engine::Firefox,
+            ..resolved(Platform::Linux)
+        }
+        .with_port(9333);
+        let clone = firefox.clone();
+        let mut seen = std::collections::HashSet::from([9333]);
+        for _ in 0..3 {
+            firefox.renew_port();
+            assert_eq!(clone.port(), firefox.port());
+            seen.insert(clone.port());
+        }
+        assert!(seen.len() > 2, "{seen:?}");
+        let asked_for = firefox.clone().with_debug_port(9444);
+        asked_for.renew_port();
+        let chromium = resolved(Platform::Linux).with_port(9555);
+        chromium.renew_port();
+        assert_eq!((asked_for.port(), chromium.port()), (9444, 9555));
+    }
+
+    #[test]
     fn overrides_port_and_profile_name() {
         let to_local = |path: &str| windows_path_to_wsl(path);
         let config = Config::resolve(Platform::Wsl, 9222, &windows_inputs(&to_local))
             .unwrap()
             .with_port(9333)
             .with_profile_name("rusty-teams-chrome-test");
-        assert_eq!(config.port, 9333);
+        assert_eq!(config.port(), 9333);
         assert_eq!(
             config.profile,
             r"C:\Users\me\AppData\Local\rusty-teams-chrome-test"
@@ -1594,7 +1653,7 @@ mod tests {
         assert!(!resolved(Platform::Windows).uses_pipe());
         let forced = resolved(Platform::Linux).with_debug_port(9333);
         assert!(!forced.uses_pipe());
-        assert_eq!(forced.port, 9333);
+        assert_eq!(forced.port(), 9333);
         // A later account port keeps the developer's request for a port.
         assert!(!forced.clone().with_port(9444).uses_pipe());
         assert!(forced.debug_port_requested());

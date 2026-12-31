@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use chatsvc::messages::{ConversationRef, Messages};
+use chatsvc::messages::{ConversationRef, EditChanges, Messages};
 use chatsvc::{Error, Result};
 use serde_json::Value;
 use session::{ApiResponse, Method, Request};
@@ -91,13 +91,16 @@ async fn messages_edit_put_includes_the_quoted_messages_alongside_mentions_and_s
     let mock = Mock::new(&[200, 200]);
     let quoted = r#"[{"messageId":"42","sender":"8:orgid:ada","time":42}]"#;
     messages(&mock)
-        .edit_message_with_mentions(
+        .edit_message_with(
             &ConversationRef::chat("19:a"),
             "m1",
             "answer",
-            Some("[]"),
-            Some("Plan"),
-            Some(quoted),
+            &EditChanges {
+                mentions: Some("[]"),
+                subject: Some("Plan"),
+                qtd_msgs: Some(quoted),
+                ..EditChanges::default()
+            },
         )
         .await
         .unwrap();
@@ -121,6 +124,7 @@ async fn personal_messages_edit_put_keeps_the_quote_property() {
         "m1",
         html,
         Some(quoted),
+        Some("[]"),
     )
     .await
     .unwrap();
@@ -134,6 +138,7 @@ async fn personal_messages_edit_put_keeps_the_quote_property() {
     let body = requests[1].body.as_ref().unwrap();
     assert_eq!(body["content"], html);
     assert_eq!(body["properties"]["qtdMsgs"], quoted);
+    assert_eq!(body["properties"]["mentions"], "[]");
 }
 
 #[tokio::test]
@@ -220,6 +225,44 @@ async fn an_edit_sends_again_what_the_message_has() {
 }
 
 #[tokio::test]
+async fn an_edit_of_a_forward_sends_the_forwarded_messages_again() {
+    let quote = |text: &str| {
+        format!("<blockquote itemtype=\"http://schema.skype.com/Forward\">{text}</blockquote>")
+    };
+    let first = quote("<blockquote itemtype=\"http://schema.skype.com/Reply\">a</blockquote>b");
+    let second = quote("<p>c</p>");
+    let mut mock = Mock::new(&[200, 200]);
+    mock.message = serde_json::json!({
+        "content": format!("<p>old</p>{first}{second}"),
+        "properties": {
+            "forwardTemplateId": "basic_forward_message_template",
+            "originalMessageContext": {"messageId": 42, "originalThreadId": "19:b", "threadType": "chat"},
+            "originalMessageContext1": "{\"messageId\":\"43\"}",
+            "additionalMessageContext": {},
+        },
+    });
+    messages(&mock)
+        .edit_message(
+            &ConversationRef::chat("19:a"),
+            "m1",
+            "<attachment id=\"42\"></attachment><attachment id=\"43\"></attachment><p>new</p>",
+        )
+        .await
+        .unwrap();
+    let body = mock.requests()[1].body.clone().unwrap();
+    assert_eq!(body["content"], format!("<p>new</p>{first}{second}"));
+    let mut properties = body["properties"].clone();
+    properties.as_object_mut().unwrap().remove("edittime");
+    let expected = serde_json::json!({
+        "forwardTemplateId": "basic_forward_message_template",
+        "originalMessageContext": {"messageId": 42, "originalThreadId": "19:b"},
+        "originalMessageContext1": {"messageId": "43"},
+        "additionalMessageContext": {},
+    });
+    assert_eq!(properties, expected);
+}
+
+#[tokio::test]
 async fn an_edit_keeps_the_mentions_that_are_still_in_the_text() {
     let mut mock = Mock::new(&[200, 200, 200, 200]);
     mock.message = serde_json::json!({"properties": {"mentions": "[{\"itemid\":0}]"}});
@@ -228,7 +271,15 @@ async fn an_edit_keeps_the_mentions_that_are_still_in_the_text() {
     let new = "[{\"itemid\":0,\"mri\":\"8:orgid:ada\"}]";
     for mentions in [None, Some(new)] {
         messages(&mock)
-            .edit_message_with_mentions(&chat, "m1", html, mentions, None, None)
+            .edit_message_with(
+                &chat,
+                "m1",
+                html,
+                &EditChanges {
+                    mentions,
+                    ..EditChanges::default()
+                },
+            )
             .await
             .unwrap();
     }
@@ -237,6 +288,45 @@ async fn an_edit_keeps_the_mentions_that_are_still_in_the_text() {
     };
     assert_eq!(sent(1), "[{\"itemid\":0}]");
     assert_eq!(sent(3), new);
+}
+
+#[tokio::test]
+async fn an_edit_adds_files_to_those_the_message_has() {
+    let new_files = [serde_json::json!({"itemid": "f2"})];
+    for (before, after) in [
+        (
+            Value::from(r#"[{"itemid":"f1"}]"#),
+            r#"[{"itemid":"f1"},{"itemid":"f2"}]"#,
+        ),
+        (Value::Null, r#"[{"itemid":"f2"}]"#),
+    ] {
+        let mut mock = Mock::new(&[200, 200]);
+        mock.message = serde_json::json!({"properties": {"importance": "high", "files": before}});
+        let changes = EditChanges {
+            importance: Some(""),
+            new_files: &new_files,
+            ..EditChanges::default()
+        };
+        messages(&mock)
+            .edit_message_with(&ConversationRef::chat("19:a"), "m1", "x", &changes)
+            .await
+            .unwrap();
+        let properties = mock.requests()[1].body.as_ref().unwrap()["properties"].clone();
+        assert_eq!(properties["files"], after);
+        assert_eq!(properties["importance"], "");
+    }
+}
+
+#[tokio::test]
+async fn an_edited_reply_stays_in_the_chat_it_was_shared_to() {
+    let mut mock = Mock::new(&[200, 200]);
+    mock.message = serde_json::json!({"properties": {"isSharedInMain": true}});
+    messages(&mock)
+        .edit_message(&ConversationRef::chat("19:a"), "m1", "x")
+        .await
+        .unwrap();
+    let body = mock.requests()[1].body.clone().unwrap();
+    assert_eq!(body["properties"]["isSharedInMain"], true);
 }
 
 #[tokio::test]
@@ -586,6 +676,7 @@ async fn post_message_sends_rich_text_to_the_reply_thread_and_returns_the_arriva
     assert_eq!(body["imdisplayname"], "Daniel");
     assert_eq!(body["properties"], properties);
     assert_eq!(body["amsreferences"], serde_json::json!([]));
+    assert_eq!(body["replyChainId"], "99", "the body names the root too");
     let client_message_id = body["clientmessageid"].as_str().unwrap();
     assert!((2..=19).contains(&client_message_id.len()));
     assert!(
@@ -593,6 +684,29 @@ async fn post_message_sends_rich_text_to_the_reply_thread_and_returns_the_arriva
             .chars()
             .all(|character| character.is_ascii_digit())
     );
+}
+
+#[tokio::test]
+async fn only_a_channel_reply_names_the_root_of_its_thread_in_the_body() {
+    let mock = ArrivalMock {
+        requests: Mutex::new(Vec::new()),
+    };
+    let properties = serde_json::json!({"importance": ""});
+    for conversation in [
+        ConversationRef::channel_root("19:c@thread.tacv2"),
+        ConversationRef::chat("19:chat@thread.v2"),
+        // A reply in a chat thread was not captured with it: it is sent as before.
+        ConversationRef::channel_reply("19:chat@thread.v2", "99"),
+    ] {
+        Messages::with_transport(&mock, "emea")
+            .post_message(&conversation, "<p>hi</p>", "Daniel", &properties)
+            .await
+            .unwrap();
+    }
+    for request in mock.requests.lock().unwrap().iter() {
+        let body = request.body.as_ref().unwrap();
+        assert!(body.get("replyChainId").is_none(), "{}", request.url);
+    }
 }
 
 #[tokio::test]

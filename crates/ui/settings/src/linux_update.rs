@@ -1,8 +1,8 @@
 //! Release check for every install kind. A Linux copy under `~/.local` asks, then
 //! downloads and swaps. Windows downloads quietly from the shell poll. Every other
-//! release build opens the release page and leaves the binary in place. Flatpak and
-//! a build without a release tag stay quiet. Settings > General uses `updates.enabled`
-//! and `updates.nightly`.
+//! release build — including the single-file Flatpak bundle — opens the release page
+//! and leaves the binary in place. A build without a release tag stays quiet.
+//! Settings > General uses `updates.enabled` and `updates.nightly`.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -11,16 +11,18 @@ use std::time::Duration;
 
 use app_base::release_feed::{self, AvailableUpdate, TaggedRelease, UpdateFetchError};
 use app_ui_kit::render::{layout_blocks, render_blocks, strip_image_placeholders};
+use app_ui_kit::spoken::{announcement, read_news, read_text};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::{Dialog, DialogFooter};
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{WindowExt as _, v_flex};
+use gpui_kit::component::{Disableable as _, WindowExt as _, v_flex};
 use gpui_kit::*;
 
 use crate::app_state::AppHandle;
 use crate::i18n::{tr, tr_args};
 use crate::theme;
 use crate::updater;
+use crate::views::app_hooks;
 
 const ENABLED_META_KEY: &str = "updates.enabled";
 const NIGHTLY_META_KEY: &str = "updates.nightly";
@@ -40,6 +42,7 @@ enum Stage {
         progress: Arc<AtomicU64>,
     },
     Ready(String),
+    Installing,
     Notice(TaggedRelease),
     Failed {
         error: String,
@@ -207,32 +210,53 @@ pub fn set_nightly(enabled: bool, cx: &mut App) {
     cx.refresh_windows();
 }
 
-/// Flatpak updates through the package. A build without a release tag does not look.
+/// A build without a release tag (or with updates disabled) does not look.
+/// Single-file Flatpak bundles have no repository URL for `flatpak update`, so
+/// they check releases and open the release page instead of self-updating.
 pub fn checks_releases() -> bool {
     if app_base::updater::updates_disabled() {
         return false;
     }
-    #[cfg(target_os = "linux")]
-    {
-        let flatpak = std::env::var_os("FLATPAK_ID");
-        if flatpak.is_some_and(|id| !id.is_empty()) {
-            return false;
-        }
-    }
     app_base::version::release_tag().is_some()
 }
 
-/// Linux under `~/.local` replaces itself after the user agrees. Windows does that
-/// quietly from the shell poll, so this module does not download there.
+/// Linux under `~/.local` and writable macOS `.app` bundles replace themselves after the
+/// user agrees. Windows does that quietly from the shell poll, so this module does not
+/// download there.
 fn installed_release() -> Option<&'static str> {
     #[cfg(target_os = "linux")]
     {
         crate::linux_install::updatable_release()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        updater::self_update_allowed().then(app_base::version::running_release)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         None
     }
+}
+
+/// Whether any loaded org has a call, not only the shown one.
+fn in_call(cx: &App) -> bool {
+    app_hooks::loaded_orgs(cx)
+        .iter()
+        .any(|state| state.read(cx).in_call())
+}
+
+/// Lets the installer, which runs in the background, ask right before the swap whether a call
+/// began meanwhile.
+pub fn ask_before_restart(cx: &mut App) -> impl FnOnce() -> bool + Send + 'static {
+    let (ask, asked) = futures_channel::oneshot::channel::<()>();
+    let (answer, answered) = std::sync::mpsc::channel();
+    cx.spawn(async move |cx| {
+        if asked.await.is_ok() {
+            answer.send(cx.update(|cx| !in_call(cx))).ok();
+        }
+    })
+    .detach();
+    move || ask.send(()).is_ok() && answered.recv().unwrap_or(false)
 }
 
 fn declined(cx: &App) -> Option<String> {
@@ -328,7 +352,7 @@ pub fn check(manual: bool, cx: &mut App) {
     };
     ensure_state(cx);
     match stage(cx) {
-        Stage::Downloading { .. } | Stage::Ready(_) => {
+        Stage::Downloading { .. } | Stage::Ready(_) | Stage::Installing => {
             open_dialog(cx);
             return;
         }
@@ -443,10 +467,10 @@ fn offer(update: AvailableUpdate, cx: &mut App) {
 }
 
 /// Opens the dialog for the current stage, waiting for the main window if it is
-/// closed into the tray.
+/// closed into the tray and waiting for any active call to end.
 fn show_when_window_is_open(cx: &mut App) {
     cx.spawn(async move |cx| {
-        while cx.update(|cx| crate::main_window::current(cx).is_none()) {
+        while cx.update(|cx| crate::main_window::current(cx).is_none() || in_call(cx)) {
             cx.background_executor().timer(WINDOW_WAIT).await;
         }
         cx.update(|cx| {
@@ -531,26 +555,41 @@ fn download(update: AvailableUpdate, cx: &mut App) {
 }
 
 fn restart(cx: &mut App) {
+    if in_call(cx) || matches!(stage(cx), Stage::Installing) {
+        return;
+    }
     let Some(paths) = updater::current_paths() else {
         return;
     };
+    set_stage(Stage::Installing, cx);
     let include_prereleases = nightly(cx);
+    let running_tag = app_base::version::release_tag();
     let open_link = cx
         .try_global::<AppHandle>()
         .and_then(|handle| handle.0.read(cx).pending_link_to_keep().map(str::to_owned));
-    match release_feed::install_allowed_staged(
-        &paths,
-        app_base::version::release_tag(),
-        include_prereleases,
-        open_link.as_deref(),
-    ) {
-        Ok(true) => cx.quit(),
-        Ok(false) => {
-            set_stage(Stage::Idle, cx);
-            close_tracked_dialog(cx);
-        }
-        Err(error) => set_stage(Stage::Failed { error, retry: None }, cx),
-    }
+    let may_restart = ask_before_restart(cx);
+    cx.spawn(async move |cx| {
+        let result = cx
+            .background_spawn(async move {
+                release_feed::install_allowed_staged(
+                    &paths,
+                    running_tag,
+                    include_prereleases,
+                    open_link.as_deref(),
+                    may_restart,
+                )
+            })
+            .await;
+        cx.update(|cx| match result {
+            Ok(true) => cx.quit(),
+            Ok(false) => {
+                set_stage(Stage::Idle, cx);
+                close_tracked_dialog(cx);
+            }
+            Err(error) => set_stage(Stage::Failed { error, retry: None }, cx),
+        });
+    })
+    .detach();
 }
 
 /// Opens the update dialog on the main window unless it is already open. It redraws
@@ -620,10 +659,23 @@ fn failure_message(error: String, downloading: bool) -> String {
     tr_args(key, &args("detail", error))
 }
 
+/// Said once while something runs that ends by itself.
+fn progress_words(stage: &Stage) -> Option<String> {
+    match stage {
+        Stage::Downloading { update, .. } => {
+            let version = args("version", update.tag.clone());
+            Some(tr_args("install.update_started", &version))
+        }
+        Stage::Installing => Some(tr("settings.mcp.installing")),
+        _ => None,
+    }
+}
+
 fn build_dialog(dialog: Dialog, window: &mut Window, cx: &mut App) -> Dialog {
     let running = app_base::version::release_tag().unwrap_or_default();
     let current_stage = stage(cx);
     let is_idle = matches!(current_stage, Stage::Idle);
+    let progress = progress_words(&current_stage);
     let (title, body, notes, footer) = match current_stage {
         Stage::Offer(update) => {
             let mut text_args = args("version", update.tag.clone());
@@ -701,22 +753,41 @@ fn build_dialog(dialog: Dialog, window: &mut Window, cx: &mut App) -> Dialog {
                     ),
             )
         }
-        Stage::Ready(tag) => (
+        Stage::Ready(tag) => {
+            let body_key = if cfg!(target_os = "macos") {
+                "install.update_ready_body_macos"
+            } else {
+                "install.update_ready_body"
+            };
+            (
+                tr("install.update_ready_title"),
+                tr_args(body_key, &args("version", tag)),
+                None,
+                DialogFooter::new()
+                    .child(
+                        Button::new("update-later")
+                            .label(tr("install.later"))
+                            .on_click(|_, window, cx| close_dialog(window, cx)),
+                    )
+                    .child(
+                        Button::new("update-restart")
+                            .primary()
+                            .disabled(in_call(cx))
+                            .label(tr("install.restart_now"))
+                            .on_click(|_, _, cx| restart(cx)),
+                    ),
+            )
+        }
+        Stage::Installing => (
             tr("install.update_ready_title"),
-            tr_args("install.update_ready_body", &args("version", tag)),
+            tr("install.update_ready_title"),
             None,
-            DialogFooter::new()
-                .child(
-                    Button::new("update-later")
-                        .label(tr("install.later"))
-                        .on_click(|_, window, cx| close_dialog(window, cx)),
-                )
-                .child(
-                    Button::new("update-restart")
-                        .primary()
-                        .label(tr("install.restart_now"))
-                        .on_click(|_, _, cx| restart(cx)),
-                ),
+            DialogFooter::new().child(
+                Button::new("update-restart")
+                    .primary()
+                    .disabled(true)
+                    .label(tr("install.restart_now")),
+            ),
         ),
         Stage::Failed { error, retry } => {
             let body = failure_message(error, retry.is_some());
@@ -771,10 +842,16 @@ fn build_dialog(dialog: Dialog, window: &mut Window, cx: &mut App) -> Dialog {
             .overflow_y_scrollbar()
             .child(render_blocks(&blocks, "update-notes", false, cx))
     });
+    // The dialog stays open from stage to stage. Not every percent of the download is said.
+    let body = match progress.is_some() {
+        true => read_text("update-body", body),
+        false => read_news("update-news", body),
+    };
     let content = v_flex()
         .gap(px(8.))
         .text_color(theme::text())
         .child(body)
+        .children(progress.map(|words| announcement("update-progress", words)))
         .children(notes_el);
     // Only the buttons close an active stage, so the stage and the open flag stay in step.
     dialog
@@ -789,9 +866,12 @@ fn build_dialog(dialog: Dialog, window: &mut Window, cx: &mut App) -> Dialog {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use super::{nightly_from_store, percent, tag_allowed_for_preference};
+    use app_base::release_feed::{AvailableUpdate, ReleaseAsset};
+
+    use super::{Stage, nightly_from_store, percent, progress_words, tag_allowed_for_preference};
 
     #[test]
     fn stable_tagged_prerelease_is_rejected_when_nightlies_are_off() {
@@ -822,6 +902,38 @@ mod tests {
             super::tr_args("install.update_failed", &super::args("detail", "timeout")),
             "Update check failed: timeout"
         );
+    }
+
+    #[test]
+    fn a_download_is_said_once_and_not_every_percent() {
+        let _english = crate::i18n::locale_test_lock();
+        let update = AvailableUpdate {
+            tag: "v1.0.0".into(),
+            asset: ReleaseAsset {
+                name: String::new(),
+                browser_download_url: String::new(),
+                size: 100,
+                digest: None,
+            },
+            signature_url: None,
+            notes: None,
+            tag_signature_url: None,
+            prerelease: false,
+        };
+        let at = |bytes| Stage::Downloading {
+            update: update.clone(),
+            progress: Arc::new(AtomicU64::new(bytes)),
+        };
+        assert_eq!(
+            progress_words(&at(0)).as_deref(),
+            Some("Downloading v1.0.0...")
+        );
+        assert_eq!(progress_words(&at(0)), progress_words(&at(40)));
+        assert_eq!(
+            progress_words(&Stage::Installing).as_deref(),
+            Some("Installing...")
+        );
+        assert_eq!(progress_words(&Stage::Offer(update)), None);
     }
 
     #[test]

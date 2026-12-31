@@ -17,11 +17,11 @@ fn entry_name(teams_account: &Account, key_id: &str) -> String {
 pub async fn load_api_key(teams_account: &Account, key_id: &str) -> Result<Option<String>, String> {
     let name = entry_name(teams_account, key_id);
     spawn_blocking(move || {
-        let entry = keyring::Entry::new(SERVICE, &name).map_err(|error| error.to_string())?;
+        let entry = store::keyring_entry(SERVICE, &name).map_err(|error| error.to_string())?;
         match entry.get_password() {
             Ok(secret) if secret.trim().is_empty() => Ok(None),
             Ok(secret) => Ok(Some(secret)),
-            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(store::KeyringError::NoEntry) => Ok(None),
             Err(error) => Err(error.to_string()),
         }
     })
@@ -48,7 +48,7 @@ pub async fn save_api_key(teams_account: &Account, api_key: &str) -> Result<Stri
     let key_id = uuid::Uuid::new_v4().to_string();
     let name = entry_name(teams_account, &key_id);
     spawn_blocking(move || {
-        let entry = keyring::Entry::new(SERVICE, &name).map_err(|error| error.to_string())?;
+        let entry = store::keyring_entry(SERVICE, &name).map_err(|error| error.to_string())?;
         entry
             .set_password(&key)
             .map_err(|error| error.to_string())?;
@@ -68,9 +68,9 @@ pub async fn delete_api_key(teams_account: &Account, key_id: &str) -> Result<(),
 pub fn delete_api_key_blocking(teams_account: &Account, key_id: &str) -> Result<(), String> {
     let _turn = store::keyring_lock();
     let name = entry_name(teams_account, key_id);
-    let entry = keyring::Entry::new(SERVICE, &name).map_err(|error| error.to_string())?;
+    let entry = store::keyring_entry(SERVICE, &name).map_err(|error| error.to_string())?;
     match entry.delete_credential() {
-        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Ok(()) | Err(store::KeyringError::NoEntry) => Ok(()),
         Err(error) => Err(error.to_string()),
     }
 }

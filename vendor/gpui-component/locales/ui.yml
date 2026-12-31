@@ -25,10 +25,51 @@ Attachment:
     zh-HK: 重試
     zh-TW: 重試
 Calendar:
+  previous:
+    en: "Previous page"
+    ar: "الصفحة السابقة"
+    de: "Vorherige Seite"
+    el: "Προηγούμενη σελίδα"
+    es: "Página anterior"
+    fr: "Page précédente"
+    ja: "前のページ"
+    ko: "이전 페이지"
+    nl: "Vorige pagina"
+    pl: "Poprzednia strona"
+    pt-BR: "Página anterior"
+    sk: "Predchádzajúca strana"
+    tr: "Önceki sayfa"
+    uk: "Попередня сторінка"
+    vi: "Trang trước"
+    zh-CN: "上一页"
+    zh-HK: "上一頁"
+    zh-TW: "上一頁"
+    it: "Pagina precedente"
+  next:
+    en: "Next page"
+    ar: "الصفحة التالية"
+    de: "Nächste Seite"
+    el: "Επόμενη σελίδα"
+    es: "Página siguiente"
+    fr: "Page suivante"
+    ja: "次のページ"
+    ko: "다음 페이지"
+    nl: "Volgende pagina"
+    pl: "Następna strona"
+    pt-BR: "Próxima página"
+    sk: "Ďalšia strana"
+    tr: "Sonraki sayfa"
+    uk: "Наступна сторінка"
+    vi: "Trang sau"
+    zh-CN: "下一页"
+    zh-HK: "下一頁"
+    zh-TW: "下一頁"
+    it: "Pagina successiva"
   week.0:
     en: Su
     ar: "ح"
     de: "So"
+    el: "Κυ"
     es: "Do"
     fr: "Di"
     ja: "日"
@@ -48,6 +89,7 @@ Calendar:
     en: Mo
     ar: "ن"
     de: "Mo"
+    el: "Δε"
     es: "Lu"
     fr: "Lu"
     ja: "月"
@@ -67,6 +109,7 @@ Calendar:
     en: Tu
     ar: "ث"
     de: "Di"
+    el: "Τρ"
     es: "Ma"
     fr: "Ma"
     ja: "火"
@@ -86,6 +129,7 @@ Calendar:
     en: We
     ar: "ر"
     de: "Mi"
+    el: "Τε"
     es: "Mi"
     fr: "Me"
     ja: "水"
@@ -105,6 +149,7 @@ Calendar:
     en: Th
     ar: "خ"
     de: "Do"
+    el: "Πέ"
     es: "Ju"
     fr: "Je"
     ja: "木"
@@ -124,6 +169,7 @@ Calendar:
     en: Fr
     ar: "ج"
     de: "Fr"
+    el: "Πα"
     es: "Vi"
     fr: "Ve"
     ja: "金"
@@ -143,6 +189,7 @@ Calendar:
     en: Sa
     ar: "س"
     de: "Sa"
+    el: "Σά"
     es: "Sá"
     fr: "Sa"
     ja: "土"
@@ -162,6 +209,7 @@ Calendar:
     en: January
     ar: "يناير"
     de: "Januar"
+    el: "Ιανουάριος"
     es: "Enero"
     fr: "Janvier"
     ja: "1月"
@@ -181,6 +229,7 @@ Calendar:
     en: February
     ar: "فبراير"
     de: "Februar"
+    el: "Φεβρουάριος"
     es: "Febrero"
     fr: "Février"
     ja: "2月"
@@ -200,6 +249,7 @@ Calendar:
     en: March
     ar: "مارس"
     de: "März"
+    el: "Μάρτιος"
     es: "Marzo"
     fr: "Mars"
     ja: "3月"
@@ -219,6 +269,7 @@ Calendar:
     en: April
     ar: "أبريل"
     de: "April"
+    el: "Απρίλιος"
     es: "Abril"
     fr: "Avril"
     ja: "4月"
@@ -238,6 +289,7 @@ Calendar:
     en: May
     ar: "مايو"
     de: "Mai"
+    el: "Μάιος"
     es: "Mayo"
     fr: "Mai"
     ja: "5月"
@@ -257,6 +309,7 @@ Calendar:
     en: June
     ar: "يونيو"
     de: "Juni"
+    el: "Ιούνιος"
     es: "Junio"
     fr: "Juin"
     ja: "6月"
@@ -276,6 +329,7 @@ Calendar:
     en: July
     ar: "يوليو"
     de: "Juli"
+    el: "Ιούλιος"
     es: "Julio"
     fr: "Juillet"
     ja: "7月"
@@ -295,6 +349,7 @@ Calendar:
     en: August
     ar: "أغسطس"
     de: "August"
+    el: "Αύγουστος"
     es: "Agosto"
     fr: "Août"
     ja: "8月"
@@ -314,6 +369,7 @@ Calendar:
     en: September
     ar: "سبتمبر"
     de: "September"
+    el: "Σεπτέμβριος"
     es: "Septiembre"
     fr: "Septembre"
     ja: "9月"
@@ -333,6 +389,7 @@ Calendar:
     en: October
     ar: "أكتوبر"
     de: "Oktober"
+    el: "Οκτώβριος"
     es: "Octubre"
     fr: "Octobre"
     ja: "10月"
@@ -352,6 +409,7 @@ Calendar:
     en: November
     ar: "نوفمبر"
     de: "November"
+    el: "Νοέμβριος"
     es: "Noviembre"
     fr: "Novembre"
     ja: "11月"
@@ -371,6 +429,7 @@ Calendar:
     en: December
     ar: "ديسمبر"
     de: "Dezember"
+    el: "Δεκέμβριος"
     es: "Diciembre"
     fr: "Décembre"
     ja: "12月"
@@ -650,6 +709,27 @@ Dialog:
     zh-HK: 取消
     zh-TW: 取消
     it: Annulla
+  close:
+    en: "Close"
+    ar: "إغلاق"
+    de: "Schliessen"
+    el: "Κλείσιμο"
+    es: "Cerrar"
+    fr: "Fermer"
+    ja: "閉じる"
+    ko: "닫기"
+    nl: "Sluiten"
+    pl: "Zamknij"
+    pt-BR: "Fechar"
+    ru: "Закрыть"
+    sk: "Zavrieť"
+    tr: "Kapat"
+    uk: "Закрити"
+    vi: "Đóng"
+    zh-CN: "关闭"
+    zh-HK: "關閉"
+    zh-TW: "關閉"
+    it: "Chiudi"
 Command:
   placeholder:
     en: Type a command or search...
@@ -692,6 +772,46 @@ List:
     zh-TW: 搜尋...
     it: Ricerca...
 Input:
+  Clear:
+    en: "Clear"
+    ar: "مسح"
+    de: "Löschen"
+    el: "Εκκαθάριση"
+    es: "Borrar"
+    fr: "Effacer"
+    ja: "クリア"
+    ko: "지우기"
+    nl: "Wissen"
+    pl: "Wyczyść"
+    pt-BR: "Limpar"
+    sk: "Vymazať"
+    tr: "Temizle"
+    uk: "Очистити"
+    vi: "Xóa"
+    zh-CN: "清除"
+    zh-HK: "清除"
+    zh-TW: "清除"
+    it: "Cancella"
+  ShowPassword:
+    en: "Show password"
+    ar: "إظهار كلمة المرور"
+    de: "Passwort anzeigen"
+    el: "Εμφάνιση κωδικού πρόσβασης"
+    es: "Mostrar contraseña"
+    fr: "Afficher le mot de passe"
+    ja: "パスワードを表示"
+    ko: "비밀번호 표시"
+    nl: "Wachtwoord weergeven"
+    pl: "Pokaż hasło"
+    pt-BR: "Mostrar senha"
+    sk: "Zobraziť heslo"
+    tr: "Parolayı göster"
+    uk: "Показати пароль"
+    vi: "Hiện mật khẩu"
+    zh-CN: "显示密码"
+    zh-HK: "顯示密碼"
+    zh-TW: "顯示密碼"
+    it: "Mostra password"
   Decrement:
     en: Decrement
     ar: "إنقاص"
@@ -744,6 +864,7 @@ Input:
     en: Cut
     ar: "قص"
     de: "Ausschneiden"
+    el: "Αποκοπή"
     es: "Cortar"
     fr: "Couper"
     ja: "切り取り"
@@ -763,6 +884,7 @@ Input:
     en: Copy
     ar: "نسخ"
     de: "Kopieren"
+    el: "Αντιγραφή"
     es: "Copiar"
     fr: "Copier"
     ja: "コピー"
@@ -782,6 +904,7 @@ Input:
     en: Paste
     ar: "لصق"
     de: "Einfügen"
+    el: "Επικόλληση"
     es: "Pegar"
     fr: "Coller"
     ja: "貼り付け"
@@ -801,6 +924,7 @@ Input:
     en: Select All
     ar: "تحديد الكل"
     de: "Alles auswählen"
+    el: "Επιλογή όλων"
     es: "Seleccionar todo"
     fr: "Tout sélectionner"
     ja: "すべて選択"

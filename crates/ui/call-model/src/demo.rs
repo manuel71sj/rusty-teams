@@ -4,16 +4,17 @@ use std::time::{Duration, Instant};
 use calling::CameraDevice;
 use calling::call::VideoReport;
 use calling::timeline::TimelineEntry;
+use calling::together::{TOGETHER_BOT_MRI, TogetherNews};
 use calling::video_frame::surface_from_i420;
 use calling::video_pattern::{PatternKind, pattern_frame};
 use calling::{
-    AttendeeLimits, AudioDevice, BackgroundChoice, BreakoutMove, CallCommand, CallControl,
-    CallHandle, CallHealth, CallState, CallUpdate, Caller, CaptionEntry, CaptionState,
+    AttendeeLimits, AudioDevice, BackgroundChoice, BreakoutMove, BreakoutRoom, CallCommand,
+    CallControl, CallHandle, CallHealth, CallState, CallUpdate, Caller, CaptionEntry, CaptionState,
     ContentShare, DeviceChoice, DeviceLists, EndReason, HealthSample, HoldState, IncomingRing,
-    Limitation, MediaPath, MeetingCapability, MeetingOptions, MeetingRole, MeetingTarget, Modality,
-    NetworkLevel, Progress, PublishedState, RaisedHand, Reaction, RecordingKind, Replacement,
-    RosterEntry, ShareKind, ShareSource, StopScope, TransportDetails, VideoKey, VideoPicture,
-    call_channel,
+    Limitation, MediaPath, MeetingCapability, MeetingOptions, MeetingRole, MeetingRooms,
+    MeetingTarget, Modality, NetworkLevel, Progress, PublishedState, RaisedHand, Reaction,
+    RecordingKind, Replacement, RoomsRequest, RosterEntry, ShareKind, ShareSource, StopScope,
+    TransportDetails, VideoKey, VideoPicture, call_channel,
 };
 use calling::{CallDiagnostics, SdpLine, SdpSummary, StatsSample};
 
@@ -56,15 +57,13 @@ const DEMO_FIRST_HANDS: [(usize, u64); 2] = [(2, 1), (0, 2)];
 const DEMO_WAITING: [&str; 3] = ["Anja Vogel", "Matteo Conti", "Hannah Weiss"];
 const CAPTION_WORDS_PER_TICK: usize = 2;
 const CAPTION_HOLD_TICKS: usize = 14;
+const DEMO_PROFANE_WORD: &str = "darn";
 const DEMO_CAPTIONS: [(usize, &str); 4] = [
     (
         0,
         "Thanks everyone for joining, let us start with the release status.",
     ),
-    (
-        1,
-        "The build is green and the new call controls are ready for review.",
-    ),
+    (1, "The build is green again, that darn flaky test is gone."),
     (
         2,
         "Can we admit the two people from the lobby before we begin?",
@@ -76,8 +75,19 @@ const DEMO_CAPTIONS: [(usize, &str); 4] = [
 ];
 const GUEST_PHASE: u32 = 37;
 const SELF_PHASE: u32 = 211;
+fn demo_language_groups() -> serde_json::Value {
+    let groups: Vec<_> = ["de", "fr", "pt-br"]
+        .map(|label| serde_json::json!({"id": format!("demo-{label}"), "label": label}))
+        .into();
+    serde_json::json!({
+        "meetingCapability": {"interpretationEnabled": true},
+        "meetingGroups": {"groups": {"languageGroup": groups}},
+    })
+}
+
 pub const DEMO_OWN_MRI: &str = "8:orgid:demo-me";
 pub const DEMO_RING_ID: u64 = 9001;
+pub const DEMO_SENSITIVITY_LABEL: uuid::Uuid = uuid::Uuid::from_u128(1);
 const DEMO_CALLER: (&str, &str) = ("8:orgid:demo-mara", "Mara Lindqvist");
 const DEMO_GUESTS: [&str; 12] = [
     "Mara Lindqvist",
@@ -104,6 +114,7 @@ pub enum DemoScene {
     Recording,
     Consent,
     Timer,
+    Interpretation,
     Hold,
     Held,
     Consult,
@@ -133,6 +144,7 @@ impl DemoScene {
             "recording" => DemoScene::Recording,
             "consent" => DemoScene::Consent,
             "timer" => DemoScene::Timer,
+            "interpretation" => DemoScene::Interpretation,
             "hold" => DemoScene::Hold,
             "held" => DemoScene::Held,
             "consult" => DemoScene::Consult,
@@ -402,6 +414,7 @@ fn roster_of(people: &[Person], cameras: usize) -> Vec<RosterEntry> {
             role: Some(demo_role(index)),
             limits: demo_limits(index),
             organizer: false,
+            together_for_all: None,
         })
         .collect()
 }
@@ -517,6 +530,14 @@ async fn ring_until_answered(control: &mut CallControl, script: &DemoCall) -> bo
     true
 }
 
+fn publish_together_picture(control: &CallControl, tick: u32) {
+    let key = VideoKey::Person(TOGETHER_BOT_MRI.to_owned());
+    let frame = pattern_frame(PatternKind::Camera, tick);
+    if let Some(surface) = surface_from_i420(frame, key.max_width(), false) {
+        control.video.publish_surface(key, surface);
+    }
+}
+
 fn publish_demo_video(
     control: &CallControl,
     people: &[Person],
@@ -603,6 +624,7 @@ fn start_scene(control: &CallControl, scene: DemoScene) {
         | DemoScene::Blocked
         | DemoScene::Removed
         | DemoScene::Dropped
+        | DemoScene::Interpretation
         | DemoScene::Plain => {}
     }
 }
@@ -687,6 +709,7 @@ async fn speak_until_hangup(
     let mut held = false;
     let mut incoming_video = true;
     let mut blur = false;
+    let mut breakout_rooms = MeetingRooms::default();
     let mut captions_on = scene == DemoScene::Recording;
     let mut recording_on = matches!(scene, DemoScene::Recording | DemoScene::Consent);
     let mut transcribing_on = scene == DemoScene::Recording;
@@ -698,6 +721,15 @@ async fn speak_until_hangup(
     let mut ticks = 0u32;
     let mut share_sound = false;
     let mut capability = MeetingCapability::default();
+    if scene == DemoScene::Recording {
+        capability.sensitivity_label = Some(DEMO_SENSITIVITY_LABEL);
+        control.send(CallUpdate::Capability(capability));
+    }
+    let mut interpretation = calling::Interpretation::default();
+    if scene == DemoScene::Interpretation {
+        interpretation.apply(&demo_language_groups(), DEMO_OWN_MRI, "demo");
+        control.send(CallUpdate::Interpretation(interpretation.clone()));
+    }
     let mut meeting_timer = calling::meeting_timer::MeetingTimerWatcher::default();
     if scene == DemoScene::Timer
         && let Some(timer) = calling::meeting_timer::apply_action(
@@ -722,6 +754,9 @@ async fn speak_until_hangup(
                     control.send(CallUpdate::ScreenShare(sharer.clone().filter(|_| sharing)));
                 }
                 publish_demo_video(&control, if incoming_video { people.as_slice() } else { &[] }, video_ticks, sharing, sharer.as_deref(), camera_on.then_some(blur), scene.cameras());
+                if roster.iter().any(|entry| entry.mri == TOGETHER_BOT_MRI) {
+                    publish_together_picture(&control, video_ticks);
+                }
                 video_ticks += 1;
             }
             _ = tick.tick(), if !held => {
@@ -793,7 +828,11 @@ async fn speak_until_hangup(
                     control.send(CallUpdate::LocalShare(None))
                 }
                 Some(CallCommand::SetShareSound(on)) => share_sound = on,
-                Some(CallCommand::SetHand(raised)) => {
+                Some(CallCommand::PauseShare(paused)) => {
+                    control.send(CallUpdate::SharePaused(paused))
+                }
+                Some(command @ (CallCommand::RaiseHand(_) | CallCommand::LowerOwnHand)) => {
+                    let raised = matches!(command, CallCommand::RaiseHand(_));
                     set_demo_hand(&mut roster, DEMO_OWN_MRI, raised);
                     control.send(CallUpdate::Roster(roster.clone()));
                 }
@@ -805,7 +844,7 @@ async fn speak_until_hangup(
                     roster.iter_mut().for_each(|entry| entry.hand = None);
                     control.send(CallUpdate::Roster(roster.clone()));
                 }
-                Some(CallCommand::SendReaction(reaction)) => {
+                Some(CallCommand::SendReaction(reaction, _)) => {
                     control.send(CallUpdate::Reaction { mri: DEMO_OWN_MRI.to_owned(), reaction });
                 }
                 Some(CallCommand::Admit { mri }) => {
@@ -858,8 +897,32 @@ async fn speak_until_hangup(
                     }
                     control.send(CallUpdate::Roster(roster.clone()));
                 }
+                Some(CallCommand::Merge { callee, .. }) => {
+                    roster.push(RosterEntry { mri: callee.mri, display_name: callee.display_name, ..RosterEntry::default() });
+                    control.send(CallUpdate::Roster(roster.clone()));
+                    control.send(CallUpdate::MergeResult { succeeded: true });
+                }
+                Some(CallCommand::BreakoutRooms(request)) => {
+                    demo_rooms(&mut breakout_rooms, request);
+                    control.send(CallUpdate::BreakoutRooms(Ok(breakout_rooms.clone())));
+                }
                 Some(CallCommand::LoadMeetingOptions) => control.send(CallUpdate::MeetingOptions(Ok(demo_options()))),
                 Some(CallCommand::SaveMeetingOptions(_)) => control.send(CallUpdate::MeetingOptionsSaved(Ok(demo_options()))),
+                Some(CallCommand::ChooseTogetherScene(url)) => {
+                    let scene = super::together::SCENES.iter().find(|scene| scene.url() == url);
+                    if let Some(scene) = scene {
+                        control.send(CallUpdate::TogetherScene(TogetherNews::Scene {
+                            id: scene.id.to_owned(),
+                            by: Some(DEMO_OWN_MRI.to_owned()),
+                        }));
+                    }
+                }
+                Some(CallCommand::TogetherForAll(on)) => {
+                    if let Some(bot) = roster.iter_mut().find(|entry| entry.mri == TOGETHER_BOT_MRI) {
+                        bot.together_for_all = on.then(|| DEMO_OWN_MRI.to_owned());
+                    }
+                    control.send(CallUpdate::Roster(roster.clone()));
+                }
                 Some(CallCommand::Spotlight { mri }) => {
                     let rank = roster.iter().filter_map(|entry| entry.spotlight.as_ref().map(|state| state.rank)).max().unwrap_or(0) + 1;
                     if let Some(entry) = roster.iter_mut().find(|entry| entry.mri == mri) {
@@ -883,7 +946,8 @@ async fn speak_until_hangup(
                     control.send(CallUpdate::IncomingVideo(enabled));
                 }
                 Some(CallCommand::SetCameraEffects(_) | CallCommand::SetVideoQuality(_) | CallCommand::SetVideoWants(_) | CallCommand::SetShareMotion(_) | CallCommand::SetShareStandout(_)) => {}
-                Some(CallCommand::StartRecording { kind, .. }) => {
+                Some(CallCommand::StartRecording { kind, language, .. }) => {
+                    control.send(CallUpdate::SpokenLanguage(language));
                     recording_on = kind != RecordingKind::TranscriptOnly;
                     transcribing_on = true;
                     control.send(CallUpdate::Recording(recording_on));
@@ -896,7 +960,12 @@ async fn speak_until_hangup(
                     control.send(CallUpdate::Recording(recording_on));
                     control.send(CallUpdate::Transcribing(transcribing_on));
                 }
-                Some(CallCommand::SetCaptionLanguage(_)) => {}
+                Some(CallCommand::SetCaptionLanguage(language)) => {
+                    control.send(CallUpdate::SpokenLanguage(language.clone()));
+                    // The people of the demo speak English.
+                    let detection = calling::LanguageDetection { detected: "en".into(), current: language };
+                    control.send(CallUpdate::LanguageDetected { detection, transcript_is_mine: true });
+                }
                 Some(CallCommand::ConsentToRecording) => control.send(CallUpdate::ConsentRequired(false)),
                 Some(command @ (CallCommand::Hold(_) | CallCommand::HoldForSwitch)) => {
                     let hold = command != CallCommand::Hold(false);
@@ -921,6 +990,10 @@ async fn speak_until_hangup(
                     return;
                 }
                 Some(CallCommand::OpenWhiteboard { .. }) => control.send(CallUpdate::WhiteboardUrl(DEMO_BOARD_URL.to_owned())),
+                Some(CallCommand::ListenTo(group)) => {
+                    interpretation.choose(group);
+                    control.send(CallUpdate::Interpretation(interpretation.clone()));
+                }
                 Some(CallCommand::MeetingTimer(action)) => {
                     if let Some(next) = calling::meeting_timer::apply_action(
                         meeting_timer.current(),
@@ -969,6 +1042,50 @@ fn demo_state(id: &str, rank: u64) -> PublishedState {
     }
 }
 
+pub fn demo_rooms(meeting: &mut MeetingRooms, request: RoomsRequest) {
+    let rooms = &mut meeting.rooms;
+    let room = |name: String| {
+        let target = MeetingTarget {
+            thread_id: format!("19:meeting_{name}@thread.v2"),
+            message_id: None,
+            tenant_id: "demo".into(),
+            organizer_id: "demo".into(),
+            meeting_data: None,
+        };
+        BreakoutRoom::new(name, target)
+    };
+    match request {
+        RoomsRequest::Load | RoomsRequest::Announce { .. } => {}
+        RoomsRequest::Open(_) | RoomsRequest::Close(_) => {}
+        RoomsRequest::Create { names, people } => {
+            rooms.extend(names.into_iter().map(room));
+            for (room, people) in rooms.iter_mut().zip(people) {
+                room.people = people;
+            }
+        }
+        RoomsRequest::Add { name } => rooms.push(room(name)),
+        RoomsRequest::Change(changed) => {
+            for new in changed {
+                let old = rooms.iter_mut().find(|room| room.target == new.target);
+                if let Some(old) = old {
+                    *old = new;
+                }
+            }
+        }
+        RoomsRequest::Delete(target) => rooms.retain(|room| room.target != target),
+        RoomsRequest::DeleteAll => rooms.clear(),
+        RoomsRequest::SaveSettings(settings) => meeting.settings = settings,
+    }
+}
+
+fn demo_invitee(user_id: &str, name: &str) -> serde_json::Value {
+    serde_json::json!({
+        "mri": format!("8:orgid:{user_id}"),
+        "objectId": user_id,
+        "upn": format!("{name}@example.com"),
+    })
+}
+
 pub fn demo_options() -> MeetingOptions {
     let option = |name: &str, value: serde_json::Value| serde_json::json!({"name": name, "currentValue": value});
     MeetingOptions::from_response(&serde_json::json!({"options": [
@@ -978,6 +1095,40 @@ pub fn demo_options() -> MeetingOptions {
         option("AllowMeetingChat", serde_json::json!("Enabled")),
         option("AllowTeamsMeetingReactions", serde_json::json!(true)),
         option("AutoRecordAndTranscribeMode", serde_json::json!("Off")),
+        option("UsersCanAdmitFromLobby", serde_json::json!("OrganizersAndPresentersOnly")),
+        option("AllowPstnUsersToBypassLobby", serde_json::json!(false)),
+        option("EntryExitAnnouncementsEnabled", serde_json::json!(false)),
+        option("WhoCanAccessTranscriptAndRecording", serde_json::json!("Default")),
+        option("YammerQNAEnabled", serde_json::json!(false)),
+        option("AttendanceReportEnabled", serde_json::json!(true)),
+        option("IsGroupCopilotEnabled", serde_json::json!(false)),
+        serde_json::json!({
+            "name": "CoOrganizers",
+            "selectedPeople": [demo_invitee("demo-mara", "mara")],
+            "maxPeopleSelectionAllowed": 10,
+        }),
+        serde_json::json!({
+            "name": "Interpretation",
+            "currentValue": false,
+            "interpreters": [],
+            "languages": ["de", "en", "es", "fr", "pt", "pt-pt"],
+        }),
+        serde_json::json!({
+            "name": "SelectedSensitivityLabel",
+            "currentValue": {"id": DEMO_SENSITIVITY_LABEL, "name": "Staff only"},
+            "values": [
+                {"id": "", "name": "None"},
+                {"id": "demo-public", "name": "Public", "priority": 2},
+                {"id": "demo-internal", "name": "Internal", "subLabels": [
+                    {"id": "demo-partners", "name": "With partners", "priority": 3},
+                    {"id": DEMO_SENSITIVITY_LABEL, "name": "Staff only", "priority": 4},
+                ]},
+            ],
+        }),
+    ], "invitees": [
+        demo_invitee("demo-mara", "mara"),
+        demo_invitee("demo-jonas", "jonas"),
+        demo_invitee("demo-priya", "priya"),
     ]}))
     .expect("the demo options are complete")
 }
@@ -1029,13 +1180,15 @@ fn demo_caption(people: &[Person], tick: usize) -> Option<CaptionEntry> {
     let (speaker, text) = DEMO_CAPTIONS[line];
     let words: Vec<&str> = text.split(' ').collect();
     let shown = ((within + 1) * CAPTION_WORDS_PER_TICK).min(words.len());
+    let said = words[..shown].join(" ");
     let (mri, name) = people.get(speaker % people.len().max(1))?;
     Some(CaptionEntry {
         id: format!("demo-caption-{}", tick / (CAPTION_HOLD_TICKS * 2)),
         id_source: calling::captions::CaptionIdSource::Utterance,
         user_id: mri.clone(),
         display_name: name.clone(),
-        text: words[..shown].join(" "),
+        text: said.replace(DEMO_PROFANE_WORD, "****"),
+        raw_text: said.contains(DEMO_PROFANE_WORD).then_some(said),
         is_final: Some(shown == words.len()),
     })
 }

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{Local, NaiveDate, Utc};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -7,17 +7,18 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use store::{MessageScope, SearchHit, Store};
+use store::{ChatRecord, MessageScope, SearchHit, Store};
 use teams_core::needs_email_lookup;
 use teams_core::substrate_search::{
-    QueryRequest, QueryResults, QueryScope, SearchPerson, SearchSession, Suggestions,
+    FileKind, QueryRequest, QueryResults, QueryScope, SearchPerson, SearchSession, Suggestions,
 };
 
+use super::search_operators::{self, Known};
 use super::search_page_filters::{Filters, Kind, Place};
 use super::search_page_images::{CARD_GAP, FoundPicture, found_pictures, picture_card};
 use super::switcher::{
-    Candidate, MessageResult, SwitcherEvent, candidate_avatar, candidates_from, message_results,
-    stored_candidate,
+    Candidate, MessageResult, SwitcherEvent, candidate_avatar, candidates_from, chat_candidate,
+    message_results, stored_candidate,
 };
 use super::switcher_meetings::{found_meetings, in_order, known_meetings, meeting_row};
 use super::switcher_parts::{
@@ -37,7 +38,7 @@ use crate::theme;
 use app_ui_kit::channel_tabs::tab_label;
 use app_ui_kit::date_filter::DateFilter;
 use app_ui_kit::scroll_edge::with_top_edge;
-use app_ui_kit::search_filters::{DateRange, Sender, bare_user_id};
+use app_ui_kit::search_filters::{DateRange, Sender, bare_user_id, file_kind_name};
 use state::search_page::{SearchPage, SearchTab};
 
 pub const SEARCH_PAGE_TAG: &str = "shell/islands/main/search-page";
@@ -65,9 +66,14 @@ enum Status {
 pub struct SearchPageView {
     app: Entity<AppState>,
     page: Option<SearchPage>,
+    /// The query without the operators that became filters.
+    text: String,
     filters: Filters,
     candidates: Vec<(String, Candidate)>,
     conversations: HashMap<String, (String, Selection)>,
+    /// Hidden chats of the results, which only Teams knows.
+    fetched_chats: HashMap<String, ChatRecord>,
+    asked_chats: HashSet<String>,
     people_index: PeopleIndex,
     local: Vec<Candidate>,
     local_messages: Vec<MessageResult>,
@@ -121,9 +127,12 @@ impl SearchPageView {
         SearchPageView {
             app,
             page: None,
+            text: String::new(),
             filters: Filters::default(),
             candidates: Vec::new(),
             conversations: HashMap::new(),
+            fetched_chats: HashMap::new(),
+            asked_chats: HashSet::new(),
             people_index,
             local: Vec::new(),
             local_messages: Vec::new(),
@@ -152,18 +161,67 @@ impl SearchPageView {
             let page = page.as_ref()?;
             Some((page.query.clone(), page.from.clone()))
         };
-        if search(&self.page) != search(&page) {
-            let from = page.as_ref().and_then(|page| page.from.clone());
-            self.filters = Filters {
-                from: from.map(|(user_id, name)| Sender { user_id, name }),
-                ..Filters::default()
-            };
-        }
+        let new_search = search(&self.page) != search(&page);
         self.page = page;
         if self.page.is_some() {
             self.read_conversations(cx);
         }
+        if new_search {
+            self.read_query(cx);
+        }
         self.search(cx);
+    }
+
+    fn read_query(&mut self, cx: &mut Context<Self>) {
+        let Some(page) = self.page.clone() else {
+            self.text.clear();
+            self.filters = Filters::default();
+            return;
+        };
+        let read = search_operators::read(&page.query, &self.known(), |user_id| {
+            let chat_id = self.people_index.one_on_one_with(user_id)?;
+            let (title, selection) = self.conversations.get(chat_id)?.clone();
+            Some(Place { selection, title })
+        });
+        self.text = read.text;
+        self.filters = read.filters;
+        if let Some((user_id, name)) = page.from {
+            self.filters.from = Some(Sender { user_id, name });
+        }
+        let has_filters = matches!(page.tab, SearchTab::Messages | SearchTab::Files);
+        let tab = read
+            .tab
+            .or_else(|| (self.filters.is_active() && !has_filters).then_some(SearchTab::Messages))
+            .filter(|tab| *tab != page.tab);
+        if let (Some(tab), Some(page)) = (tab, self.page.as_mut()) {
+            page.tab = tab;
+            self.app
+                .update(cx, |state, cx| state.show_search_tab(tab, cx));
+        }
+    }
+
+    /// Everyone and everything that `from:`, `with:` and `in:` can name.
+    fn known(&self) -> Known {
+        let partners = self.candidates.iter().filter_map(|(_, candidate)| {
+            Some(Sender {
+                user_id: self.people_index.partner(&candidate.selection)?.to_owned(),
+                name: candidate.title.clone(),
+            })
+        });
+        let members = self.people_index.members().filter_map(|member| {
+            Some(Sender {
+                user_id: member.user_id.clone()?,
+                name: member.name.clone(),
+            })
+        });
+        let places = self.candidates.iter().map(|(title, candidate)| Place {
+            selection: candidate.selection.clone(),
+            title: title.clone(),
+        });
+        Known {
+            people: partners.chain(members).collect(),
+            places: places.collect(),
+        }
     }
 
     fn read_conversations(&mut self, cx: &App) {
@@ -204,17 +262,18 @@ impl SearchPageView {
             .update(cx, |state, cx| state.set_search_person(from, cx));
     }
 
-    /// The filter bar belongs to the messages tab, so the others search without it.
+    /// Only messages and files have a filter bar, so the other tabs search without filters.
     fn filters_in_use(&self) -> Filters {
-        if self.tab() == SearchTab::Messages {
-            self.filters.clone()
-        } else {
-            Filters::default()
+        match self.tab() {
+            SearchTab::Messages => self.filters.of_messages(),
+            SearchTab::Files => self.filters.of_files(),
+            _ => Filters::default(),
         }
     }
 
     fn search(&mut self, cx: &mut Context<Self>) {
         self.generation += 1;
+        self.asked_chats.clear();
         self.server = Suggestions::default();
         self.local.clear();
         self.local_messages.clear();
@@ -232,18 +291,15 @@ impl SearchPageView {
 
     /// Finds what this computer has. False when there is nothing to search for.
     fn search_known(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(page) = self.page.clone() else {
-            return false;
-        };
-        if page.query.is_empty() && !self.filters_in_use().is_active() {
+        if self.page.is_none() || (self.text.is_empty() && !self.filters_in_use().is_active()) {
             return false;
         }
-        if !page.query.is_empty() {
+        if !self.text.is_empty() {
             self.local = self
                 .people_index
-                .search(&page.query, &self.candidates, usize::MAX);
+                .search(&self.text, &self.candidates, usize::MAX);
         }
-        self.search_cache(page.query, cx);
+        self.search_cache(self.text.clone(), cx);
         true
     }
 
@@ -293,19 +349,28 @@ impl SearchPageView {
             return;
         };
         if self.app.read(cx).mode.demo {
-            self.server.files = crate::demo::found_files(&page.query);
+            let filters = self.filters_in_use();
+            self.server.files = crate::demo::found_files(&self.text);
+            self.server.files.retain(|file| filters.admits_file(file));
             if page.tab == SearchTab::Images {
-                self.server.messages = crate::demo::found_picture_messages(&page.query);
+                self.server.messages = crate::demo::found_picture_messages(&self.text);
                 self.load_pictures(cx);
             }
         }
         let Some(engine) = self.app.read(cx).engine.clone() else {
-            self.ask_personal(page.query, cx);
+            self.ask_personal(self.text.clone(), cx);
             return;
         };
         self.status = Status::Loading;
-        let request = QueryRequest::new(page.query, scope_of(page.tab))
-            .with_filters(self.filters_in_use().server_filters(today()))
+        let filters = self.filters_in_use();
+        let place = filters.place.as_ref().map(|place| &place.selection);
+        let team_id = match place {
+            Some(Selection::Channel(id)) => self.app.read(cx).channel_team_id(id),
+            _ => None,
+        };
+        let request = QueryRequest::new(self.text.clone(), scope_of(page.tab))
+            .with_filters(filters.server_filters(today()))
+            .with_file_filters(filters.file_filters(team_id))
             .page(self.next_from);
         let page_size = request.size;
         let generation = self.generation;
@@ -333,14 +398,13 @@ impl SearchPageView {
 
     /// Teams' search leaves out people of other organizations, also by their full email.
     fn misses_person_with_email(&self) -> bool {
-        let query = self.page.as_ref().map_or("", |page| page.query.as_str());
         self.status == Status::Ready
             && matches!(self.tab(), SearchTab::All | SearchTab::People)
-            && needs_email_lookup(&self.server.people, query)
+            && needs_email_lookup(&self.server.people, &self.text)
     }
 
     fn ask_directory(&mut self, cx: &mut Context<Self>) {
-        let query = self.page.as_ref().map(|page| page.query.clone());
+        let query = self.page.is_some().then(|| self.text.clone());
         let Some((query, engine)) = query.zip(self.app.read(cx).engine.clone()) else {
             return;
         };
@@ -455,6 +519,7 @@ impl SearchPageView {
         self.server.files.extend(answer.files.items);
         self.server.events.extend(answer.events.items);
         self.add_stored_conversations(cx);
+        self.load_hidden_chats(cx);
         self.load_photos(cx);
         self.load_pictures(cx);
     }
@@ -471,12 +536,52 @@ impl SearchPageView {
             if self.conversations.contains_key(id) {
                 continue;
             }
-            if let Some((title, candidate)) = stored_candidate(state, id) {
+            let fetched = || {
+                let chat = self.fetched_chats.get(id)?;
+                Some(chat_candidate(chat, state.directory.me.as_ref()))
+            };
+            if let Some((title, candidate)) = stored_candidate(state, id).or_else(fetched) {
                 let place = (title.clone(), candidate.selection.clone());
                 self.conversations.insert(id.clone(), place);
                 self.candidates.push((title, candidate));
             }
         }
+    }
+
+    /// The results name a chat by its id alone. Without its title they cannot be shown.
+    fn load_hidden_chats(&mut self, cx: &mut Context<Self>) {
+        let Some(engine) = self.app.read(cx).engine.clone() else {
+            return;
+        };
+        let messages = self.server.messages.iter();
+        let ids = messages
+            .map(|message| &message.conversation_id)
+            .chain(self.server.chats.iter().map(|chat| &chat.thread_id));
+        let mut unknown = Vec::new();
+        for id in ids {
+            if !self.conversations.contains_key(id) && self.asked_chats.insert(id.clone()) {
+                unknown.push(id.clone());
+            }
+        }
+        if unknown.is_empty() {
+            return;
+        }
+        let receiver = runtime::spawn(async move { engine.chats_outside_the_list(unknown).await });
+        cx.spawn(async move |this, cx| {
+            let chats = receiver.await.unwrap_or_default();
+            this.update(cx, |view, cx| view.add_hidden_chats(chats, cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    fn add_hidden_chats(&mut self, chats: Vec<ChatRecord>, cx: &mut Context<Self>) {
+        let chats = chats.into_iter().map(|chat| (chat.id.clone(), chat));
+        self.fetched_chats.extend(chats);
+        self.add_stored_conversations(cx);
+        self.load_photos(cx);
+        self.load_pictures(cx);
+        cx.notify();
     }
 
     fn load_photos(&self, cx: &mut Context<Self>) {
@@ -640,7 +745,13 @@ impl SearchPageView {
         let place = self.filters.place.as_ref();
         let place_label = place.map_or_else(|| tr("search_page.in"), |place| place.title.clone());
         let from = self.filters.from.as_ref();
-        let from_label = from.map_or_else(|| tr("search_page.person"), |from| from.name.clone());
+        let in_files = self.tab() == SearchTab::Files;
+        let person_label = if in_files {
+            "search_page.modified_by"
+        } else {
+            "search_page.person"
+        };
+        let from_label = from.map_or_else(|| tr(person_label), |from| from.name.clone());
         let kinds = [Kind::Chat, Kind::Channel].map(|kind| (kind_name(kind), kind));
         let places = self
             .place_choices()
@@ -659,14 +770,16 @@ impl SearchPageView {
             .py(px(6.))
             .gap(px(6.))
             .items_center()
-            .child(self.choice(
-                "search-type",
-                kind_label,
-                self.filters.kind,
-                kinds.into(),
-                |filters| &mut filters.kind,
-                cx,
-            ))
+            .when(!in_files, |bar| {
+                bar.child(self.choice(
+                    "search-type",
+                    kind_label,
+                    self.filters.kind,
+                    kinds.into(),
+                    |filters| &mut filters.kind,
+                    cx,
+                ))
+            })
             .child(self.choice(
                 "search-in",
                 place_label,
@@ -683,7 +796,39 @@ impl SearchPageView {
                 |filters| &mut filters.from,
                 cx,
             ))
-            .child(self.date_chip(cx))
+            .when(in_files, |bar| {
+                let kinds = FileKind::ALL.map(|kind| (file_kind_name(kind), kind));
+                bar.child(
+                    self.choice(
+                        "search-file-type",
+                        self.filters
+                            .file_kind
+                            .map_or_else(|| tr("search_page.file_type"), file_kind_name),
+                        self.filters.file_kind,
+                        kinds.into(),
+                        |filters| &mut filters.file_kind,
+                        cx,
+                    ),
+                )
+            })
+            .when(!in_files, |bar| self.message_chips(bar, cx))
+            .when(self.filters_in_use().is_active(), |bar| {
+                bar.child(
+                    Button::new("search-clear")
+                        .ghost()
+                        .compact()
+                        .h(px(CHIP_HEIGHT))
+                        .text_size(theme::text_small())
+                        .label(tr("search_page.clear_all"))
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.change_filters(|filters| *filters = Filters::default(), cx)
+                        })),
+                )
+            })
+    }
+
+    fn message_chips(&self, bar: Div, cx: &Context<Self>) -> Div {
+        bar.child(self.date_chip(cx))
             .child(self.toggle(
                 "search-mentions",
                 tr("state.find.mentions"),
@@ -705,19 +850,6 @@ impl SearchPageView {
                 |filters| filters.hide_apps = !filters.hide_apps,
                 cx,
             ))
-            .when(self.filters.is_active(), |bar| {
-                bar.child(
-                    Button::new("search-clear")
-                        .ghost()
-                        .compact()
-                        .h(px(CHIP_HEIGHT))
-                        .text_size(theme::text_small())
-                        .label(tr("search_page.clear_all"))
-                        .on_click(cx.listener(|view, _, _, cx| {
-                            view.change_filters(|filters| *filters = Filters::default(), cx)
-                        })),
-                )
-            })
     }
 
     fn date_chip(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -1107,7 +1239,7 @@ fn cached_messages(
 
 impl Render for SearchPageView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let in_messages = self.tab() == SearchTab::Messages;
+        let has_filters = matches!(self.tab(), SearchTab::Messages | SearchTab::Files);
         v_flex()
             .debug_selector(|| SEARCH_PAGE_TAG.into())
             .flex_1()
@@ -1119,7 +1251,7 @@ impl Render for SearchPageView {
             .overflow_hidden()
             .child(self.tabs(cx))
             .child(div().w_full().h(px(1.)).flex_none().bg(theme::border()))
-            .when(in_messages, |page| page.child(self.filter_bar(cx)))
+            .when(has_filters, |page| page.child(self.filter_bar(cx)))
             .child(with_top_edge(
                 v_flex()
                     .id("search-page-list")
@@ -1259,10 +1391,19 @@ mod tests {
         assert_eq!(shown(cx, SearchTab::People), ["Cleo Budget"]);
 
         view.update(cx, |view, cx| {
+            let found = chat("unknown", "group", "Left behind", &["Dan"]);
+            view.add_hidden_chats(vec![found], cx);
+            let messages = view.messages();
+            let message = messages.iter().find(|message| message.key().1 == "x");
+            assert_eq!(message.unwrap().conversation, "Left behind");
+        });
+        assert_eq!(shown(cx, SearchTab::Messages), ["1", "2", "old", "x"]);
+
+        view.update(cx, |view, cx| {
             view.apply_teams(None, cx);
             assert_eq!(view.status, Status::Failed);
         });
-        assert_eq!(shown(cx, SearchTab::Messages).len(), 3, "nothing is lost");
+        assert_eq!(shown(cx, SearchTab::Messages).len(), 4, "nothing is lost");
     }
 
     #[gpui_kit::test]
@@ -1499,6 +1640,20 @@ mod tests {
         with_query.sort();
         assert_eq!(with_query, ["1", "nameless", "renamed"]);
         assert_eq!(page_label(&app, cx).as_deref(), Some("budget"));
+    }
+
+    #[gpui_kit::test]
+    fn operators_in_the_search_choose_filters_and_the_tab(cx: &mut TestAppContext) {
+        let (app, view) = open_page(cx);
+        app.update(cx, |state, cx| {
+            state.open_search_page("from:ann budget", SearchTab::All, cx)
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.tab(), SearchTab::Messages);
+            assert_eq!(view.text, "budget");
+            assert_eq!(view.filters.from.as_ref().unwrap().name, "Ann");
+        });
     }
 
     #[gpui_kit::test]

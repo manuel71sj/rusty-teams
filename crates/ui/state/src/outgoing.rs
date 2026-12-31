@@ -5,7 +5,7 @@ use gpui_kit::Image;
 use serde::{Deserialize, Serialize};
 use teams_core::{
     AnnouncementBanner, Draft, FileKind, FileReference, HostedImage, LinkPreview, MentionInput,
-    MessageExtras, OBJECT_MARK, UploadedFile,
+    MessageExtras, OBJECT_MARK, ShareRole, UploadedFile,
 };
 
 use store::MessageImportance;
@@ -17,6 +17,8 @@ pub struct InlineImage {
     pub name: String,
     pub image: Arc<Image>,
     pub dimensions: Option<(u32, u32)>,
+    /// What the picture shows, for people who cannot see it.
+    pub alt: Option<String>,
 }
 
 /// One object in the text: uploaded bytes or a GIF or sticker the message links to.
@@ -33,6 +35,9 @@ pub struct OutgoingFile {
     pub kind: FileKind,
     pub reference: FileReference,
     pub uploaded: Option<UploadedFile>,
+    /// What the people of the chat may do with it. None when that is not up to this message.
+    #[serde(default)]
+    pub access: Option<ShareRole>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,6 +72,8 @@ pub struct Outgoing {
     pub link_preview: Option<LinkPreview>,
     pub importance: MessageImportance,
     pub banner: Option<AnnouncementBanner>,
+    /// A reply in a thread that goes to the chat as well.
+    pub share_in_main: bool,
 }
 
 /// Teams shows a code block's language and Copy button only when a marker paragraph links to it.
@@ -96,7 +103,36 @@ fn code_block_id(html: &str, index: usize) -> uuid::Uuid {
     uuid::Uuid::from_u64_pair(high, hasher.finish())
 }
 
+/// Teams web: `maxMessageContentSize`, in bytes of the HTML.
+const MAX_MESSAGE_CONTENT_BYTES: usize = 90_112;
+
 impl Outgoing {
+    /// The files the people of the chat may edit once the message is out.
+    pub fn files_to_edit(&self) -> Vec<UploadedFile> {
+        self.files
+            .iter()
+            .filter(|file| file.access == Some(ShareRole::Write))
+            .filter_map(|file| file.uploaded.clone())
+            .collect()
+    }
+
+    /// A message of text alone, formatted as the composer would.
+    pub fn from_markdown(text: &str) -> Self {
+        Self {
+            draft: Draft::from_markdown(text),
+            subject: None,
+            mentions: Vec::new(),
+            replies: Vec::new(),
+            edit: None,
+            images: Vec::new(),
+            files: Vec::new(),
+            link_preview: None,
+            importance: MessageImportance::default(),
+            banner: None,
+            share_in_main: false,
+        }
+    }
+
     /// Without list and quote markers, for previews.
     pub fn text(&self) -> String {
         self.draft.plain_text()
@@ -113,10 +149,12 @@ impl Outgoing {
                 continue;
             }
             match objects.next() {
-                Some(OutgoingImage::Inline(_)) => {
+                Some(OutgoingImage::Inline(inline)) => {
                     uploaded += 1;
+                    let alt = inline.alt.as_deref().map(teams_core::escape_html);
+                    let alt = alt.map(|alt| format!("alt=\"{alt}\" ")).unwrap_or_default();
                     html.push_str(&format!(
-                        "<img src=\"../hostedContents/{uploaded}/$value\">"
+                        "<img {alt}src=\"../hostedContents/{uploaded}/$value\">"
                     ));
                 }
                 Some(OutgoingImage::Remote(remote)) => html.push_str(&remote.html()),
@@ -127,6 +165,10 @@ impl Outgoing {
             &html,
             crate::emoticons::send_tag,
         ))
+    }
+
+    pub fn exceeds_message_size_limit(&self) -> bool {
+        self.html().len() > MAX_MESSAGE_CONTENT_BYTES
     }
 
     pub fn has_attachments(&self) -> bool {
@@ -153,7 +195,10 @@ impl Outgoing {
                 .iter()
                 .map(|file| file.reference.clone())
                 .collect(),
+            new_file_count: 0,
             links_json: self.link_preview.as_ref().map(LinkPreview::links_json),
+            share_in_main: self.share_in_main,
+            client_message_id: None,
         }
     }
 }
@@ -182,5 +227,35 @@ mod tests {
         assert!(linked.contains("&lt;pre y"));
         assert_eq!(link_code_blocks(html), linked);
         assert_eq!(link_code_blocks("<p>no code</p>"), "<p>no code</p>");
+    }
+
+    fn empty_outgoing(draft: Draft) -> Outgoing {
+        Outgoing {
+            draft,
+            subject: None,
+            mentions: Vec::new(),
+            replies: Vec::new(),
+            edit: None,
+            images: Vec::new(),
+            files: Vec::new(),
+            link_preview: None,
+            importance: MessageImportance::Normal,
+            banner: None,
+            share_in_main: false,
+        }
+    }
+
+    #[test]
+    fn message_size_limit_allows_up_to_90112_bytes_and_rejects_above() {
+        let markup = empty_outgoing(Draft::from_markdown("a")).html().len() - 1;
+        let exact = "a".repeat(MAX_MESSAGE_CONTENT_BYTES - markup);
+        let at_limit = empty_outgoing(Draft::from_markdown(&exact));
+        assert_eq!(at_limit.html().len(), MAX_MESSAGE_CONTENT_BYTES);
+        assert!(!at_limit.exceeds_message_size_limit());
+
+        let over = format!("{exact}b");
+        let above_limit = empty_outgoing(Draft::from_markdown(&over));
+        assert_eq!(above_limit.html().len(), MAX_MESSAGE_CONTENT_BYTES + 1);
+        assert!(above_limit.exceeds_message_size_limit());
     }
 }

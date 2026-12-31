@@ -4,12 +4,15 @@ use chrono::{DateTime, Utc};
 use rusqlite::{Row, TransactionBehavior, params};
 
 use crate::error::Result;
-use crate::models::{ChatPreview, ChatRecord, MemberRecord};
+use crate::models::{
+    ChatPreview, ChatRecord, ChatWriting, MeetingAnswer, MemberRecord, MutedState, resolved_name,
+};
+use crate::retention::hide_expired_line;
 use crate::store::{Store, json_ids};
 use crate::time::{from_millis, optional_from_millis, optional_to_millis, to_millis};
 
 const CHAT_COLUMNS: &str = "id, kind, title, member_summary, last_message_at, last_read_at, unread, \
-     last_message_preview, last_message_sender_id, last_message_sender_name, last_message_deleted, muted, preview_at, picture_url, threaded";
+     last_message_preview, last_message_sender_id, last_message_sender_name, last_message_deleted, muted, preview_at, picture_url, threaded, request, writing, meeting_answer";
 
 /// A listing older than the stored line: its line time is older, or it has a line it cannot read
 /// (no line time, not a kept line) and its last message is older than a known line (a line, a
@@ -53,8 +56,8 @@ impl Store {
             let sql = format!(
                 "INSERT INTO chats (id, kind, title, member_summary, last_message_at, last_read_at, unread,
                     last_message_preview, last_message_sender_id, last_message_sender_name, last_message_deleted, preview_at, picture_url,
-                    listed_departure_at, threaded)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?14, ?16, CASE WHEN ?19 THEN ?5 END, ?20)
+                    listed_departure_at, threaded, request, writing)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?14, ?16, CASE WHEN ?19 THEN ?5 END, ?20, ?21, ?22)
                  ON CONFLICT (id) DO UPDATE SET
                     kind = excluded.kind,
                     title = CASE WHEN excluded.title IN ('(only you)', 'Unknown User') AND chats.title NOT IN ('', '?', '(only you)', 'Unknown User')
@@ -70,10 +73,11 @@ impl Store {
                         WHEN {older_listing}
                             THEN MAX(COALESCE(excluded.last_message_at, chats.last_message_at), COALESCE(chats.last_message_at, excluded.last_message_at))
                         ELSE excluded.last_message_at END,
-                    last_read_at = CASE WHEN ?18 AND NOT COALESCE({older_listing}, FALSE) THEN excluded.last_read_at
+                    last_read_at = CASE WHEN ?23 OR (?18 AND NOT COALESCE({older_listing}, FALSE)) THEN excluded.last_read_at
                          ELSE COALESCE(MAX(chats.last_read_at, excluded.last_read_at), chats.last_read_at, excluded.last_read_at)
                          END,
-                    unread = CASE WHEN ?12 OR {older_listing} THEN chats.unread AND (
+                    unread = CASE WHEN ?23 THEN TRUE
+                         WHEN ?12 OR {older_listing} THEN chats.unread AND (
                             chats.last_message_at IS NULL
                             OR COALESCE(MAX(chats.last_read_at, excluded.last_read_at), chats.last_read_at, excluded.last_read_at) IS NULL
                             OR chats.last_message_at > COALESCE(MAX(chats.last_read_at, excluded.last_read_at), chats.last_read_at, excluded.last_read_at)
@@ -91,6 +95,8 @@ impl Store {
                     preview_at = CASE WHEN ?13 OR {keeps_line} THEN chats.preview_at ELSE excluded.preview_at END,
                     picture_url = CASE WHEN ?17 THEN excluded.picture_url ELSE chats.picture_url END,
                     threaded = COALESCE(excluded.threaded, chats.threaded),
+                    request = COALESCE(excluded.request, chats.request),
+                    writing = COALESCE(excluded.writing, chats.writing),
                     listed_departure_at = CASE WHEN ?19
                         THEN COALESCE(MAX(excluded.listed_departure_at, chats.listed_departure_at), chats.listed_departure_at, excluded.listed_departure_at)
                         WHEN excluded.last_message_at >= chats.listed_departure_at THEN NULL
@@ -131,7 +137,11 @@ impl Store {
                     chat.read_from_server,
                     chat.keeps_stored_time,
                     chat.threaded,
+                    chat.request,
+                    chat.writing.map(ChatWriting::key),
+                    chat.marked_unread,
                 ])?;
+                hide_expired_line(&transaction, &chat.id)?;
                 clear_members.execute([&chat.id])?;
                 // People and bots share the table; loading splits them again by
                 // the bot id prefix, so no migration is needed.
@@ -312,14 +322,30 @@ impl Store {
         Ok(())
     }
 
-    pub fn apply_muted_states(&self, states: &[(String, bool)]) -> Result<()> {
+    /// The server took the change. An unmuted meeting chat no longer follows the account settings.
+    pub fn confirm_chat_muted(&self, chat_id: &str, muted: bool) -> Result<()> {
+        let connection = self.lock()?;
+        connection.execute(
+            "UPDATE chats SET muted = ?2,
+                meeting_answer = CASE WHEN ?2 THEN meeting_answer ELSE ?3 END
+             WHERE id = ?1",
+            params![chat_id, muted, MeetingAnswer::Unmuted.key()],
+        )?;
+        Ok(())
+    }
+
+    pub fn apply_muted_states(&self, states: &[MutedState]) -> Result<()> {
         let mut connection = self.lock()?;
         let transaction = connection.transaction()?;
         {
-            let mut update =
-                transaction.prepare_cached("UPDATE chats SET muted = ?2 WHERE id = ?1")?;
-            for (chat_id, muted) in states {
-                update.execute(params![chat_id, muted])?;
+            let mut update = transaction
+                .prepare_cached("UPDATE chats SET muted = ?2, meeting_answer = ?3 WHERE id = ?1")?;
+            for state in states {
+                update.execute(params![
+                    state.chat_id,
+                    state.muted,
+                    state.meeting_answer.map(MeetingAnswer::key)
+                ])?;
             }
         }
         transaction.commit()?;
@@ -466,14 +492,23 @@ fn chat_from_row(row: &Row<'_>) -> rusqlite::Result<ChatRecord> {
         bots: Vec::new(),
         last_message_preview: row.get(7)?,
         last_message_sender_id: row.get(8)?,
-        last_message_sender_name: row.get(9)?,
+        last_message_sender_name: resolved_name(row.get(9)?),
         last_message_deleted: row.get(10)?,
         muted: row.get(11)?,
         preview_at: optional_from_millis(row.get(12)?),
         picture_url: row.get(13)?,
         picture_known: false,
         threaded: row.get(14)?,
+        request: row.get(15)?,
+        writing: row
+            .get::<_, Option<String>>(16)?
+            .and_then(|key| ChatWriting::from_key(&key)),
+        meeting_answer: row
+            .get::<_, Option<String>>(17)?
+            .and_then(|key| MeetingAnswer::from_key(&key)),
         read_from_server: false,
+        marked_unread: false,
+        mark_changed_at: None,
         last_event_system: false,
         keeps_stored_preview: false,
         without_last_message: false,

@@ -162,13 +162,16 @@ fn live_attendance(state: &Value) -> LiveAttendance {
                 .and_then(|mri| mri.strip_prefix("8:orgid:").map(str::to_owned));
             Some(LiveAttendee { name, user_id })
         })
-        .take(2)
         .collect();
     let count = state["participantCount"]
         .as_u64()
         .and_then(|n| usize::try_from(n).ok())
         .unwrap_or_else(|| participants.map_or(0, Vec::len));
-    LiveAttendance { people, count }
+    LiveAttendance {
+        people,
+        count,
+        ..Default::default()
+    }
 }
 
 pub async fn fetch_live_meeting(session: &Session, thread_id: &str) -> Result<Option<LiveMeeting>> {
@@ -213,7 +216,8 @@ mod tests {
             "status": "Active", "startTime": (NOW - 7320) * 1000,
             "meetingInfo": {"subject":"Design review"},
             "participantCount": 6,
-            "participants": [{"displayName":"Alex","mri":"8:orgid:alex"}, {"displayName":"Sam"}]
+            "participants": [{"displayName":"Alex","mri":"8:orgid:alex"}, {"displayName":"Sam"},
+                {"displayName":"Kim"}, {"mri":"8:orgid:unnamed"}]
         }});
         let meeting = live_meeting("channel", &properties, NOW).unwrap();
         assert_eq!(meeting.subject.as_deref(), Some("Design review"));
@@ -224,6 +228,7 @@ mod tests {
             Some("alex")
         );
         assert_eq!(meeting.attendance.people[1].name, "Sam");
+        assert_eq!(meeting.attendance.people.len(), 3);
     }
 
     #[test]

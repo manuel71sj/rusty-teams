@@ -9,6 +9,7 @@ use teams_core::{ChatNotificationMode, DesktopNotifications, chat_link, is_notes
 use super::app_hooks::pop_out_conversation;
 use super::proposal_parts::duration_label;
 use super::widgets::menu_icon;
+use super::workflows_dialog::open_workflows;
 use crate::agent_api;
 use crate::app_state::{AppState, chat_title};
 use crate::chat_actions::TITLE_LIMIT;
@@ -167,7 +168,10 @@ pub fn chat_menu(
         }),
     );
     popup = chat_notifications_submenu(popup, window, cx, context, target);
-    popup = agent_writing_submenu(popup, window, cx, &target.id);
+    // Agents work with the home org only.
+    if context.state.read(cx).orgs.active_guest().is_none() {
+        popup = agent_writing_submenu(popup, window, cx, &target.id);
+    }
     let partner = (!target.is_group)
         .then(|| context.state.read(cx).one_on_one_partner(&target.id))
         .flatten();
@@ -207,9 +211,16 @@ pub fn chat_menu(
                     });
                 }),
         )
-        .item(pop_out_item(context, target))
-        .separator()
-        .item(hide_item);
+        .item(pop_out_item(context, target));
+    if context.state.read(cx).can_set_up_workflows(&target.id) {
+        let (state, chat_id) = (context.state.clone(), target.id.clone());
+        popup = popup.item(
+            PopupMenuItem::new(tr("workflows_dialog.title"))
+                .icon(menu_icon(IconName::Zap))
+                .on_click(move |_, window, cx| open_workflows(&state, &chat_id, window, cx)),
+        );
+    }
+    popup = popup.separator().item(hide_item);
     if !target.is_group {
         let remove_state = context.state.clone();
         let remove_id = target.id.clone();
@@ -232,6 +243,7 @@ pub fn chat_menu(
                     .text_color(theme::red_soft())
                     .child(tr("chat_menu.leave"))
             })
+            .aria_label(tr("chat_menu.leave"))
             .icon(menu_icon(IconName::LogOut).text_color(theme::red_soft()))
             .on_click(move |_, window, cx| {
                 confirm_leave(&leave_state, &leave_id, &title, member_count, window, cx);
@@ -248,7 +260,7 @@ fn pop_out_item(context: &MenuContext, target: &ChatMenuTarget) -> PopupMenuItem
         .on_click(move |_, _, cx| pop_out_conversation(&state, &chat_id, cx))
 }
 
-const CHAT_NOTIFICATION_MODES: [(&str, ChatNotificationMode); 2] = [
+pub(super) const CHAT_NOTIFICATION_MODES: [(&str, ChatNotificationMode); 2] = [
     (
         "chat_menu.all_new_messages",
         ChatNotificationMode::AllNewMessages,
@@ -256,7 +268,7 @@ const CHAT_NOTIFICATION_MODES: [(&str, ChatNotificationMode); 2] = [
     ("chat_menu.mute", ChatNotificationMode::Mute),
 ];
 
-const DESKTOP_NOTIFICATIONS: [(&str, DesktopNotifications); 2] = [
+pub(super) const DESKTOP_NOTIFICATIONS: [(&str, DesktopNotifications); 2] = [
     (
         "chat_menu.desktop_match",
         DesktopNotifications::MatchAllChats,
@@ -395,7 +407,7 @@ pub(crate) fn leave_description(member_count: usize) -> String {
     }
 }
 
-fn confirm_remove_history(
+pub fn confirm_remove_history(
     state: &Entity<AppState>,
     chat_id: &str,
     window: &mut Window,

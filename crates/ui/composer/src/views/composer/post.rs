@@ -1,3 +1,4 @@
+use app_ui_kit::spoken::SpokenControl as _;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Sizable as _, Size, h_flex, v_flex};
@@ -27,6 +28,8 @@ pub const POST_ANNOUNCEMENT_TAG: &str = "composer/post/announcement";
 pub const POST_ANNOUNCEMENT_TOGGLE_TAG: &str = "composer/post/announcement-toggle";
 pub const POST_AUDIENCE_TAG: &str = "composer/post/audience";
 const DEMO_AUDIENCE: usize = 24;
+/// Teams web: `showAtMentionWarningBannerMinimumThreshold`.
+const MENTION_AUDIENCE_THRESHOLD: usize = 20;
 const AUDIENCE_HEIGHT: f32 = 32.;
 const ANNOUNCEMENT_TOOLTIP: &str = "composer.post.announcement";
 const BANNER_IMAGE_TOOLTIP: &str = "composer.post.upload_image";
@@ -79,6 +82,14 @@ pub fn audience_hint(count: usize) -> String {
             &[("count", &count.to_string())],
         ),
     }
+}
+
+pub(crate) fn show_audience_hint(
+    is_announcement: bool,
+    mentions_broad_target: bool,
+    count: usize,
+) -> bool {
+    is_announcement || (mentions_broad_target && count >= MENTION_AUDIENCE_THRESHOLD)
 }
 
 impl Composer {
@@ -270,6 +281,8 @@ impl Composer {
     ) {
         if !self.is_in(next_conversation_id, next_thread_root) {
             self.save_draft_now(cx);
+            let carry = self.carry_images_into.as_deref() == Some(next_conversation_id);
+            self.leave_place(carry, cx);
             self.conversation_id = None;
         }
     }
@@ -395,6 +408,7 @@ impl Composer {
             _changes: changes,
         });
         self.set_subject_placeholder(tr(SUBHEADING_PLACEHOLDER), window, cx);
+        self.audience_asked = None;
         self.load_audience(cx);
         self.schedule_draft_save(cx);
         cx.notify();
@@ -441,7 +455,7 @@ impl Composer {
         }
     }
 
-    fn load_audience(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn load_audience(&mut self, cx: &mut Context<Self>) {
         let Some(channel_id) = self.conversation_id.clone() else {
             return;
         };
@@ -460,27 +474,61 @@ impl Composer {
         let Some(engine) = state.engine.clone() else {
             return;
         };
+        if self.audience_asked.as_ref() == Some(&channel_id) {
+            return;
+        }
+        self.audience_asked = Some(channel_id.clone());
         let lookup = channel_id.clone();
         let receiver = runtime::spawn(async move { engine.channel_member_count(&lookup).await });
         cx.spawn(async move |this, cx| {
             let Ok(Ok(count)) = receiver.await else {
                 return;
             };
-            this.update(cx, |this, cx| {
-                if this.conversation_id.as_deref() == Some(channel_id.as_str()) {
-                    this.audience = Some((channel_id, count));
-                    cx.notify();
-                }
-            })
-            .ok();
+            this.update(cx, |this, cx| this.audience_arrived(channel_id, count, cx))
+                .ok();
         })
         .detach();
     }
 
-    pub(super) fn render_audience_hint(&self) -> Option<Div> {
-        self.announcement.as_ref().filter(|_| self.post_layout())?;
+    pub(super) fn audience_arrived(
+        &mut self,
+        channel_id: String,
+        count: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if self.audience_asked.as_ref() == Some(&channel_id) {
+            self.audience_asked = None;
+        }
+        if self.conversation_id.as_ref() == Some(&channel_id) {
+            self.audience = Some((channel_id, count));
+            cx.notify();
+        }
+    }
+
+    pub(super) fn mentions_team_or_channel(&self, cx: &App) -> bool {
+        self.input.read(cx).tokens().iter().any(|span| {
+            self.mention_inputs
+                .get(span.token().id().as_ref())
+                .is_some_and(|mention| {
+                    matches!(
+                        mention.target,
+                        teams_core::MentionTarget::Team { .. }
+                            | teams_core::MentionTarget::Channel { .. }
+                    )
+                })
+        })
+    }
+
+    pub(super) fn render_audience_hint(&self, cx: &App) -> Option<Div> {
+        let is_announcement = self.announcement.is_some() && self.post_layout();
+        let mentions_broad = self.mentions_team_or_channel(cx);
+        if !is_announcement && !mentions_broad {
+            return None;
+        }
         let (channel_id, count) = self.audience.as_ref()?;
-        (self.conversation_id.as_ref() == Some(channel_id)).then(|| {
+        (self.conversation_id.as_ref() == Some(channel_id)
+            && show_audience_hint(is_announcement, mentions_broad, *count))
+        .then(|| {
             h_flex()
                 .debug_selector(|| POST_AUDIENCE_TAG.into())
                 .w_full()
@@ -532,6 +580,8 @@ impl Composer {
         Some(
             div()
                 .id("composer-post-announcement")
+                .button_named(tr(ANNOUNCEMENT_TOOLTIP))
+                .aria_toggled(active.into())
                 .debug_selector(|| POST_ANNOUNCEMENT_TOGGLE_TAG.into())
                 .size(px(COMPOSER_BUTTON_SIZE))
                 .flex_none()
@@ -572,6 +622,8 @@ impl Composer {
                 let selected = color == draft.color && draft.image.is_none();
                 div()
                     .id(ElementId::Name(format!("composer-banner-{color}").into()))
+                    .button_named(color_label(color))
+                    .aria_toggled(selected.into())
                     .size(px(SWATCH_SIZE))
                     .rounded_full()
                     .border(px(SWATCH_RING))
@@ -596,6 +648,8 @@ impl Composer {
                 let selected = draft.image.is_some();
                 div()
                     .id("composer-banner-image")
+                    .button_named(tr(BANNER_IMAGE_TOOLTIP))
+                    .aria_toggled(selected.into())
                     .size(px(SWATCH_SIZE))
                     .flex()
                     .items_center()
@@ -628,6 +682,7 @@ impl Composer {
                                     .appearance(false)
                                     .bordered(false)
                                     .text_center()
+                                    .placeholder_color(white().opacity(0.8))
                                     .h(px(HEADLINE_SIZE * HEADLINE_LINE))
                                     .line_height(px(HEADLINE_SIZE * HEADLINE_LINE))
                                     .with_size(Size::Size(px(HEADLINE_SIZE / INPUT_TEXT_SCALE))),
@@ -661,6 +716,7 @@ impl Composer {
         });
         let close = div()
             .id("composer-post-close")
+            .button_named(tr("common.close"))
             .size(px(28.))
             .flex_none()
             .flex()
@@ -734,6 +790,8 @@ impl Composer {
             .child(
                 div()
                     .id("composer-post-send")
+                    .button_named(tr(POST_LABEL))
+                    .aria_disabled(!can_send)
                     .debug_selector(|| POST_CARD_SEND_TAG.into())
                     .h(px(COMPOSER_BUTTON_SIZE))
                     .px(px(14.))
@@ -752,5 +810,20 @@ impl Composer {
                         )
                     }),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::show_audience_hint;
+
+    #[test]
+    fn audience_hint_threshold_applies_to_mentions_from_twenty() {
+        assert!(show_audience_hint(true, false, 1));
+        assert!(show_audience_hint(true, false, 19));
+        assert!(!show_audience_hint(false, false, 24));
+        assert!(!show_audience_hint(false, true, 19));
+        assert!(show_audience_hint(false, true, 20));
+        assert!(show_audience_hint(false, true, 24));
     }
 }

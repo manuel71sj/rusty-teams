@@ -5,6 +5,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::background::BackgroundChoice;
 use crate::breakout::BreakoutMove;
+use crate::breakout_rooms::{MeetingRooms, RoomsRequest};
 use crate::camera::CameraDevice;
 use crate::captions::{CaptionEntry, CaptionState};
 use crate::devices::{DeviceChoice, DeviceLists};
@@ -13,17 +14,19 @@ use crate::effects::CameraEffects;
 use crate::error::{Error, Result};
 use crate::health::CallHealth;
 use crate::hold::HoldState;
+use crate::interpretation::Interpretation;
 use crate::meeting_options::{MeetingOptions, OptionWrite};
 use crate::meeting_timer::{MeetingTimerAction, MeetingTimerState};
 use crate::mic_processing::MicSettings;
 use crate::mute::MuteCommand;
 use crate::organizer::{MeetingCapability, Modality};
 use crate::reaction::Reaction;
-use crate::recording::{RecordingKind, StopScope};
+use crate::recording::{CaptureStart, RecordingKind, StopScope};
 use crate::roster::{MeetingRole, RosterEntry};
 use crate::screen::{ShareKind, SharePicker, ShareSource};
 use crate::signaling::{Callee, MeetingTarget};
 use crate::state::CallState;
+use crate::together::TogetherNews;
 use crate::transfer::Replacement;
 use crate::urgent::{Hold, Queued, Urgent};
 use crate::video_frame::{VideoHub, VideoKey, VideoPicture};
@@ -57,13 +60,17 @@ pub enum CallCommand {
     /// try again later.
     ShareLost(u64),
     SetShareSound(bool),
+    /// The others keep the last picture of the share and no computer sound.
+    PauseShare(bool),
     SetShareMotion(bool),
     SetShareStandout(bool),
     /// Lists the screens and windows and takes a thumbnail of each.
     RefreshShareSources,
     /// Lists the screens and windows without capturing them.
     ListShareSources,
-    SetHand(bool),
+    /// With the skin tone the user chose (1 to 5), if any.
+    RaiseHand(Option<u8>),
+    LowerOwnHand,
     LowerHand {
         mri: String,
     },
@@ -79,6 +86,9 @@ pub enum CallCommand {
         mri: String,
     },
     MuteAll,
+    /// The address of a scene for together mode, for everyone.
+    ChooseTogetherScene(String),
+    TogetherForAll(bool),
     Spotlight {
         mri: String,
     },
@@ -105,7 +115,16 @@ pub enum CallCommand {
     Invite {
         callees: Vec<Callee>,
         group_thread: Option<String>,
+        /// The code of a room close by.
+        room_code: Option<u16>,
     },
+    /// Takes a person out of another call and into this one.
+    Merge {
+        callee: Callee,
+        replaces: Replacement,
+        group_thread: Option<String>,
+    },
+    BreakoutRooms(RoomsRequest),
     LoadMeetingOptions,
     SaveMeetingOptions(Vec<OptionWrite>),
     SetCaptions(bool),
@@ -113,10 +132,12 @@ pub enum CallCommand {
     SetIncomingVideo(bool),
     SetVideoWants(Vec<VideoWant>),
     SetCameraEffects(CameraEffects),
-    SendReaction(Reaction),
+    SendReaction(Reaction, Option<u8>),
     StartRecording {
         kind: RecordingKind,
         title: String,
+        /// A tag of `SPOKEN_LANGUAGES`.
+        language: String,
     },
     StopRecording {
         scope: StopScope,
@@ -133,6 +154,8 @@ pub enum CallCommand {
         title: String,
     },
     MeetingTimer(MeetingTimerAction),
+    /// The language group to listen to, None for the original sound.
+    ListenTo(Option<String>),
     Hangup,
     EndMeeting,
 }
@@ -197,11 +220,13 @@ pub enum CallUpdate {
         picture: Arc<VideoPicture>,
     },
     ShareSound(bool),
+    SharePaused(bool),
     OwnHand(Option<u64>),
     Reaction {
         mri: String,
         reaction: Reaction,
     },
+    TogetherScene(TogetherNews),
     Captions(CaptionState),
     Caption(CaptionEntry),
     BlurTiming(f32),
@@ -209,8 +234,16 @@ pub enum CallUpdate {
     IncomingVideo(bool),
     Recording(bool),
     RecordingPending(bool),
+    /// Somebody started to record or to transcribe, or already did when we joined.
+    CaptureStarted(CaptureStart),
     RecordingAudioOnly(bool),
     Transcribing(bool),
+    /// The spoken language the recorder works with, for captions and the transcript alike.
+    SpokenLanguage(String),
+    LanguageDetected {
+        detection: crate::captions::LanguageDetection,
+        transcript_is_mine: bool,
+    },
     ConsentRequired(bool),
     Hold(HoldState),
     /// Sent after the local hold update, only in response to HoldForSwitch.
@@ -221,8 +254,15 @@ pub enum CallUpdate {
     BreakoutRoom {
         main: MeetingTarget,
     },
+    /// What the service has after a request of the organizer.
+    BreakoutRooms(std::result::Result<MeetingRooms, String>),
+    /// The threads of the rooms that are open now.
+    OpenBreakoutRooms(Vec<String>),
     ReplacementLink(Replacement),
     TransferResult {
+        succeeded: bool,
+    },
+    MergeResult {
         succeeded: bool,
     },
     Capability(MeetingCapability),
@@ -242,6 +282,7 @@ pub enum CallUpdate {
     },
     MeetingTenant(String),
     MeetingTimer(MeetingTimerState),
+    Interpretation(Interpretation),
     Notice(String),
 }
 
@@ -255,7 +296,7 @@ pub struct CallControl {
     pub(crate) preview_camera: Option<crate::camera::CameraBinding>,
     pub(crate) running_camera: Option<crate::running_camera::RunningCamera>,
     /// Set for a join that waits for the click, see `PreparedCall`.
-    pub(crate) clicked: Option<tokio::sync::oneshot::Receiver<crate::call::JoinNow>>,
+    pub(crate) clicked: Option<crate::call::ClickWait>,
     commands: Commands,
     command_sender: UnboundedSender<CallCommand>,
     updates: UnboundedSender<CallUpdate>,

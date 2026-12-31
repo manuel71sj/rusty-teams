@@ -8,12 +8,13 @@ use gpui_kit::Image;
 use store::{MessageImportance, MessageRecord};
 use teams_core::roster_event::{RosterEvent, roster_event};
 use teams_core::{
-    AdaptiveCard, AnnouncementBanner, CallEvent, CallPhase, Draft, FileCard, ForwardHeader,
-    ForwardInfo, ImageRef, JumboEmoji, LinkPreview, MentionInput, ReactionInfo, Span, VoiceNote,
-    adaptive_cards_from_attachments, attachments, call_event, card_texts, files,
-    files_from_attachments, forwarded_texts, forwards, images, is_forwarded, jumbo_emoji,
-    link_preview_with_attachments, linked_message_spans_with, meeting_link_in_html, message_spans,
-    quotes, reactions, readable_text, rename_quoted_senders, translated_spans, voice_notes,
+    AdaptiveCard, AnnouncementBanner, BotNotes, CallEvent, CallPhase, Draft, FileCard,
+    ForwardHeader, ForwardInfo, ImageRef, JumboEmoji, LinkPreview, MentionInput, PolicyMark,
+    ReactionInfo, Span, VoiceNote, adaptive_cards_from_attachments, attachments, call_event,
+    card_texts, files, files_from_attachments, forwarded_texts, forwards, images, is_forwarded,
+    jumbo_emoji, link_preview_with_attachments, linked_message_spans_with, meeting_link_in_html,
+    message_spans, quotes, reactions, readable_text, rename_quoted_senders, translated_spans,
+    voice_notes,
 };
 
 pub use crate::call_rows::{
@@ -28,7 +29,7 @@ use crate::notify::incoming::mentions_me;
 use crate::reaction_model::{Reactor, UNKNOWN_REACTOR};
 use crate::render::blocks::{Inline, strip_image_placeholders};
 use crate::render::{Block, layout_blocks, layout_message_blocks, mark_mentions_of_me};
-use crate::sidebar_model::ChannelKind;
+use crate::sidebar_model::{AvatarSpec, ChannelKind};
 use crate::translation::{TranslationContext, TranslationLine};
 
 const POST_VISIBLE_REPLIES: usize = 3;
@@ -219,11 +220,15 @@ pub struct MessageRow {
     pub series: Series,
     pub time: String,
     pub day_header: Option<String>,
+    /// The day beside the time, when this message starts a group. None today, and right below the line of the day.
+    pub group_day: Option<String>,
     pub blocks: Vec<Block>,
     pub mentions_me: bool,
     pub jumbo: Option<Vec<JumboEmoji>>,
     pub edited: bool,
     pub deleted: bool,
+    /// Deleted by the retention policy of the organization.
+    pub expired: bool,
     pub reactions: Vec<ReactionChip>,
     pub images: Vec<ImageRef>,
     pub local_images: Vec<LocalImage>,
@@ -232,6 +237,8 @@ pub struct MessageRow {
     pub voice_notes: Vec<VoiceNote>,
     /// The replies below this message in a chat with threads.
     pub thread: Option<Box<ThreadSummary>>,
+    /// The thread of a reply that was sent to the chat as well.
+    pub replied_in: Option<Box<RepliedIn>>,
     pub link_preview: Option<LinkPreview>,
     pub meeting_link: Option<String>,
     pub adaptive_cards: Vec<AdaptiveCard>,
@@ -245,6 +252,9 @@ pub struct MessageRow {
     pub receipt: Receipt,
     pub receipt_label: Option<String>,
     pub forwarded: bool,
+    /// What Teams shows beside the message of a bot.
+    pub bot_notes: Option<BotNotes>,
+    pub policy_mark: Option<PolicyMark>,
     pub translation: Option<TranslationLine>,
     pub call: Option<CallCard>,
 }
@@ -268,6 +278,8 @@ pub struct StartInfo {
     pub title: String,
     pub user_id: Option<String>,
     pub avatar_name: String,
+    /// What the chat list shows for a chat with several people.
+    pub group_avatar: Option<AvatarSpec>,
     pub notes: bool,
 }
 
@@ -334,6 +346,7 @@ fn continues_series(previous: &MessageRow, next: &MessageRow) -> bool {
         && next.call.is_none()
         && next.day_header.is_none()
         && !next.new_marker
+        && next.replied_in.is_none()
         && sender_key(previous) == sender_key(next)
         && next.created_at - previous.created_at < Duration::minutes(SERIES_GAP_MINUTES)
         && next.created_at >= previous.created_at
@@ -440,12 +453,22 @@ pub struct ThreadSummary {
     pub count_label: String,
     /// "Last reply 12:12"; none while there is no reply.
     pub last_reply_label: Option<String>,
+    /// Somebody else replied since I last read the chat.
+    pub is_new: bool,
+    /// The latest reply of somebody else that stands only in the thread and that I did not answer.
+    unanswered_at: Option<DateTime<Utc>>,
     /// When and what I wrote in my latest stored replies. A reply still sending is the same one
     /// once its stored copy has arrived, and then counts once.
     own_replies: Vec<(DateTime<Utc>, String)>,
 }
 
 impl ThreadSummary {
+    /// For a thread of a chat, which is out of sight there: nothing else says that it has a new
+    /// reply. In a channel "New" is for the post itself ([`PostRow::mark_new_after`]).
+    pub fn mark_new_after(&mut self, read_until: DateTime<Utc>) {
+        self.is_new = self.unanswered_at.is_some_and(|at| at > read_until);
+    }
+
     /// A reply still on its way counts like a stored one, so the footer does not wait for it. Not
     /// when its stored copy is already in: the send ends a moment after the copy arrives.
     fn add_local_reply(&mut self, reply: &MessageRow) {
@@ -764,6 +787,16 @@ fn reactor_name(reaction: &ReactionInfo, context: &RowContext) -> String {
 
 const REPLY_EXCERPT_CHARS: usize = 90;
 
+/// When the user last wrote something in `rows`, up to `until`. A call they started is an own row
+/// too, but starting one reads nothing.
+pub fn last_sent_at(rows: &[Row], until: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    rows.iter()
+        .flat_map(Row::messages)
+        .filter(|row| row.own && row.call.is_none() && row.created_at <= until)
+        .map(|row| row.created_at)
+        .max()
+}
+
 pub fn message_text(record: &MessageRecord) -> String {
     let own_spans: Vec<Span> = message_spans(record)
         .into_iter()
@@ -775,6 +808,33 @@ pub fn message_text(record: &MessageRecord) -> String {
         .chain(forwarded_texts(record))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+impl MessageRow {
+    /// A rule of the organization blocked what somebody else wrote here.
+    pub fn hides_content(&self) -> bool {
+        !self.own && self.policy_mark.is_some_and(|mark| mark.blocked)
+    }
+}
+
+/// A message for the clipboard: plain text with the addresses of its links, and HTML.
+pub fn message_copy(record: &MessageRecord) -> (String, String) {
+    let own_spans: Vec<Span> = message_spans(record)
+        .into_iter()
+        .filter(|span| !matches!(span, Span::Quote { .. }))
+        .collect();
+    let forwarded = forwarded_texts(record);
+    let mut html = message_draft(record).to_html();
+    for text in &forwarded {
+        html.push_str(&teams_core::plain_text_to_html(text));
+    }
+    let text = strip_image_placeholders(layout_blocks(&own_spans))
+        .into_iter()
+        .filter_map(|block| block.copied_text())
+        .chain(forwarded)
+        .collect::<Vec<_>>()
+        .join("\n");
+    (text, html)
 }
 
 /// The message as the composer edits it, formatting kept.
@@ -846,6 +906,7 @@ pub struct RowContext {
     pub translation: TranslationContext,
     pub skin_tone: u8,
     pub meeting: MeetingInfo,
+    pub retention_until: Option<i64>,
 }
 
 fn visible_reactions(record: &MessageRecord, context: &RowContext) -> Vec<ReactionInfo> {
@@ -974,11 +1035,13 @@ fn event_row(
             context.offset.at(record.created_at).date_naive(),
             context.today,
         )),
+        group_day: None,
         blocks: Vec::new(),
         mentions_me: false,
         jumbo: None,
         edited: false,
         deleted: false,
+        expired: false,
         reactions: Vec::new(),
         images: Vec::new(),
         local_images: Vec::new(),
@@ -986,6 +1049,7 @@ fn event_row(
         files: Vec::new(),
         voice_notes: Vec::new(),
         thread: None,
+        replied_in: None,
         link_preview: None,
         meeting_link: None,
         adaptive_cards: Vec::new(),
@@ -999,6 +1063,8 @@ fn event_row(
         receipt_label: None,
         own: author.own,
         forwarded: false,
+        bot_notes: None,
+        policy_mark: None,
         translation: None,
         call: Some(card),
         time,
@@ -1106,6 +1172,7 @@ fn message_row_with(
     if let Some(event) = roster_event(record) {
         return roster_row(record, &event, context);
     }
+    let record = &*teams_core::without_blocked_content(record, context.my_user_id.as_deref());
     let local = context.offset.at(record.created_at);
     let images = images(record);
     let own = context.my_user_id.is_some() && record.sender_id == context.my_user_id;
@@ -1149,6 +1216,7 @@ fn message_row_with(
         author: record.sender_name.clone().unwrap_or_else(unknown_author),
         time: clock_label(record.created_at, context.offset),
         day_header: Some(format::day_label(local.date_naive(), context.today)),
+        group_day: None,
         blocks,
         mentions_me,
         jumbo: (!record.deleted && !forwarded)
@@ -1156,6 +1224,10 @@ fn message_row_with(
             .flatten(),
         edited: record.edited_at.is_some() && !record.deleted,
         deleted: record.deleted,
+        expired: record.deleted
+            && context
+                .retention_until
+                .is_some_and(|until| record.created_at.timestamp_millis() <= until),
         reactions: reaction_chips(&visible_reactions(record, context), context),
         images,
         local_images: Vec::new(),
@@ -1163,6 +1235,7 @@ fn message_row_with(
         files: files_from_attachments(&parsed_attachments),
         voice_notes: voice_notes(&parsed_attachments),
         thread: None,
+        replied_in: None,
         link_preview: link_preview_with_attachments(record, &parsed_attachments),
         meeting_link: (!record.deleted)
             .then(|| meeting_link_in_html(&record.body_html))
@@ -1185,6 +1258,9 @@ fn message_row_with(
         receipt_label: None,
         own,
         forwarded,
+        bot_notes: BotNotes::from_attachments(&parsed_attachments).filter(|_| !record.deleted),
+        policy_mark: PolicyMark::from_attachments(&parsed_attachments)
+            .filter(|mark| !record.deleted && mark.is_shown(own)),
         translation: translation.line,
         call: None,
     }
@@ -1213,6 +1289,7 @@ pub fn flat_rows(records: &[MessageRecord], context: &RowContext, has_older: boo
         let day = context.offset.at(record.created_at).date_naive();
         if previous_day == Some(day) {
             row.day_header = None;
+            row.group_day = format::group_day_label(day, context.today);
         }
         previous_day = Some(day);
         rows.push(Row::Message(Box::new(row)));
@@ -1222,8 +1299,14 @@ pub fn flat_rows(records: &[MessageRecord], context: &RowContext, has_older: boo
 }
 
 /// A chat: a reply in a thread is out of sight, and the message it answers carries a summary. A
-/// reply whose message is not loaded stays in the chat, so that nothing gets lost.
-pub fn chat_rows(records: &[MessageRecord], context: &RowContext, has_older: bool) -> Vec<Row> {
+/// reply whose message is not loaded stays in the chat, so that nothing gets lost. A reply that was
+/// sent to the chat as well (`shared`, by message id) stands in both places.
+pub fn chat_rows(
+    records: &[MessageRecord],
+    shared: &HashSet<String>,
+    context: &RowContext,
+    has_older: bool,
+) -> Vec<Row> {
     if records.iter().all(|record| record.reply_to_id.is_none()) {
         return flat_rows(records, context, has_older);
     }
@@ -1240,19 +1323,36 @@ pub fn chat_rows(records: &[MessageRecord], context: &RowContext, has_older: boo
             .as_deref()
             .filter(|root| roots.contains(root))
         {
-            Some(root_id) => threads.entry(root_id).or_default().push(record),
+            Some(root_id) => {
+                threads.entry(root_id).or_default().push(record);
+                if !record.deleted && shared.contains(&record.message_id) {
+                    shown.push(record.clone());
+                }
+            }
             None => shown.push(record.clone()),
         }
     }
     let mut rows = flat_rows(&shown, context, has_older);
     for row in &mut rows {
-        if let Row::Message(message) = row
-            && let Some(replies) = threads.remove(message.key.as_str())
-        {
-            let summary = thread_summary(replies, context);
+        let Row::Message(message) = row else {
+            continue;
+        };
+        if let Some(replies) = threads.remove(message.key.as_str()) {
+            let unanswered_at = unanswered_at(&replies, shared, context);
+            let summary = ThreadSummary {
+                unanswered_at,
+                ..thread_summary(replies, context)
+            };
             message.thread = (summary.reply_count > 0).then(|| Box::new(summary));
         }
+        message.replied_in = message
+            .reply_root
+            .as_deref()
+            .filter(|_| shared.contains(&message.key))
+            .map(|root_id| Box::new(replied_in(root_id, records, context)));
     }
+    // The line "Replied in thread" stands under the name of the author, so it needs one.
+    assign_series(&mut rows);
     rows
 }
 
@@ -1396,6 +1496,33 @@ fn thread_summary_row(
     }
 }
 
+/// A reply of mine says that I saw the ones before it, and a shared one is read in the chat.
+fn unanswered_at(
+    replies: &[&MessageRecord],
+    shared: &HashSet<String>,
+    context: &RowContext,
+) -> Option<DateTime<Utc>> {
+    let mine = |reply: &&&MessageRecord| {
+        reply.sender_id.is_some() && reply.sender_id.as_deref() == context.my_user_id.as_deref()
+    };
+    let answered_at = replies
+        .iter()
+        .filter(mine)
+        .map(|reply| reply.created_at)
+        .max();
+    replies
+        .iter()
+        .filter(|reply| {
+            !mine(reply)
+                && !reply.deleted
+                && reply.call_event_json.is_none()
+                && !shared.contains(&reply.message_id)
+        })
+        .map(|reply| reply.created_at)
+        .max()
+        .filter(|at| answered_at.is_none_or(|answered_at| *at > answered_at))
+}
+
 fn thread_summary(mut replies: Vec<&MessageRecord>, context: &RowContext) -> ThreadSummary {
     // A call notice is not something a person wrote: it counts for nothing in the footer.
     replies.retain(|reply| reply.call_event_json.is_none());
@@ -1434,6 +1561,8 @@ fn thread_summary(mut replies: Vec<&MessageRecord>, context: &RowContext) -> Thr
         .collect();
     ThreadSummary {
         own_replies,
+        is_new: false,
+        unanswered_at: None,
         reply_count,
         repliers,
         last_reply_at,
@@ -1483,6 +1612,17 @@ pub fn thread_list_rows(
     feed_rows(records, context, has_older, order, false, post_row)
 }
 
+fn replied_in(root_id: &str, records: &[MessageRecord], context: &RowContext) -> RepliedIn {
+    RepliedIn {
+        root_id: root_id.to_owned(),
+        preview: records
+            .iter()
+            .find(|root| root.message_id == root_id)
+            .map(|root| thread_preview(root, context))
+            .unwrap_or_default(),
+    }
+}
+
 /// A Threads channel: oldest at the top and the newest at the bottom, like a chat. A post keeps
 /// its replies out of sight and carries a summary of them instead. A reply that was sent to the
 /// channel as well (`shared`, by message id) is a post of its own too, where it was written; it
@@ -1523,14 +1663,9 @@ pub fn thread_channel_rows(
             &timeline,
         );
         if let Some(root_id) = &record.reply_to_id {
-            post.replied_in = Some(RepliedIn {
-                root_id: root_id.clone(),
-                preview: records
-                    .iter()
-                    .find(|root| &root.message_id == root_id)
-                    .map(|root| thread_preview(root, context))
-                    .unwrap_or_default(),
-            });
+            let replied = replied_in(root_id, records, context);
+            post.root.replied_in = Some(Box::new(replied.clone()));
+            post.replied_in = Some(replied);
         }
         // After every post written before it; the "load older" row at the top has no time.
         let position = rows
@@ -1809,6 +1944,7 @@ mod tests {
             subject: None,
             call_event_json: None,
             importance: Default::default(),
+            shared_in_main: false,
         }
     }
 
@@ -2126,6 +2262,7 @@ mod tests {
             translation: TranslationContext::default(),
             skin_tone: 0,
             meeting: MeetingInfo::default(),
+            retention_until: None,
         }
     }
 
@@ -2308,6 +2445,22 @@ mod tests {
             headers,
             vec![Some("Yesterday".into()), None, Some("Today".into())]
         );
+    }
+
+    #[test]
+    fn a_later_message_of_a_past_day_carries_its_day() {
+        let records = vec![
+            record("a", None, 8, 6),
+            record("b", None, 9, 6),
+            record("c", None, 9, 7),
+            record("d", None, 10, 7),
+        ];
+        let days: Vec<Option<String>> = flat_rows(&records, &context(), false)
+            .iter()
+            .flat_map(Row::messages)
+            .map(|message| message.group_day.clone())
+            .collect();
+        assert_eq!(days, [None, Some("Yesterday".into()), None, None]);
     }
 
     #[test]
@@ -2494,6 +2647,8 @@ mod tests {
         let said = |key: &str| copy_of(&rows, key).replied_in.clone().unwrap();
         assert_eq!(said("x1").root_id, "r1");
         assert_eq!(said("x1").preview, "Postmortem");
+        let read_out = copy_of(&rows, "x1").root.replied_in.as_deref();
+        assert_eq!(read_out, Some(&said("x1")));
         let preview = said("x2").preview;
         assert!(preview.starts_with("word word"), "{preview}");
         assert!(
@@ -2532,6 +2687,43 @@ mod tests {
         assert_eq!(post_keys(&rows), ["r1", "x1"]);
         let none = thread_channel_rows(&records, &shared(&[]), &context(), false);
         assert_eq!(post_keys(&none), ["r1"]);
+    }
+
+    #[test]
+    fn a_blocked_message_shows_its_content_only_to_its_sender() {
+        let marked = |blocked: bool| {
+            let mark = teams_core::PolicyMark {
+                rule: teams_core::PolicyRule::Organization,
+                blocked,
+                reported: false,
+                has_case: false,
+            };
+            let mut message = record("m1", None, 9, 1);
+            message.sender_id = Some("someone".into());
+            message.body_html = "<p>card number</p>".into();
+            message.subject = Some("Secret".into());
+            message.attachments_json = serde_json::json!([
+                {"content_type": "reference", "name": "list.xlsx", "url": "https://example.com/list.xlsx"},
+                {"content_type": teams_core::POLICY_MARK_TYPE, "content": serde_json::to_string(&mark).unwrap()},
+            ])
+            .to_string();
+            message
+        };
+        let reader = |me: &str| RowContext {
+            my_user_id: Some(me.into()),
+            ..context()
+        };
+        let received = message_row(&marked(true), &reader("me"));
+        assert!(received.policy_mark.is_some_and(|mark| mark.blocked));
+        assert!(received.blocks.is_empty(), "{:?}", received.blocks);
+        assert!(received.files.is_empty() && received.subject.is_none());
+
+        let sent = message_row(&marked(true), &reader("someone"));
+        assert!(sent.policy_mark.is_some() && sent.files.len() == 1);
+        assert!(!sent.blocks.is_empty());
+
+        let flagged = message_row(&marked(false), &reader("me"));
+        assert!(flagged.policy_mark.is_none() && !flagged.blocks.is_empty());
     }
 
     #[test]
@@ -2754,6 +2946,50 @@ mod tests {
     }
 
     #[test]
+    fn a_thread_of_a_chat_is_new_after_a_reply_of_somebody_else_that_i_did_not_see() {
+        let root = || record("a", None, 8, 6);
+        let theirs = |id: &str, hour| reply_by(id, "a", "Ada", hour);
+        let mine = |hour| {
+            let mut reply = reply_by("mine", "a", "Me", hour);
+            reply.sender_id = Some("me".into());
+            reply
+        };
+        let read_until = record("read", None, 10, 6).created_at;
+        let is_new = |replies: Vec<MessageRecord>, shared: &HashSet<String>| {
+            let records: Vec<_> = std::iter::once(root()).chain(replies).collect();
+            let context = RowContext {
+                my_user_id: Some("me".into()),
+                ..context()
+            };
+            let mut rows = chat_rows(&records, shared, &context, false);
+            let Row::Message(message) = &mut rows[0] else {
+                panic!("the first message");
+            };
+            let thread = message.thread.as_mut().expect("a thread");
+            assert!(!thread.is_new, "nothing is new without a read time");
+            thread.mark_new_after(read_until);
+            thread.is_new
+        };
+        let none = HashSet::new();
+        assert!(is_new(vec![theirs("x1", 11)], &none));
+        assert!(!is_new(vec![theirs("x1", 10)], &none), "read already");
+        assert!(!is_new(vec![mine(11)], &none), "my own reply");
+        assert!(
+            !is_new(vec![theirs("x1", 11), mine(12)], &none),
+            "I answered it"
+        );
+        assert!(is_new(vec![mine(11), theirs("x1", 12)], &none));
+        let shared = HashSet::from(["x1".to_owned()]);
+        assert!(
+            !is_new(vec![theirs("x1", 11)], &shared),
+            "it stands in the chat"
+        );
+        let mut deleted = theirs("x1", 11);
+        deleted.deleted = true;
+        assert!(!is_new(vec![deleted], &none), "nothing left to read");
+    }
+
+    #[test]
     fn a_chat_shows_a_thread_as_a_line_below_its_message() {
         let records = vec![
             record("a", None, 8, 6),
@@ -2762,7 +2998,7 @@ mod tests {
             reply_by("x2", "a", "Bo", 11),
             reply_by("lost", "not-loaded", "Bo", 12),
         ];
-        let rows = chat_rows(&records, &context(), false);
+        let rows = chat_rows(&records, &HashSet::new(), &context(), false);
         assert_eq!(keys(&rows), ["a", "b", "lost"]);
         let threads: Vec<Option<usize>> = rows
             .iter()
@@ -2776,6 +3012,43 @@ mod tests {
             keys(&thread_rows(&records, "a", &context())),
             ["a", "x1", "x2"]
         );
+    }
+
+    #[test]
+    fn only_a_deleted_post_from_before_the_policy_says_so() {
+        let deleted = |id: &str, hour| MessageRecord {
+            deleted: true,
+            ..record(id, None, 8, hour)
+        };
+        let policy = RowContext {
+            retention_until: Some(record("p", None, 8, 7).created_at.timestamp_millis()),
+            ..context()
+        };
+        assert!(message_row(&deleted("old", 6), &policy).expired);
+        assert!(!message_row(&deleted("new", 8), &policy).expired);
+        assert!(!message_row(&record("kept", None, 8, 6), &policy).expired);
+        assert!(!message_row(&deleted("old", 6), &context()).expired);
+    }
+
+    #[test]
+    fn a_reply_sent_to_the_chat_too_stands_in_both_places() {
+        let records = vec![
+            record("a", None, 8, 6),
+            reply_by("x1", "a", "Ada", 9),
+            reply_by("x2", "a", "Ada", 10),
+            MessageRecord {
+                deleted: true,
+                ..reply_by("x3", "a", "Ada", 11)
+            },
+        ];
+        let shared = shared(&["x2", "x3"]);
+        let rows = chat_rows(&records, &shared, &context(), false);
+        assert_eq!(keys(&rows), ["a", "x2"]);
+        let messages: Vec<&MessageRow> = rows.iter().flat_map(Row::messages).collect();
+        assert_eq!(messages[0].thread.as_ref().unwrap().reply_count, 3);
+        assert!(messages[0].replied_in.is_none());
+        assert_eq!(messages[1].replied_in.as_ref().unwrap().root_id, "a");
+        assert!(!messages[1].series.has_prev, "it names its author");
     }
 
     #[test]
@@ -2874,6 +3147,7 @@ mod tests {
             files: Vec::new(),
             link_preview: None,
             importance: Default::default(),
+            share_in_main: false,
         };
         let mut pending = crate::pending_rows::pending_row(
             "pending-1".into(),
@@ -3361,6 +3635,24 @@ mod tests {
         assert_eq!(call_of(&rows[1]).title, "Call started");
         assert_eq!(call_of(&rows[1]).detail, "11:00");
         assert!(call_of(&rows[1]).started);
+    }
+
+    #[test]
+    fn a_call_i_started_is_not_the_last_thing_i_wrote() {
+        let mut mine = record("mine", None, 8, 6);
+        mine.sender_id = Some("me".into());
+        let written_at = mine.created_at;
+        let later = record("theirs", None, 12, 6);
+        let until = later.created_at;
+        let ended = call_event_of(CallPhase::Ended, "one", "me", Some(60), &["u", "me"]);
+        let records = [mine, call_record("call", 10, ended), later];
+        let rows = flat_rows(&records, &call_context(), false);
+        assert!(
+            rows.iter()
+                .flat_map(Row::messages)
+                .any(|row| row.own && row.call.is_some())
+        );
+        assert_eq!(last_sent_at(&rows, until), Some(written_at));
     }
 
     #[test]

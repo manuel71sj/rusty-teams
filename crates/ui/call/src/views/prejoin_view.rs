@@ -1,3 +1,4 @@
+use std::iter;
 use std::time::{Duration, Instant};
 
 use calling::camera::{
@@ -19,10 +20,13 @@ use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use app_ui_kit::spoken::{SpokenControl as _, joined, read_heading, read_text};
+
 use super::avatar::person_avatar;
 use super::call_extras::quality_items;
 use super::call_view::device_items;
 use super::camera_menu::{CameraMenu, background_items, demo_devices};
+use super::prejoin_nearby::{Nearby, list_heading};
 use crate::app_state::AppState;
 use crate::call::device_name::device_name;
 use crate::call::prejoin::PrejoinMic;
@@ -54,6 +58,7 @@ const ROOM_LIST_LIMIT: usize = 100;
 const ROOM_AVAILABILITY_MINUTES: i64 = 30;
 /// Cap concurrent `getSchedule` room lookups to avoid throttling in large tenants (ADR 0061).
 const ROOM_STATUS_LIMIT: usize = 140;
+const PREVIEW_NOTE: &str = "prejoin-preview-note";
 const FRAME_TICK: Duration = Duration::from_millis(100);
 const FPS_TICK: Duration = Duration::from_millis(500);
 
@@ -111,12 +116,12 @@ fn preview_source(
 }
 
 pub struct PrejoinView {
-    app: Entity<AppState>,
+    pub(super) app: Entity<AppState>,
     pending_id: u64,
     separate_window: bool,
-    demo: bool,
+    pub(super) demo: bool,
     preview: CameraPreview,
-    options: JoinOptions,
+    pub(super) options: JoinOptions,
     mic: PrejoinMic,
     cameras: Vec<DeviceEntry>,
     devices: DeviceLists,
@@ -128,7 +133,8 @@ pub struct PrejoinView {
     tick: u32,
     /// Counts device listings so only the newest one is applied.
     devices_load: u64,
-    room_search: Entity<InputState>,
+    pub(super) room_search: Entity<InputState>,
+    pub(super) nearby: Nearby,
     rooms: Option<RoomList>,
     room_statuses: RoomStatuses,
     /// Counts room listings so retries ignore stale answers.
@@ -225,6 +231,7 @@ impl PrejoinView {
             tick: 0,
             devices_load: 0,
             room_search,
+            nearby: Nearby::default(),
             rooms: None,
             room_statuses: RoomStatuses::new(),
             rooms_load: 0,
@@ -443,6 +450,7 @@ impl PrejoinView {
 
     fn set_audio(&mut self, audio: AudioChoice, window: &mut Window, cx: &mut Context<Self>) {
         self.options.audio = audio;
+        self.follow_nearby_rooms(cx);
         if audio == AudioChoice::RoomAudio {
             if self.rooms.is_none() || matches!(self.rooms, Some(RoomList::Failed)) {
                 self.load_rooms(cx);
@@ -517,7 +525,7 @@ impl PrejoinView {
         .detach();
     }
 
-    fn pick_room(&mut self, room: MeetingRoom, cx: &mut Context<Self>) {
+    pub(super) fn pick_room(&mut self, room: MeetingRoom, cx: &mut Context<Self>) {
         self.options.room = Some(room);
         cx.notify();
     }
@@ -585,7 +593,8 @@ impl PrejoinView {
             .then(|| self.preview.hand_over())
             .flatten();
         self.preview.stop(cx);
-        let options = self.options.clone();
+        let mut options = self.options.clone();
+        options.nearby_room = (options.room.as_ref()).and_then(|room| self.nearby.heard_as(room));
         self.app.update(cx, |state, cx| {
             state.set_preview_devices(
                 self.pending_id,
@@ -630,19 +639,20 @@ impl PrejoinView {
         let me = state.directory.me.clone();
         let face = match (&image, self.options.camera_on) {
             (_, true) if self.source == PreviewSource::InUse => {
-                centered_note(&tr("settings.devices.camera_in_use"))
+                centered_note(PREVIEW_NOTE, tr("settings.devices.camera_in_use"))
             }
-            (_, true) if self.preview.background_failed() => {
-                centered_note(&tr(calling::notices::BACKGROUND_IMAGE_FAILED_NOTICE))
-            }
+            (_, true) if self.preview.background_failed() => centered_note(
+                PREVIEW_NOTE,
+                tr(calling::notices::BACKGROUND_IMAGE_FAILED_NOTICE),
+            ),
             (Some(image), _) => img(ImageSource::Render(image.clone()))
                 .size_full()
                 .object_fit(ObjectFit::Contain)
                 .into_any_element(),
             (None, true) if self.source == PreviewSource::LiveCall => {
-                centered_note(&tr("calls.prejoin.starting_camera"))
+                centered_note(PREVIEW_NOTE, tr("calls.prejoin.starting_camera"))
             }
-            (None, true) => centered_note(&self.preview_status()),
+            (None, true) => centered_note(PREVIEW_NOTE, self.preview_status()),
             (None, false) => v_flex()
                 .items_center()
                 .gap(px(10.))
@@ -653,12 +663,7 @@ impl PrejoinView {
                         .map_or(tr("common.you").as_str(), |me| me.display_name.as_str()),
                     AVATAR_SIZE,
                 ))
-                .child(
-                    div()
-                        .text_size(theme::text_label())
-                        .text_color(theme::text_muted())
-                        .child(tr("calls.prejoin.camera_off")),
-                )
+                .child(centered_note(PREVIEW_NOTE, tr("calls.prejoin.camera_off")))
                 .into_any_element(),
         };
         div()
@@ -696,12 +701,14 @@ impl PrejoinView {
             backgrounds.quality = pending.quality;
         }
         let background_app = self.app.clone();
+        let camera_name = label_of(&self.cameras, &self.camera);
         let cameras = self.device_menu(
             Button::new("prejoin-camera-select")
                 .ghost()
                 .compact()
                 .icon(IconName::Settings)
-                .tooltip(label_of(&self.cameras, &self.camera)),
+                .accessibility_label(joined([tr("calls.prejoin.camera"), camera_name.clone()]))
+                .tooltip(camera_name),
             self.cameras.clone(),
             self.camera.clone(),
             |view, choice, cx| view.pick_camera(choice, cx),
@@ -724,6 +731,7 @@ impl PrejoinView {
             )
             .child(
                 Switch::new("prejoin-camera")
+                    .accessibility_label(tr("calls.prejoin.camera"))
                     .checked(self.options.camera_on)
                     .on_click(move |_, _, cx| {
                         camera_view.update(cx, |view, cx| view.toggle_camera(cx))
@@ -780,24 +788,32 @@ impl PrejoinView {
         let input = calling::devices::in_use(&self.devices.inputs, &self.input);
         let outputs = self.devices.output_entries();
         let output = calling::devices::in_use(&self.devices.outputs, &self.output);
-        let face = |id: &'static str, label: String| {
+        let face = |id: &'static str, kind: String, label: String| {
             Button::new(id)
                 .outline()
                 .w_full()
+                .accessibility_label(joined([kind.clone(), label.clone()]))
+                .tooltip(kind)
                 .label(label)
                 .icon(IconName::ChevronDown)
         };
         let microphones = self.device_menu(
-            face("prejoin-mic-select", label_of(&inputs, &input))
-                .tooltip(tr("calls.prejoin.microphone")),
+            face(
+                "prejoin-mic-select",
+                tr("calls.prejoin.microphone"),
+                label_of(&inputs, &input),
+            ),
             inputs,
             input,
             |view, choice, cx| view.pick_input(choice, cx),
             cx,
         );
         let speakers = self.device_menu(
-            face("prejoin-speaker-select", label_of(&outputs, &output))
-                .tooltip(tr("calls.prejoin.speaker")),
+            face(
+                "prejoin-speaker-select",
+                tr("calls.prejoin.speaker"),
+                label_of(&outputs, &output),
+            ),
             outputs,
             output,
             |view, choice, cx| view.pick_output(choice, cx),
@@ -830,6 +846,7 @@ impl PrejoinView {
                     )
                     .child(
                         Switch::new("prejoin-mic")
+                            .accessibility_label(tr("calls.prejoin.microphone"))
                             .checked(mic_on)
                             .on_click(move |_, _, cx| {
                                 mic_view.update(cx, |view, cx| view.toggle_mic(cx))
@@ -863,11 +880,18 @@ impl PrejoinView {
                 AudioChoice::NoAudio => None,
             })
             .flatten();
-        let radio_view = view.clone();
+        let (radio_view, pressed_view) = (view.clone(), view.clone());
         let radio = Radio::new(("prejoin-audio-mark", choice as usize))
+            .accessibility_label(choice.label())
             .checked(selected)
             .on_click(move |_, window, cx| {
                 radio_view.update(cx, |view, cx| view.set_audio(choice, window, cx))
+            })
+            // In a low window the choice can be scrolled away, with Join in its place.
+            .when(!selected, |radio| {
+                radio.on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
+                    pressed_view.update(cx, |view, cx| view.set_audio(choice, window, cx))
+                })
             });
         v_flex()
             .flex_none()
@@ -908,12 +932,15 @@ impl PrejoinView {
             .children(content.map(|content| content.p(px(12.))))
     }
 
-    /// Initials, "Name (seats)" and below it whether the room is free, as in Teams.
-    fn room_line(&self, room: &MeetingRoom, cx: &App) -> Div {
-        let title = match room.capacity {
+    fn room_title(room: &MeetingRoom) -> String {
+        match room.capacity {
             Some(capacity) => format!("{} ({capacity})", room.name),
             None => room.name.clone(),
-        };
+        }
+    }
+
+    /// Whether the room is free, and its building.
+    fn room_details(&self, room: &MeetingRoom) -> Vec<String> {
         let status =
             self.room_statuses
                 .get(&room.address.to_lowercase())
@@ -921,7 +948,17 @@ impl PrejoinView {
                     RoomStatus::Available => tr("calls.meeting.room_available"),
                     RoomStatus::Unavailable => tr("calls.meeting.room_unavailable"),
                 });
-        let detail: Vec<String> = status.into_iter().chain(room.building.clone()).collect();
+        status.into_iter().chain(room.building.clone()).collect()
+    }
+
+    fn room_words(&self, room: &MeetingRoom) -> String {
+        joined(iter::once(Self::room_title(room)).chain(self.room_details(room)))
+    }
+
+    /// Initials, "Name (seats)" and below it whether the room is free, as in Teams.
+    fn room_line(&self, room: &MeetingRoom, cx: &App) -> Div {
+        let title = Self::room_title(room);
+        let detail = self.room_details(room);
         h_flex()
             .flex_1()
             .min_w_0()
@@ -956,12 +993,89 @@ impl PrejoinView {
             )
     }
 
+    /// The rooms close by come first, until somebody searches.
+    fn room_list(
+        &self,
+        mut rooms: Vec<MeetingRoom>,
+        searching: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut nearby = match searching {
+            true => Vec::new(),
+            false => self.nearby.rooms(),
+        };
+        for close in &mut nearby {
+            let listed = |room: &MeetingRoom| room.address.eq_ignore_ascii_case(&close.address);
+            if let Some(at) = rooms.iter().position(listed) {
+                *close = rooms.remove(at);
+            }
+        }
+        if rooms.is_empty() && nearby.is_empty() {
+            return read_text("prejoin-rooms-note", tr("calls.prejoin.rooms_none"))
+                .py(px(8.))
+                .text_size(theme::text_small())
+                .text_color(theme::text_muted())
+                .into_any_element();
+        }
+        let close = nearby.len();
+        let mut rows: Vec<AnyElement> = (nearby.into_iter())
+            .chain(rooms.into_iter().take(ROOM_LIST_LIMIT))
+            .enumerate()
+            .map(|(index, room)| {
+                self.room_row(index, room, searching && index == 0, cx)
+                    .into_any_element()
+            })
+            .collect();
+        if close > 0 {
+            if rows.len() > close {
+                let heading = tr("calls.meeting.rooms_suggested");
+                let heading = list_heading("prejoin-rooms-suggested", heading);
+                rows.insert(close, heading.into_any_element());
+            }
+            let heading = list_heading("prejoin-rooms-nearby", tr("calls.prejoin.nearby_rooms"));
+            rows.insert(0, heading.into_any_element());
+        }
+        v_flex()
+            .id("prejoin-room-list")
+            .max_h(px(ROOM_LIST_MAX_HEIGHT))
+            .overflow_y_scroll()
+            .gap(px(2.))
+            .children(rows)
+            .into_any_element()
+    }
+
+    fn room_row(
+        &self,
+        index: usize,
+        room: MeetingRoom,
+        marked: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let line = self.room_line(&room, cx);
+        h_flex()
+            .id(room_row_id(index, &room))
+            .button_named(self.room_words(&room))
+            .flex_none()
+            .w_full()
+            .px(px(8.))
+            .py(px(6.))
+            .gap(px(8.))
+            .items_center()
+            .rounded(px(6.))
+            .when(marked, |row| row.bg(theme::surface_raised()))
+            .cursor_pointer()
+            .hover(|style| style.bg(theme::surface_raised()))
+            .on_press(cx.listener(move |view, _, _, cx| view.pick_room(room.clone(), cx)))
+            .child(line)
+    }
+
     fn room_picker(&self, cx: &mut Context<Self>) -> Div {
         let view = cx.entity();
         let body: AnyElement = if let Some(selected) = &self.options.room {
             let clear_view = view.clone();
             h_flex()
                 .id("prejoin-room-selected")
+                .group_named(self.room_words(selected))
                 .w_full()
                 .px(px(10.))
                 .py(px(8.))
@@ -975,6 +1089,7 @@ impl PrejoinView {
                         .ghost()
                         .compact()
                         .icon(IconName::Close)
+                        .accessibility_label(joined([tr("common.remove"), selected.name.clone()]))
                         .on_click(move |_, window, cx| {
                             clear_view.update(cx, |view, cx| view.clear_room(window, cx));
                         }),
@@ -983,12 +1098,13 @@ impl PrejoinView {
         } else {
             let query = self.room_search.read(cx).value().to_string();
             let list_content: AnyElement = match &self.rooms {
-                None | Some(RoomList::Loading) => div()
-                    .py(px(8.))
-                    .text_size(theme::text_small())
-                    .text_color(theme::text_muted())
-                    .child(tr("calls.meeting.rooms_loading"))
-                    .into_any_element(),
+                None | Some(RoomList::Loading) => {
+                    read_text("prejoin-rooms-note", tr("calls.meeting.rooms_loading"))
+                        .py(px(8.))
+                        .text_size(theme::text_small())
+                        .text_color(theme::text_muted())
+                        .into_any_element()
+                }
                 Some(RoomList::Failed) => {
                     let retry_view = view.clone();
                     h_flex()
@@ -996,12 +1112,11 @@ impl PrejoinView {
                         .gap(px(8.))
                         .items_center()
                         .child(
-                            div()
+                            read_text("prejoin-rooms-note", tr("calls.prejoin.rooms_failed"))
                                 .flex_1()
                                 .min_w_0()
                                 .text_size(theme::text_small())
-                                .text_color(theme::text_muted())
-                                .child(tr("calls.prejoin.rooms_failed")),
+                                .text_color(theme::text_muted()),
                         )
                         .child(
                             Button::new("prejoin-rooms-retry")
@@ -1016,55 +1131,17 @@ impl PrejoinView {
                 }
                 Some(RoomList::Loaded(rooms)) => {
                     let matches = filter_prejoin_rooms(rooms, &self.room_statuses, &query);
-                    let highlight_first = !query.trim().is_empty();
-                    if matches.is_empty() {
-                        div()
-                            .py(px(8.))
-                            .text_size(theme::text_small())
-                            .text_color(theme::text_muted())
-                            .child(tr("calls.prejoin.rooms_none"))
-                            .into_any_element()
-                    } else {
-                        v_flex()
-                            .id("prejoin-room-list")
-                            .max_h(px(ROOM_LIST_MAX_HEIGHT))
-                            .overflow_y_scroll()
-                            .gap(px(2.))
-                            .children(matches.into_iter().take(ROOM_LIST_LIMIT).enumerate().map(
-                                |(index, room)| {
-                                    let pick_view = view.clone();
-                                    let picked = room.clone();
-                                    let line = self.room_line(&room, cx);
-                                    h_flex()
-                                        .id(("prejoin-room-row", index))
-                                        .flex_none()
-                                        .w_full()
-                                        .px(px(8.))
-                                        .py(px(6.))
-                                        .gap(px(8.))
-                                        .items_center()
-                                        .rounded(px(6.))
-                                        .when(highlight_first && index == 0, |row| {
-                                            row.bg(theme::surface_raised())
-                                        })
-                                        .cursor_pointer()
-                                        .hover(|style| style.bg(theme::surface_raised()))
-                                        .on_click(move |_, _, cx| {
-                                            let room = picked.clone();
-                                            pick_view
-                                                .update(cx, |view, cx| view.pick_room(room, cx));
-                                        })
-                                        .child(line)
-                                },
-                            ))
-                            .into_any_element()
-                    }
+                    self.room_list(matches, !query.trim().is_empty(), cx)
                 }
             };
+            let listed = matches!(self.rooms, Some(RoomList::Loaded(_)));
+            let without_list = !listed && query.trim().is_empty() && !self.nearby.is_empty();
             v_flex()
                 .w_full()
                 .gap(px(6.))
                 .child(Input::new(&self.room_search).cleanable(true))
+                .children(self.nearby.note())
+                .children(without_list.then(|| self.room_list(Vec::new(), false, cx)))
                 .child(list_content)
                 .into_any_element()
         };
@@ -1073,20 +1150,26 @@ impl PrejoinView {
             .w_full()
             .gap(px(8.))
             .child(
-                div()
+                read_text("prejoin-room-hint", tr("calls.prejoin.room_audio_hint"))
                     .text_size(theme::text_small())
-                    .text_color(theme::text_muted())
-                    .child(tr("calls.prejoin.room_audio_hint")),
+                    .text_color(theme::text_muted()),
             )
             .child(body)
     }
 }
 
-fn centered_note(text: &str) -> AnyElement {
-    div()
+/// The list changes while someone types, so a row is known by its room too.
+fn room_row_id(index: usize, room: &MeetingRoom) -> ElementId {
+    ElementId::from(SharedString::from(format!(
+        "prejoin-room-row-{index}-{}",
+        room.address
+    )))
+}
+
+fn centered_note(id: &'static str, text: String) -> AnyElement {
+    read_text(id, text)
         .text_size(theme::text_label())
         .text_color(theme::text_muted())
-        .child(text.to_owned())
         .into_any_element()
 }
 
@@ -1115,7 +1198,7 @@ impl PrejoinView {
             ),
         };
         if attendance.people.is_empty() {
-            return Some(centered_note(&label));
+            return Some(centered_note("prejoin-attendance", label));
         }
         let app = self.app.clone();
         Some(
@@ -1136,34 +1219,37 @@ impl PrejoinView {
                         .w(px(250.))
                         .gap(px(6.))
                         .child(
-                            div()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(tr("calls.prejoin.in_meeting")),
+                            read_heading("prejoin-people-title", tr("calls.prejoin.in_meeting"))
+                                .font_weight(FontWeight::SEMIBOLD),
                         )
                         .child(
                             v_flex()
                                 .id("prejoin-people-list")
                                 .max_h(px(280.))
                                 .overflow_y_scroll()
-                                .children(attendance.people.iter().map(|person| {
-                                    h_flex()
-                                        .flex_none()
-                                        .py(px(4.))
-                                        .gap(px(8.))
-                                        .child(person_avatar(
-                                            &state.directory,
-                                            person.user_id.as_deref(),
-                                            &person.name,
-                                            28.,
-                                        ))
-                                        .child(
-                                            div()
+                                .children(attendance.people.iter().enumerate().map(
+                                    |(index, person)| {
+                                        h_flex()
+                                            .flex_none()
+                                            .py(px(4.))
+                                            .gap(px(8.))
+                                            .child(person_avatar(
+                                                &state.directory,
+                                                person.user_id.as_deref(),
+                                                &person.name,
+                                                28.,
+                                            ))
+                                            .child(
+                                                read_text(
+                                                    ("prejoin-person", index),
+                                                    person.name.clone(),
+                                                )
                                                 .min_w_0()
                                                 .flex_1()
-                                                .truncate()
-                                                .child(person.name.clone()),
-                                        )
-                                })),
+                                                .truncate(),
+                                            )
+                                    },
+                                )),
                         )
                 })
                 .into_any_element(),
@@ -1261,21 +1347,19 @@ impl Render for PrejoinView {
                             .items_center()
                             .gap(px(2.))
                             .child(
-                                div()
+                                read_heading("prejoin-title", title)
                                     .max_w_full()
                                     .truncate()
                                     .text_size(theme::text_title())
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme::text_strong())
-                                    .child(title),
+                                    .text_color(theme::text_strong()),
                             )
                             .child(
-                                div()
+                                read_text("prejoin-hint", tr("calls.prejoin.choose_av"))
                                     .max_w_full()
                                     .truncate()
                                     .text_size(theme::text_label())
-                                    .text_color(theme::text_muted())
-                                    .child(tr("calls.prejoin.choose_av")),
+                                    .text_color(theme::text_muted()),
                             )
                             .children(attendance),
                     )

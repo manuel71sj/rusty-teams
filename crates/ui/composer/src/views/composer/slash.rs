@@ -1,20 +1,28 @@
 use std::ops::Range;
 use std::rc::Rc;
 
+use app_ui_kit::spoken::{SpokenControl as _, joined};
+use app_ui_kit::suggestions::{SuggestionList, Suggestions as _};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use teams_core::{ForcedAvailability, ForcedKind};
 
-use super::Composer;
+use super::{Composer, ComposerEvent};
+use crate::call::target::is_echo_chat;
+use crate::chat_members::can_leave;
 use crate::i18n::tr;
 use crate::theme::{self, ElevatedSurface as _};
 use crate::views::actions::OpenSwitcher;
-use crate::views::chat_menu::confirm_leave;
+use crate::views::app_hooks::pop_out_conversation;
+use crate::views::channel_admin_dialogs::confirm_leave_channel;
+use crate::views::chat_menu::{confirm_leave, confirm_remove_history};
+use crate::views::notifications_dialog::open_notifications;
 use crate::views::shortcuts::{OpenSettings, ShowShortcuts};
 
 const GROUP_KIND: &str = "group";
+const MEETING_KIND: &str = "meeting";
 const WIDTH: f32 = 380.;
 const ROW_HEIGHT: f32 = 32.;
 pub(super) const HEADER_HEIGHT: f32 = 28.;
@@ -27,13 +35,25 @@ pub const NO_RESULTS: &str = "composer.slash.no_results";
 pub enum SlashCommand {
     Presence(ForcedKind),
     ResetPresence,
+    CodeBlock,
+    Gif,
     Goto,
+    Hide,
+    LeaveChannel,
     LeaveChat,
+    LeaveMeeting,
+    MeetNow,
     Mute,
+    ChatNotifications,
+    ChannelNotifications,
     Unmute,
+    Participants,
+    Record,
+    RemoveHistory,
     ScheduleMessage,
     Settings,
     Shortcuts,
+    Window,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -42,24 +62,45 @@ pub struct SlashContext {
     pub notes: bool,
     pub group: bool,
     pub muted: bool,
+    pub meeting: bool,
+    /// The user may leave this chat or channel.
+    pub can_leave: bool,
+    pub can_call: bool,
+    pub can_attach: bool,
+    pub can_record: bool,
+    pub open_conversation: bool,
+    /// A channel of which the user can choose the notifications.
+    pub channel_notifications: bool,
 }
 
 impl SlashCommand {
-    pub const ALL: [SlashCommand; 14] = [
+    pub const ALL: [SlashCommand; 26] = [
         SlashCommand::Presence(ForcedKind::Available),
         SlashCommand::Presence(ForcedKind::Away),
         SlashCommand::Presence(ForcedKind::BeRightBack),
         SlashCommand::Presence(ForcedKind::Busy),
+        SlashCommand::CodeBlock,
         SlashCommand::Presence(ForcedKind::DoNotDisturb),
+        SlashCommand::Gif,
         SlashCommand::Goto,
+        SlashCommand::Hide,
+        SlashCommand::LeaveChannel,
         SlashCommand::LeaveChat,
+        SlashCommand::LeaveMeeting,
+        SlashCommand::MeetNow,
         SlashCommand::Mute,
+        SlashCommand::ChatNotifications,
+        SlashCommand::ChannelNotifications,
         SlashCommand::Presence(ForcedKind::Offline),
+        SlashCommand::Participants,
+        SlashCommand::Record,
+        SlashCommand::RemoveHistory,
         SlashCommand::ResetPresence,
         SlashCommand::ScheduleMessage,
         SlashCommand::Settings,
         SlashCommand::Shortcuts,
         SlashCommand::Unmute,
+        SlashCommand::Window,
     ];
 
     pub fn name(self) -> &'static str {
@@ -78,6 +119,17 @@ impl SlashCommand {
             SlashCommand::ScheduleMessage => "schedulemessage",
             SlashCommand::Settings => "settings",
             SlashCommand::Shortcuts => "shortcuts",
+            SlashCommand::CodeBlock => "code",
+            SlashCommand::Gif => "gif",
+            SlashCommand::Hide => "hide",
+            SlashCommand::LeaveChannel => "leavechannel",
+            SlashCommand::LeaveMeeting => "leavemeeting",
+            SlashCommand::MeetNow => "meetnow",
+            SlashCommand::ChatNotifications | SlashCommand::ChannelNotifications => "notifications",
+            SlashCommand::Participants => "participants",
+            SlashCommand::Record => "record",
+            SlashCommand::RemoveHistory => "removehistory",
+            SlashCommand::Window => "window",
         }
     }
 
@@ -97,6 +149,18 @@ impl SlashCommand {
             SlashCommand::ScheduleMessage => "composer.slash.desc_schedulemessage",
             SlashCommand::Settings => "composer.slash.desc_settings",
             SlashCommand::Shortcuts => "composer.slash.desc_shortcuts",
+            SlashCommand::CodeBlock => "composer.slash.desc_code",
+            SlashCommand::Gif => "composer.slash.desc_gif",
+            SlashCommand::Hide => "composer.slash.desc_hide",
+            SlashCommand::LeaveChannel => "composer.slash.desc_leavechannel",
+            SlashCommand::LeaveMeeting => "composer.slash.desc_leavemeeting",
+            SlashCommand::MeetNow => "composer.slash.desc_meetnow",
+            SlashCommand::ChatNotifications => "composer.slash.desc_notifications_chat",
+            SlashCommand::ChannelNotifications => "composer.slash.desc_notifications_channel",
+            SlashCommand::Participants => "composer.slash.desc_participants",
+            SlashCommand::Record => "composer.slash.desc_record",
+            SlashCommand::RemoveHistory => "composer.slash.desc_removehistory",
+            SlashCommand::Window => "chat_pop_out.new_window",
         })
     }
 
@@ -116,6 +180,19 @@ impl SlashCommand {
     fn available_in(self, context: SlashContext) -> bool {
         match self {
             SlashCommand::LeaveChat => context.chat && context.group,
+            SlashCommand::LeaveMeeting => context.meeting && context.can_leave,
+            SlashCommand::LeaveChannel => !context.chat && context.can_leave,
+            SlashCommand::Hide => context.chat,
+            SlashCommand::RemoveHistory => {
+                context.chat && !context.group && !context.meeting && !context.notes
+            }
+            SlashCommand::Participants => context.group || context.meeting,
+            SlashCommand::MeetNow => context.group && context.can_call,
+            SlashCommand::ChatNotifications => context.group,
+            SlashCommand::ChannelNotifications => context.channel_notifications,
+            SlashCommand::Gif => context.can_attach,
+            SlashCommand::Record => context.can_record,
+            SlashCommand::Window => context.open_conversation,
             SlashCommand::Mute => context.chat && !context.notes && !context.muted,
             SlashCommand::Unmute => context.chat && !context.notes && context.muted,
             SlashCommand::ScheduleMessage => context.chat && !context.notes,
@@ -195,6 +272,10 @@ impl SlashPopup {
     }
 }
 
+fn spoken_command(command: SlashCommand) -> String {
+    joined([command.name().to_owned(), command.description()])
+}
+
 fn row(index: usize, command: SlashCommand, selected: bool) -> Stateful<Div> {
     h_flex()
         .id(ElementId::Name(format!("slash-row-{index}").into()))
@@ -207,6 +288,7 @@ fn row(index: usize, command: SlashCommand, selected: bool) -> Stateful<Div> {
         .cursor_pointer()
         .when(selected, |row| row.bg(theme::popup_hover()))
         .hover(|row| row.bg(theme::popup_hover()))
+        .suggestion_row(spoken_command(command), index, selected)
         .child(
             div()
                 .w(px(NAME_WIDTH))
@@ -247,8 +329,11 @@ pub fn render(
     let rows = popup.commands.iter().enumerate().map(|(index, command)| {
         let on_pick = on_pick.clone();
         row(index, *command, index == popup.highlighted)
-            .on_click(move |_, window, cx| on_pick(index, window, cx))
+            .on_press(move |_, window, cx| on_pick(index, window, cx))
     });
+    let spoken = popup
+        .selected()
+        .map_or_else(|| tr(NO_RESULTS), spoken_command);
     let visible = popup.commands.len().clamp(1, VISIBLE_ROWS) as f32;
     v_flex()
         .id("slash-popup")
@@ -261,6 +346,12 @@ pub fn render(
         .rounded(px(10.))
         .flyout_surface()
         .occlude()
+        .suggestion_list(SuggestionList {
+            name: tr(HEADER),
+            count: popup.commands.len(),
+            highlighted: Some(popup.highlighted),
+            spoken,
+        })
         .child(label(tr(HEADER)))
         .when(popup.commands.is_empty(), |panel| {
             panel.child(
@@ -293,19 +384,33 @@ impl Composer {
             return SlashContext::default();
         };
         let state = self.app.read(cx);
+        let context = SlashContext {
+            can_attach: self.can_add_attachments(cx),
+            can_record: self.voice.is_none() && self.offers_voice(cx),
+            open_conversation: true,
+            ..SlashContext::default()
+        };
         let Some(chat) = state
             .sidebar
             .chats
             .iter()
             .find(|chat| chat.id == conversation_id)
         else {
-            return SlashContext::default();
+            return SlashContext {
+                can_leave: state.channel_access(conversation_id).can_leave,
+                channel_notifications: state.channel_notifications(conversation_id).is_some(),
+                ..context
+            };
         };
         SlashContext {
             chat: true,
             notes: teams_core::is_notes_chat(conversation_id),
             group: chat.kind == GROUP_KIND,
+            meeting: chat.kind == MEETING_KIND,
             muted: chat.muted,
+            can_leave: can_leave(chat, state.directory.me.as_ref()),
+            can_call: !is_echo_chat(chat),
+            ..context
         }
     }
 
@@ -329,6 +434,16 @@ impl Composer {
         }
         let commands = matching(&query, self.slash_context(cx));
         self.slash_popup = Some(SlashPopup::new(range, query, commands));
+    }
+
+    /// The list opens from an empty message only, as it does when "/" is typed.
+    pub fn show_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus(window, cx);
+        if self.editing.is_none() && self.input.read(cx).value().is_empty() {
+            self.replace_text(0..0, "/", 0, window, cx);
+            self.update_slash(cx);
+            cx.notify();
+        }
     }
 
     pub(super) fn accept_slash(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -370,7 +485,28 @@ impl Composer {
                 self.app
                     .update(cx, |state, cx| state.set_chat_muted(&chat_id, muted, cx));
             }
-            SlashCommand::LeaveChat => {
+            SlashCommand::CodeBlock => self.toggle_code_block(window, cx),
+            SlashCommand::Gif => self.gif_wanted.set(true),
+            SlashCommand::Record => self.press_voice(cx),
+            SlashCommand::Participants => cx.emit(ComposerEvent::ShowParticipants),
+            SlashCommand::Hide => self
+                .app
+                .update(cx, |state, cx| state.hide_chat(&chat_id, cx)),
+            SlashCommand::MeetNow => self
+                .app
+                .update(cx, |state, cx| state.start_chat_call(&chat_id, cx)),
+            SlashCommand::Window => {
+                let app = self.app.clone();
+                cx.defer(move |cx| pop_out_conversation(&app, &chat_id, cx));
+            }
+            SlashCommand::ChatNotifications | SlashCommand::ChannelNotifications => {
+                open_notifications(&self.app, &chat_id, window, cx)
+            }
+            SlashCommand::RemoveHistory => confirm_remove_history(&self.app, &chat_id, window, cx),
+            SlashCommand::LeaveChannel => {
+                confirm_leave_channel(self.app.clone(), &chat_id, window, cx)
+            }
+            SlashCommand::LeaveChat | SlashCommand::LeaveMeeting => {
                 let Some(chat) = self
                     .app
                     .read(cx)
@@ -420,13 +556,29 @@ impl Composer {
 
 #[cfg(test)]
 mod tests {
-    use super::{SlashContext, active_query, matching};
+    use super::{SlashCommand, SlashContext, active_query, matching};
 
     fn chat() -> SlashContext {
         SlashContext {
             chat: true,
             ..SlashContext::default()
         }
+    }
+
+    #[test]
+    fn notifications_are_offered_in_group_chats_and_channels_as_in_teams() {
+        let offered = |context| matching("notifications", context);
+        assert!(offered(chat()).is_empty());
+        let group = SlashContext {
+            group: true,
+            ..chat()
+        };
+        assert_eq!(offered(group), [SlashCommand::ChatNotifications]);
+        let channel = SlashContext {
+            channel_notifications: true,
+            ..SlashContext::default()
+        };
+        assert_eq!(offered(channel), [SlashCommand::ChannelNotifications]);
     }
 
     #[test]
@@ -471,7 +623,7 @@ mod tests {
             chat: true,
             group: true,
             muted: true,
-            notes: false,
+            ..SlashContext::default()
         };
         let names: Vec<&str> = matching("", group_muted)
             .iter()
@@ -495,5 +647,43 @@ mod tests {
             .map(|command| command.name())
             .collect();
         assert!(channel.contains(&"goto") && !channel.contains(&"leavechat"));
+    }
+
+    fn names(context: SlashContext) -> Vec<&'static str> {
+        matching("", context)
+            .iter()
+            .map(|command| command.name())
+            .collect()
+    }
+
+    #[test]
+    fn a_command_is_offered_only_where_it_does_something() {
+        let one_on_one = names(chat());
+        assert!(one_on_one.contains(&"hide") && one_on_one.contains(&"removehistory"));
+        assert!(!one_on_one.contains(&"participants") && !one_on_one.contains(&"meetnow"));
+
+        let group = names(SlashContext {
+            group: true,
+            can_call: true,
+            ..chat()
+        });
+        assert!(group.contains(&"meetnow") && group.contains(&"participants"));
+        assert!(!group.contains(&"removehistory") && !group.contains(&"leavemeeting"));
+
+        let meeting = names(SlashContext {
+            meeting: true,
+            can_leave: true,
+            ..chat()
+        });
+        assert!(meeting.contains(&"leavemeeting") && meeting.contains(&"participants"));
+        assert!(!meeting.contains(&"leavechat") && !meeting.contains(&"leavechannel"));
+
+        let channel = names(SlashContext {
+            can_leave: true,
+            open_conversation: true,
+            ..SlashContext::default()
+        });
+        assert!(channel.contains(&"leavechannel") && channel.contains(&"window"));
+        assert!(!channel.contains(&"hide") && !channel.contains(&"gif"));
     }
 }

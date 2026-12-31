@@ -207,7 +207,7 @@ impl SharePanel {
         if event.keystroke.modifiers.modified() {
             return;
         }
-        match event.keystroke.key.as_str() {
+        match reading_key(&event.keystroke.key) {
             "escape" => self.close(cx),
             // A focused button takes Enter itself.
             "enter" if self.focus.is_focused(window) => self.share(window, cx),
@@ -264,7 +264,7 @@ impl SharePanel {
             .cursor_pointer()
             .role(Role::Button)
             .aria_label(title.clone())
-            .aria_expanded(!folded)
+            .aria_expands_on_click(!folded)
             .child(icon(arrow, 14., theme::text_muted()))
             .child(
                 div()

@@ -171,6 +171,10 @@ pub struct Message {
     pub mentions: Vec<Mention>,
     #[serde(default)]
     pub replies: Vec<Message>,
+    /// A reply that was sent to the chat as well as to its thread. Graph does not say it; the
+    /// chat service does.
+    #[serde(default)]
+    pub shared_in_main: bool,
 }
 
 impl Message {
@@ -184,6 +188,18 @@ impl Message {
 pub struct ChatViewpoint {
     pub last_message_read_date_time: Option<DateTime<Utc>>,
     pub is_hidden: Option<bool>,
+    /// Graph does not send this; the chat service does.
+    #[serde(default)]
+    pub bookmark: Option<ReadBookmark>,
+}
+
+/// Teams' "Mark as unread" on a chat, or the trace of one that is gone.
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadBookmark {
+    /// `None`: the chat is not marked any more.
+    pub unread_from: Option<DateTime<Utc>>,
+    pub changed_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -194,6 +210,9 @@ pub struct Chat {
     pub chat_type: String,
     pub created_date_time: Option<DateTime<Utc>>,
     pub last_updated_date_time: Option<DateTime<Utc>>,
+    /// When any message last changed, also by an edit or a deletion; only the chat service says so.
+    #[serde(default)]
+    pub last_change_date_time: Option<DateTime<Utc>>,
     #[serde(default)]
     pub members: Vec<Member>,
     /// Agents and bots in the chat, beside the people in `members`. Graph does
@@ -213,6 +232,15 @@ pub struct Chat {
     /// Whether messages have threads here; only the chat service says so.
     #[serde(default)]
     pub threaded: Option<bool>,
+    /// Whether the chat waits for the account to accept or block it; only the chat service says so.
+    #[serde(default)]
+    pub request: Option<bool>,
+    /// The key of the store's `ChatWriting`; only the chat service says so.
+    #[serde(default)]
+    pub writing: Option<String>,
+    /// Who may write in the chat of a meeting also outside it: its organizer.
+    #[serde(default)]
+    pub writes_always: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -328,7 +356,38 @@ pub struct Tag {
 pub struct Channel {
     pub id: String,
     pub display_name: String,
+    #[serde(default, deserialize_with = "membership_type")]
     pub membership_type: Option<String>,
+}
+
+/// Graph names a shared channel `unknownFutureValue` unless a request asks for later enum values:
+/// `shared` is the only one behind that sentinel.
+fn membership_type<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    let kind = Option::<String>::deserialize(deserializer)?;
+    Ok(kind.map(|kind| match kind.as_str() {
+        "unknownFutureValue" => "shared".to_owned(),
+        _ => kind,
+    }))
+}
+
+/// A channel of another team that is shared with a team of the user.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct IncomingChannel {
+    pub id: String,
+    pub display_name: String,
+    #[serde(rename = "@odata.id")]
+    pub odata_id: Option<String>,
+}
+
+impl IncomingChannel {
+    /// The team that owns the channel: its messages and files are only found under that one.
+    pub fn host_team_id(&self) -> Option<&str> {
+        let (_, after) = self.odata_id.as_deref()?.split_once("/teams/")?;
+        after.split('/').next().filter(|id| !id.is_empty())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -342,4 +401,5 @@ pub struct Presence {
     pub user_id: String,
     pub availability: String,
     pub activity: Option<String>,
+    pub out_of_office: bool,
 }

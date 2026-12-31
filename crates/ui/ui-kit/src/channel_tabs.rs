@@ -1,9 +1,10 @@
 use std::rc::Rc;
 
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
-    menu::{DropdownMenu as _, PopupMenuItem},
+    menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -11,6 +12,7 @@ use store::ChannelTabRecord;
 use teams_core::channel_tab_link;
 
 use crate::theme;
+use crate::widgets::{icon, menu_icon};
 use app_base::ui_locale::tr;
 
 const TAB_GAP: f32 = 4.;
@@ -18,11 +20,16 @@ const TAB_PADDING: f32 = 10.;
 const TAB_TEXT_SIZE: f32 = 14.;
 const INDICATOR_HEIGHT: f32 = 3.;
 const CHAR_WIDTH: f32 = 7.5;
-const ARROW_WIDTH: f32 = 14.;
+const LINK_ICON_SIZE: f32 = 13.;
+/// The icon with the gap before it.
+const LINK_ICON_WIDTH: f32 = LINK_ICON_SIZE + 5.;
 const OVERFLOW_WIDTH: f32 = 44.;
 /// What added tabs need at least: the "+N" button they fold into.
 pub const FOLDED_TABS_WIDTH: f32 = TAB_GAP + OVERFLOW_WIDTH;
-const EXTERNAL_ARROW: &str = "\u{2197}";
+const ADD_BUTTON_SIZE: f32 = 28.;
+/// What the "+" after the tabs needs.
+pub const ADD_TAB_WIDTH: f32 = TAB_GAP + ADD_BUTTON_SIZE;
+pub const ADD_TAB_TAG: &str = "shell/islands/main/add-tab";
 pub const TITLE_TEXT_SIZE: f32 = 15.;
 pub const HEADER_TITLE_MAX_WIDTH: f32 = 240.;
 
@@ -33,15 +40,27 @@ pub enum ChannelPane {
     Posts,
     Shared,
     Recap,
+    Storyline,
 }
 
 pub type SelectPane = Rc<dyn Fn(ChannelPane, &mut App)>;
 pub type OpenTab = Rc<dyn Fn(usize, &mut Window, &mut App)>;
 
+pub type AddTab = Rc<dyn Fn(&mut Window, &mut App)>;
+pub type TabMenu = Rc<dyn Fn(PopupMenu, usize, &mut Window, &mut Context<PopupMenu>) -> PopupMenu>;
+
+/// Where people may change the tabs.
+#[derive(Clone)]
+pub struct TabChanges {
+    pub add: AddTab,
+    pub menu: TabMenu,
+}
+
 #[derive(Clone)]
 pub struct TabBarActions {
     pub select: SelectPane,
     pub open: OpenTab,
+    pub changes: Option<TabChanges>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,7 +84,7 @@ pub fn fallback_tab_link(tab: &ChannelTabRecord, channel_id: &str) -> String {
 fn label_width(label: &str, external: bool) -> f32 {
     label.chars().count() as f32 * CHAR_WIDTH
         + 2. * TAB_PADDING
-        + if external { ARROW_WIDTH } else { 0. }
+        + if external { LINK_ICON_WIDTH } else { 0. }
 }
 
 /// `built_in` are the labels of the tabs that always show.
@@ -115,7 +134,7 @@ pub fn tab_label(
         .h_full()
         .flex_none()
         .items_center()
-        .gap(px(4.))
+        .gap(px(5.))
         .px(px(TAB_PADDING))
         .cursor_pointer()
         .text_size(px(TAB_TEXT_SIZE))
@@ -129,7 +148,11 @@ pub fn tab_label(
         .on_click(move |_, window, cx| on_click(window, cx))
         .child(text.to_owned())
         .when(external, |tab| {
-            tab.child(div().text_color(theme::text_faint()).child(EXTERNAL_ARROW))
+            tab.child(icon(
+                IconName::ExternalLink,
+                LINK_ICON_SIZE,
+                theme::text_faint(),
+            ))
         })
         .when(active, |tab| tab.child(indicator()))
 }
@@ -160,7 +183,8 @@ fn overflow_button(hidden: &[(usize, String)], actions: &TabBarActions) -> impl 
             entries.iter().fold(menu, |menu, (index, name)| {
                 let (open, index) = (open.clone(), *index);
                 menu.item(
-                    PopupMenuItem::new(format!("{name} {EXTERNAL_ARROW}"))
+                    PopupMenuItem::new(name.clone())
+                        .icon(menu_icon(IconName::ExternalLink))
                         .on_click(move |_, window, cx| open(index, window, cx)),
                 )
             })
@@ -179,14 +203,21 @@ fn added_tabs(
         .take(visible)
         .map(|(index, tab)| {
             let open = actions.open.clone();
-            tab_label(
+            let label = tab_label(
                 ElementId::NamedInteger("channel-tab".into(), index as u64),
                 &tab.name,
                 false,
                 true,
                 move |window, cx| open(index, window, cx),
-            )
-            .into_any_element()
+            );
+            let Some(menu) = actions.changes.as_ref().map(|changes| changes.menu.clone()) else {
+                return label.into_any_element();
+            };
+            label
+                .debug_selector(move || added_tab_selector(index))
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                .context_menu(move |popup, window, cx| menu(popup, index, window, cx))
+                .into_any_element()
         })
         .collect();
     let hidden: Vec<(usize, String)> = tabs
@@ -198,7 +229,25 @@ fn added_tabs(
     if !hidden.is_empty() {
         shown.push(overflow_button(&hidden, actions).into_any_element());
     }
+    if let Some(changes) = &actions.changes {
+        shown.push(add_button(changes.add.clone()).into_any_element());
+    }
     shown
+}
+
+pub fn added_tab_selector(index: usize) -> String {
+    format!("shell/islands/main/added-tab-{index}")
+}
+
+fn add_button(add: AddTab) -> impl IntoElement {
+    Button::new("chat-tab-add")
+        .debug_selector(|| ADD_TAB_TAG.into())
+        .ghost()
+        .size(px(ADD_BUTTON_SIZE))
+        .icon(IconName::Plus)
+        .tooltip(tr("chat_tabs.add"))
+        .accessibility_label(tr("chat_tabs.add"))
+        .on_click(move |_, window, cx| add(window, cx))
 }
 
 /// Posts and Shared of a channel, then the tabs people added. `built_in_width` is laid over the
@@ -244,12 +293,14 @@ pub fn render_tab_bar(
         .into_any_element()
 }
 
-/// Chat, Shared and, for meeting chats with a recording, Recap, then the tabs people added.
-/// `built_in_width` is laid over the tabs that always show.
+/// Chat, Shared and, for meeting chats with a recording or 1:1 chats with Storyline, those
+/// built-in tabs, then the tabs people added. `built_in_width` is laid over the tabs that always
+/// show.
 pub fn render_chat_bar(
     tabs: &[ChannelTabRecord],
     pane: ChannelPane,
     with_recap: bool,
+    with_storyline: bool,
     available_width: f32,
     built_in_width: impl IntoElement,
     actions: &TabBarActions,
@@ -259,7 +310,11 @@ pub fn render_chat_bar(
     if with_recap {
         built_in.push(tr("conversation.tab.recap"));
     }
-    let visible = visible_tab_count(&built_in, tabs, available_width);
+    if with_storyline {
+        built_in.push(tr("conversation.tab.storyline"));
+    }
+    let add_width = actions.changes.as_ref().map_or(0., |_| ADD_TAB_WIDTH);
+    let visible = visible_tab_count(&built_in, tabs, available_width - add_width);
     let chat = tab_label(
         "chat-tab-chat".into(),
         &tr("conversation.tab.chat"),
@@ -282,6 +337,7 @@ pub fn render_chat_bar(
     )
     .debug_selector(|| CHAT_SHARED_TAB_TAG.into());
     let recap = with_recap.then(|| {
+        let select = select.clone();
         tab_label(
             "chat-tab-recap".into(),
             &tr("conversation.tab.recap"),
@@ -291,6 +347,16 @@ pub fn render_chat_bar(
         )
         .debug_selector(|| "shell/islands/main/recap-tab".into())
     });
+    let storyline = with_storyline.then(|| {
+        tab_label(
+            "chat-tab-storyline".into(),
+            &tr("conversation.tab.storyline"),
+            pane == ChannelPane::Storyline,
+            false,
+            move |_, cx| select(ChannelPane::Storyline, cx),
+        )
+        .debug_selector(|| "shell/islands/main/storyline-tab".into())
+    });
     header_tab_row()
         .child(
             header_tab_row()
@@ -299,6 +365,7 @@ pub fn render_chat_bar(
                 .child(chat)
                 .child(shared)
                 .children(recap)
+                .children(storyline)
                 .child(built_in_width),
         )
         .children(added_tabs(tabs, visible, actions))

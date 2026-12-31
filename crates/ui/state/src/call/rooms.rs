@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use calling::nearby_rooms::NearbyRoom;
 use chatsvc::PersonSchedule;
 use chrono::{DateTime, Duration, Utc};
 use futures_util::future::join_all;
@@ -126,6 +127,24 @@ pub fn filter_prejoin_rooms(
     matched.into_iter().cloned().collect()
 }
 
+/// Two rooms of the demo organization that are heard close by.
+pub fn demo_nearby_rooms() -> Vec<(NearbyRoom, MeetingRoom)> {
+    (crate::demo::meeting_rooms().into_iter())
+        .skip(1)
+        .step_by(2)
+        .take(2)
+        .map(|room| {
+            let heard = NearbyRoom {
+                user_id: format!("demo-nearby-{}", room.name.to_lowercase()),
+                code: Some(1),
+                signal: -60,
+                beside: false,
+            };
+            (heard, room)
+        })
+        .collect()
+}
+
 impl AppState {
     pub fn meeting_rooms(&self) -> oneshot::Receiver<Result<Vec<MeetingRoom>, String>> {
         let (sender, receiver) = oneshot::channel();
@@ -172,20 +191,32 @@ impl AppState {
             return receiver;
         };
         let address = trimmed.to_owned();
+        let log = self.diagnostics.clone();
         runtime::spawn(async move {
             let resolved = match launcher.room_user_id(&address).await {
                 Ok(Some(id)) => Some(id),
                 Ok(None) => {
-                    crate::diagnostics::record("rooms: user id not found in directory");
+                    log.record("rooms: user id not found in directory");
                     None
                 }
                 Err(_) => {
-                    crate::diagnostics::record("rooms: user id lookup failed");
+                    log.record("rooms: user id lookup failed");
                     None
                 }
             };
             let _ = sender.send(resolved);
         });
+        receiver
+    }
+
+    /// The room of a device that was heard close by. None for a room of another organization.
+    pub fn room_of(&self, user_id: String) -> oneshot::Receiver<Option<MeetingRoom>> {
+        let (sender, receiver) = oneshot::channel();
+        if let Some(launcher) = self.call_launcher.clone().filter(|_| !self.mode.demo) {
+            runtime::spawn(async move {
+                let _ = sender.send(launcher.room_of(&user_id).await);
+            });
+        }
         receiver
     }
 
@@ -211,6 +242,7 @@ impl AppState {
         };
         // A meeting can be shorter than one slot of the answer. `statuses` looks at the real end.
         let asked_end = end.max(start + Duration::minutes(SHORTEST_WINDOW_MINUTES));
+        let log = self.diagnostics.clone();
         runtime::spawn(async move {
             let answers = join_all(
                 addresses
@@ -222,7 +254,7 @@ impl AppState {
             for answer in answers {
                 match answer {
                     Ok(schedules) => all.extend(statuses(&schedules, start, end)),
-                    Err(_) => crate::diagnostics::record("rooms: availability request failed"),
+                    Err(_) => log.record("rooms: availability request failed"),
                 }
             }
             let _ = sender.send(all);

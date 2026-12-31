@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use chatsvc::{CalendarEvent, ResponseType};
 use chrono::{DateTime, Duration, FixedOffset, Utc};
@@ -9,6 +10,9 @@ use super::outlook_reminders::{OutlookReminders, ReminderWrite, WATCH_BEFORE_LEA
 use crate::app_state::{AppEvent, AppState};
 use crate::backend::LiveState;
 use crate::data::FolderKind;
+
+/// Counts across the accounts: one card belongs to one reminder.
+static NEXT_TOAST_ID: AtomicU64 = AtomicU64::new(1);
 
 pub const LEAD_MINUTES: i64 = 5;
 pub const GRACE_MINUTES: i64 = 5;
@@ -168,7 +172,6 @@ pub struct MeetingToasts {
     snoozed: HashSet<String>,
     dismissed: HashMap<String, ReminderPhase>,
     chimed: HashSet<String>,
-    next_id: u64,
     next_check: Option<DateTime<Utc>>,
     last_live_poll: Option<DateTime<Utc>>,
     discovery_due: HashMap<String, DateTime<Utc>>,
@@ -335,9 +338,8 @@ impl MeetingToasts {
                 self.chimed.insert(key.clone());
                 chime = true;
             }
-            self.next_id += 1;
             self.entries.push(MeetingToast {
-                id: self.next_id,
+                id: NEXT_TOAST_ID.fetch_add(1, Ordering::Relaxed),
                 event_key: key,
                 event_id: event.object_id.clone(),
                 phase,
@@ -498,11 +500,11 @@ impl AppState {
             return None;
         }
         if let Some(call) = &self.call {
-            if call.model.kind != super::CallKind::Meeting
-                || !call.model.is_live()
-                || call.model.lobby
-            {
+            if !call.model.is_live() || call.model.lobby {
                 return None;
+            }
+            if call.model.kind != super::CallKind::Meeting {
+                return Some((None, call.model.title.clone()));
             }
             let target = call.meeting_target.as_ref()?;
             let meeting = self.running_meeting(&target.thread_id).filter(|meeting| {
@@ -708,6 +710,7 @@ mod tests {
         let store = store::Store::open_in_memory().unwrap();
         let mut state = AppState::new(store.into(), Default::default());
         state.sidebar.teams.push(store::SidebarTeam {
+            access: Default::default(),
             team: store::TeamRecord {
                 id: "team".into(),
                 name: "Design".into(),

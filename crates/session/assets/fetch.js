@@ -4,6 +4,7 @@
   const covers = (value, name) => value === name || value === name + '.all';
   const entries = [];
   const sealed = [];
+  const locals = [];
   let activeHome = null;
   let opened = 0;
   // Teams web asks the active account to sign in again ("We need you to sign in again").
@@ -33,6 +34,7 @@
   const take = (key, entry) => {
     if (key.endsWith('active-account-filters') && entry.homeAccountId) activeHome = entry.homeAccountId;
     if (typeof entry.secret === 'string') entries.push(entry);
+    if (entry.localAccountId && entry.homeAccountId) locals.push(entry);
   };
   for (let index = 0; index < localStorage.length; index++) {
     const key = localStorage.key(index);
@@ -51,7 +53,9 @@
       opened++;
     }
   }
-  const isExpected = (home) => home.split('.')[0].toLowerCase() === expectedUser.toLowerCase();
+  // In a tenant the account is a guest in it has another id, the localAccountId.
+  const isExpected = (home) => home.split('.')[0].toLowerCase() === expectedUser.toLowerCase()
+    || locals.some((entry) => entry.homeAccountId === home && entry.localAccountId.toLowerCase() === expectedUser.toLowerCase());
   const ownAccount = (entry) => activeHome
     ? entry.homeAccountId === activeHome
     : !expectedUser || isExpected(entry.homeAccountId || '');
@@ -126,8 +130,10 @@
         form.set('brk_redirect_uri', nestedApp.brokerRedirectUri);
       }
       try {
+        // Defender for Cloud Apps changes the implicit type of a URLSearchParams body to text/plain.
+        // Entra then answers 400 without a CORS header, so we set the form type explicitly.
         const response = await fetch(`https://login.microsoftonline.com/${tenant || homeTenant(refreshToken) || 'organizations'}/oauth2/v2.0/token`,
-          {method: 'POST', body: form});
+          {method: 'POST', body: form.toString(), headers: {'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8'}});
         const answer = await response.json();
         if (!response.ok) { if (!refused()) refreshError = [answer.error || `HTTP ${response.status}`, (answer.error_description || '').split(/\r?\n/)[0]].filter(Boolean).join(': '); continue; }
         const scopes = (answer.scope || '').split(' ');

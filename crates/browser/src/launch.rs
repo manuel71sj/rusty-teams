@@ -117,7 +117,7 @@ pub fn own_port_with_fallbacks(
 }
 
 /// Below the range Linux and macOS take the ports of outgoing connections from, so the port is
-/// still free when the browser restarts hours later.
+/// still free when the browser starts.
 const PRIVATE_PORTS: std::ops::Range<u16> = 10_000..32_768;
 const PRIVATE_PORT_TRIES: usize = 32;
 
@@ -135,7 +135,7 @@ pub fn firefox_port(config: &Config) -> Option<u16> {
         .or_else(random_free_port)
 }
 
-fn random_free_port() -> Option<u16> {
+pub(crate) fn random_free_port() -> Option<u16> {
     let span = u64::from(PRIVATE_PORTS.end - PRIVATE_PORTS.start);
     (0..PRIVATE_PORT_TRIES)
         .map(|_| PRIVATE_PORTS.start + (crate::browser::random_u64() % span) as u16)
@@ -563,22 +563,13 @@ pub(crate) static FIRST_CHROME_START: std::sync::Once = std::sync::Once::new();
 
 #[cfg(target_os = "macos")]
 fn start_chrome_first(executable: &Path, headless: bool) {
-    use std::os::unix::ffi::OsStrExt;
-
     let enabled = std::env::var("TEAMS_CHROME_FIRST").as_deref() == Ok("1");
     FIRST_CHROME_START.call_once(|| {
         let Some(bundle) = chrome_bundle(executable, headless, enabled) else {
             return;
         };
-        let Ok(processes) = Command::new("/bin/ps").args(["-x", "-o", "comm="]).output() else {
-            return;
-        };
-        if !processes.status.success()
-            || processes
-                .stdout
-                .split(|&b| b == b'\n')
-                .any(|line| line == executable.as_os_str().as_bytes())
-        {
+        let running = any_own_process(|process| process.exe() == Some(executable));
+        if running != Some(false) {
             return;
         }
         // Open the bundle in the background, without Teams URLs, profile or debug port.
@@ -618,33 +609,35 @@ fn firefox_bundle(executable: &Path) -> Option<&Path> {
 }
 
 #[cfg(any(test, target_os = "macos"))]
-fn ps_lists_executable(listing: &[u8], executable: &Path) -> bool {
-    let wanted = executable.as_os_str().as_encoded_bytes();
-    let base = executable.file_name().map(|name| name.as_encoded_bytes());
-    listing.split(|&byte| byte == b'\n').any(|line| {
-        let line = trim_ascii(line);
-        if line == wanted || base.is_some_and(|name| line == name) {
+fn process_matches_executable(
+    exe: Option<&Path>,
+    name: &std::ffi::OsStr,
+    executable: &Path,
+) -> bool {
+    let matches_name = |candidate: &std::ffi::OsStr, base: &std::ffi::OsStr| {
+        if candidate == base {
             return true;
         }
-        // Firefox used to exec Contents/MacOS/firefox-bin; `ps` may still list that name.
-        base.is_some_and(|name| {
-            line.len() == name.len() + 4 && line.starts_with(name) && line.ends_with(b"-bin")
-        })
-    })
-}
-
-#[cfg(any(test, target_os = "macos"))]
-fn trim_ascii(bytes: &[u8]) -> &[u8] {
-    let start = bytes
-        .iter()
-        .position(|byte| !byte.is_ascii_whitespace())
-        .unwrap_or(bytes.len());
-    let end = bytes
-        .iter()
-        .rposition(|byte| !byte.is_ascii_whitespace())
-        .map(|index| index + 1)
-        .unwrap_or(start);
-    &bytes[start..end]
+        // Firefox used to exec Contents/MacOS/firefox-bin; the process name may still be that.
+        let base_bytes = base.as_encoded_bytes();
+        let bytes = candidate.as_encoded_bytes();
+        bytes.len() == base_bytes.len() + 4
+            && bytes.starts_with(base_bytes)
+            && bytes.ends_with(b"-bin")
+    };
+    let Some(base) = executable.file_name() else {
+        return exe == Some(executable);
+    };
+    match exe {
+        Some(path) => {
+            path == executable
+                || (path.parent() == executable.parent()
+                    && path
+                        .file_name()
+                        .is_some_and(|file_name| matches_name(file_name, base)))
+        }
+        None => matches_name(name, base),
+    }
 }
 
 // A reused session counts as a start too. Never reopen the personal browser when the
@@ -689,10 +682,30 @@ fn start_firefox_first(executable: &Path) {
 
 #[cfg(target_os = "macos")]
 fn firefox_already_running(executable: &Path) -> bool {
-    let Ok(processes) = Command::new("/bin/ps").args(["-x", "-o", "comm="]).output() else {
-        return false;
-    };
-    processes.status.success() && ps_lists_executable(&processes.stdout, executable)
+    any_own_process(|process| process_matches_executable(process.exe(), process.name(), executable))
+        == Some(true)
+}
+
+/// Whether one of this user's processes matches. The browser of another user who is signed in on
+/// the same Mac does not count. `None` when the processes cannot be read.
+#[cfg(target_os = "macos")]
+fn any_own_process(matches: impl Fn(&sysinfo::Process) -> bool) -> Option<bool> {
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        ProcessRefreshKind::new().with_exe(UpdateKind::OnlyIfNotSet),
+    );
+    let me = system
+        .process(sysinfo::get_current_pid().ok()?)?
+        .effective_user_id()?;
+    Some(
+        system
+            .processes()
+            .values()
+            .any(|process| process.effective_user_id() == Some(me) && matches(process)),
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -719,13 +732,19 @@ impl Launcher for SystemLauncher {
                 #[cfg(target_os = "macos")]
                 start_chrome_first(&executable, request.headless);
                 // On WSL the profile is a Windows path.
-                if self.config.platform != Platform::Wsl
-                    && let Err(error) = crate::chromium_exceptions::allow_sign_in_frames(
-                        Path::new(&self.config.profile),
+                if self.config.platform != Platform::Wsl {
+                    let profile = Path::new(&self.config.profile);
+                    if let Err(error) = crate::chromium_exceptions::allow_sign_in_frames(
+                        profile,
                         &request.start_urls,
-                    )
-                {
-                    log::warn!("could not allow the sign-in cookies on the Teams page: {error}");
+                    ) {
+                        log::warn!(
+                            "could not allow the sign-in cookies on the Teams page: {error}"
+                        );
+                    }
+                    if let Err(error) = crate::saved_tabs::forget(profile) {
+                        log::warn!("could not forget the tabs of the last run: {error}");
+                    }
                 }
                 let agent = if custom_ua.is_some() || !request.headless {
                     String::new()
@@ -736,7 +755,7 @@ impl Launcher for SystemLauncher {
                     )
                 };
                 let mut arguments = chrome_arguments(&ArgumentSpec {
-                    port: self.config.port,
+                    port: self.config.port(),
                     pipe,
                     profile: &self.config.profile,
                     headless: request.headless,
@@ -763,7 +782,7 @@ impl Launcher for SystemLauncher {
                     log::warn!("could not add the Teams tracking protection exception: {error}");
                 }
                 firefox_arguments(&ArgumentSpec {
-                    port: self.config.port,
+                    port: self.config.port(),
                     pipe: false,
                     profile: &self.config.profile,
                     headless: request.headless,
@@ -1065,12 +1084,45 @@ mod tests {
     #[test]
     fn firefox_first_sees_an_already_running_personal_browser() {
         let firefox = Path::new("/Applications/Firefox.app/Contents/MacOS/firefox");
-        let listing = b"/sbin/launchd\n/Applications/Firefox.app/Contents/MacOS/firefox\n";
-        assert!(ps_lists_executable(listing, firefox));
-        assert!(ps_lists_executable(b"  firefox  \n", firefox));
-        assert!(ps_lists_executable(b"firefox-bin\n", firefox));
-        assert!(!ps_lists_executable(b"firefox-bin-helper\n", firefox));
-        assert!(!ps_lists_executable(b"", firefox));
+        assert!(process_matches_executable(
+            Some(firefox),
+            std::ffi::OsStr::new("firefox"),
+            firefox,
+        ));
+        assert!(process_matches_executable(
+            Some(Path::new(
+                "/Applications/Firefox.app/Contents/MacOS/firefox-bin"
+            )),
+            std::ffi::OsStr::new("firefox-bin"),
+            firefox,
+        ));
+        assert!(!process_matches_executable(
+            Some(Path::new(
+                "/Applications/Firefox Developer Edition.app/Contents/MacOS/firefox"
+            )),
+            std::ffi::OsStr::new("firefox"),
+            firefox,
+        ));
+        assert!(process_matches_executable(
+            None,
+            std::ffi::OsStr::new("firefox"),
+            firefox,
+        ));
+        assert!(process_matches_executable(
+            None,
+            std::ffi::OsStr::new("firefox-bin"),
+            firefox,
+        ));
+        assert!(!process_matches_executable(
+            None,
+            std::ffi::OsStr::new("firefox-bin-helper"),
+            firefox,
+        ));
+        assert!(!process_matches_executable(
+            None,
+            std::ffi::OsStr::new(""),
+            firefox,
+        ));
     }
 
     struct Owners(Vec<(u16, bool)>);
@@ -1197,7 +1249,7 @@ mod tests {
         let browser = crate::Browser::with_apps(config.clone(), &[]);
         browser.ensure_running().await.unwrap();
         assert!(matches!(
-            crate::bidi::Bidi::new(port).connect().await,
+            crate::bidi::Bidi::new(port.into()).connect().await,
             Err(BrowserError::SessionTaken(_))
         ));
         drop(browser);

@@ -256,6 +256,22 @@ fn graph_tag_id(tenant_id: &str, team_id: &str, tag_id: &str) -> String {
 }
 
 impl<R: Remote> SyncEngine<R> {
+    /// The organization the chat service lookups found for a user, when it is known.
+    pub fn known_organization(&self, user_id: &str) -> Option<String> {
+        self.remote
+            .native_cache()?
+            .known_profile(user_id)?
+            .tenant_name
+    }
+
+    /// Who is on the chat's roster of the chat service, see [`crate::native::NativeCache`].
+    pub(crate) fn service_roster(&self, conversation_id: &str) -> Vec<String> {
+        self.remote
+            .native_cache()
+            .map(|cache| cache.roster_user_ids(conversation_id))
+            .unwrap_or_default()
+    }
+
     /// Directory search, answers are cached in memory for five minutes per query.
     pub async fn search_people(&self, query: &str) -> Result<Vec<User>> {
         let key = query.trim().to_lowercase();
@@ -276,6 +292,15 @@ impl<R: Remote> SyncEngine<R> {
         .as_deref()
         .cloned()
         .unwrap_or_default())
+    }
+
+    /// After a change here: the `@` picker reads the tags of the team again.
+    pub(crate) fn forget_team_tags(&self, team_id: &str) {
+        let teams = &self.mention_cache.teams;
+        teams
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(team_id);
     }
 
     async fn load_team_tags(&self, team_id: &str) -> Result<Vec<Tag>> {
@@ -376,7 +401,7 @@ impl<R: Remote> SyncEngine<R> {
                 .await;
         }
         let apps = self.mentionable_apps(conversation_id).await;
-        let everyone = self.everyone_entry(conversation_id)?;
+        let everyone = everyone_entry(&self.store, conversation_id)?;
         let mut local_seen: HashSet<String> = HashSet::from([my_user_id.clone()]);
         let mut local_member_names: HashMap<String, String> = HashMap::new();
         let mut bot_member_ids: HashSet<String> = HashSet::new();
@@ -427,16 +452,18 @@ impl<R: Remote> SyncEngine<R> {
             && let Ok(users) = self.search_people(&query).await
         {
             // A list without me is only the people added since, not the whole chat.
-            let members_known = !crate::native::roster_is_outdated(conversation_id)
+            let members_known = !self
+                .remote
+                .native_cache()
+                .is_some_and(|cache| cache.roster_is_outdated(conversation_id))
                 && self.store.chat(conversation_id)?.is_some_and(|chat| {
                     chat.members
                         .iter()
                         .any(|member| member.user_id.as_deref() == Some(my_user_id.as_str()))
                 });
             // A member without a known name is on the roster only.
-            let roster: HashSet<String> = crate::native::roster_user_ids(conversation_id)
-                .into_iter()
-                .collect();
+            let roster: HashSet<String> =
+                self.service_roster(conversation_id).into_iter().collect();
             let is_member = |user_id: &str| {
                 local_member_names.contains_key(user_id)
                     || (members_known && roster.contains(user_id))
@@ -484,11 +511,11 @@ impl<R: Remote> SyncEngine<R> {
     /// Warm the same in-flight lookups used by the picker without ranking
     /// suggestions or scanning messages until the user actually types @.
     pub async fn prefetch_channel_mentions(&self, channel: &str) {
-        if let Ok(Some(record)) = self.store.channel(channel) {
+        if let Ok(Conversation::Channel { team_id }) = self.resolve_stored(channel) {
             let _ = tokio::join!(
-                self.team_tags(&record.team_id),
-                self.cached_channel_roster(&record.team_id, channel),
-                self.team_bots(&record.team_id)
+                self.team_tags(&team_id),
+                self.cached_channel_roster(&team_id, channel),
+                self.team_bots(&team_id)
             );
         }
     }
@@ -510,6 +537,26 @@ impl<R: Remote> SyncEngine<R> {
             .as_deref()
             .cloned()
             .unwrap_or_default()
+    }
+
+    /// The people of a channel as (user id, name), without its bots.
+    pub async fn channel_people(&self, channel: &str) -> Result<Vec<(String, String)>> {
+        let Conversation::Channel { team_id } = self.resolve_stored(channel)? else {
+            return Err(Error::Unsupported("the people of a chat"));
+        };
+        let roster = self.cached_channel_roster(&team_id, channel).await;
+        let Some(Roster::Members(people)) = roster.as_deref() else {
+            return Err(Error::Unsupported("the people of this channel"));
+        };
+        Ok(people
+            .iter()
+            .filter_map(|candidate| match candidate {
+                MentionCandidate::Person(person) => {
+                    Some((person.user_id.clone(), person.display_name.clone()))
+                }
+                _ => None,
+            })
+            .collect())
     }
 
     async fn cached_channel_roster(&self, team: &str, channel: &str) -> Option<Arc<Roster>> {
@@ -856,19 +903,22 @@ impl<R: Remote> SyncEngine<R> {
         mentions: &[MentionInput],
     ) -> Result<Vec<MentionInput>> {
         let mut mentions = mentions.to_vec();
-        let Some(channel) = self.store.channel(conversation_id)? else {
+        if self.store.channel(conversation_id)?.is_none() {
+            return Ok(mentions);
+        }
+        let Conversation::Channel { team_id: owner } = self.resolve_stored(conversation_id)? else {
             return Ok(mentions);
         };
         for mention in &mut mentions {
             match &mut mention.target {
                 MentionTarget::Team { team_id } if team_id.starts_with("19:") => {
-                    *team_id = channel.team_id.clone();
+                    *team_id = owner.clone();
                 }
                 MentionTarget::Tag { tag_id }
                     if crate::teams_quote::chatsvc_tag_id(tag_id).is_none() =>
                 {
                     let tenant = self.my_tenant_id().await?;
-                    *tag_id = graph_tag_id(&tenant, &channel.team_id, tag_id);
+                    *tag_id = graph_tag_id(&tenant, &owner, tag_id);
                 }
                 _ => {}
             }
@@ -889,16 +939,10 @@ impl<R: Remote> SyncEngine<R> {
                 .chain(&chat.bots)
                 .filter_map(|record| Some(member(record.user_id.as_deref()?, &record.display_name)))
                 .collect();
-            let unnamed = |person: &PersonCandidate| {
-                let name = person.display_name.trim();
-                name.is_empty() || name == graph::UNKNOWN_USER_NAME
-            };
+            let unnamed = |person: &PersonCandidate| is_unnamed(&person.display_name);
             // The chat list leaves out a member the directory has no profile for, such as a
             // person of another organization. The roster has them, their messages have the name.
-            let unlisted = unlisted_ids(
-                crate::native::roster_user_ids(conversation_id),
-                &chat.members,
-            );
+            let unlisted = unlisted_ids(self.service_roster(conversation_id), &chat.members);
             let nameless = people.iter().filter(|person| unnamed(person));
             let wanted: Vec<String> = nameless
                 .map(|person| person.user_id.clone())
@@ -930,19 +974,6 @@ impl<R: Remote> SyncEngine<R> {
                 ))
             })
             .collect())
-    }
-
-    /// Teams offers Everyone in group and meeting chats whatever is typed.
-    fn everyone_entry(&self, conversation_id: &str) -> Result<Option<MentionCandidate>> {
-        Ok(self
-            .store
-            .chat(conversation_id)?
-            .filter(|chat| {
-                [GROUP_CHAT_KIND, MEETING_CHAT_KIND]
-                    .iter()
-                    .any(|kind| chat.kind.eq_ignore_ascii_case(kind))
-            })
-            .map(|chat| MentionCandidate::Everyone { chat_id: chat.id }))
     }
 
     fn scope_entries(
@@ -1036,7 +1067,7 @@ fn bot_candidate(app: &ChatApp) -> Option<MentionCandidate> {
         app_id: app.app_id.clone(),
         name: app.name.clone(),
         description: app.short_description.clone(),
-        icon_url: app.small_image_url.clone(),
+        icon_url: app.icon_url.clone(),
     })
 }
 
@@ -1073,12 +1104,41 @@ fn directory_person(user: User) -> PersonCandidate {
 /// The directory matched it on a field we do not hold, like the alias "bto"; Teams lists it too.
 const DIRECTORY_MATCH_TIER: u8 = 5;
 
-fn normalized(query: &str) -> String {
+/// Teams offers Everyone up to these sizes: `maxAtMentionEveryoneGroupChatRosterSize` and
+/// `maxAtMentionEveryoneMeetingChatRosterSize`.
+const MAX_EVERYONE_IN_GROUP: usize = 250;
+const MAX_EVERYONE_IN_MEETING: usize = 1000;
+
+/// Teams offers Everyone in group and meeting chats whatever is typed.
+pub(crate) fn everyone_entry(
+    store: &store::Store,
+    conversation_id: &str,
+) -> Result<Option<MentionCandidate>> {
+    Ok(store
+        .chat(conversation_id)?
+        .filter(|chat| {
+            [
+                (GROUP_CHAT_KIND, MAX_EVERYONE_IN_GROUP),
+                (MEETING_CHAT_KIND, MAX_EVERYONE_IN_MEETING),
+            ]
+            .iter()
+            .any(|(kind, limit)| {
+                chat.kind.eq_ignore_ascii_case(kind) && chat.members.len() <= *limit
+            })
+        })
+        .map(|chat| MentionCandidate::Everyone { chat_id: chat.id }))
+}
+
+pub(crate) fn is_unnamed(display_name: &str) -> bool {
+    matches!(display_name.trim(), "" | "?" | store::UNKNOWN_USER_NAME)
+}
+
+pub(crate) fn normalized(query: &str) -> String {
     query.trim().trim_start_matches('@').trim().to_lowercase()
 }
 
 /// Keeps matches only. Best match first, the incoming order breaks ties.
-fn ranked(
+pub(crate) fn ranked(
     candidates: impl Iterator<Item = MentionCandidate>,
     query: &str,
 ) -> Vec<MentionCandidate> {

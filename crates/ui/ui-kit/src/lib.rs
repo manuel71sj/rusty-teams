@@ -22,7 +22,9 @@ pub mod settings_file;
 pub mod settings_rows;
 pub mod settings_search;
 pub mod spinner;
+pub mod spoken;
 pub mod submitted_text;
+pub mod suggestions;
 pub mod system_font;
 pub mod theme;
 pub mod widgets;
@@ -31,6 +33,8 @@ pub mod zoom;
 
 #[cfg(test)]
 mod bottom_list;
+#[cfg(test)]
+mod mirror_tests;
 #[cfg(test)]
 mod scrollable_layout;
 #[cfg(test)]

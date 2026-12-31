@@ -1,6 +1,7 @@
 //! The full view's actions for an invited person, in the order of Outlook's meeting toolbar.
 
 use app_base::print_page::PrintRow;
+use app_ui_kit::spoken::read_text;
 use chatsvc::{
     CalendarEvent, CalendarSource, EventAttendee, EventChange, EventReminder, Reply, ResponseType,
     ShowAs,
@@ -9,8 +10,10 @@ use chrono::{Duration, Local, NaiveTime, Utc};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogFooter;
+use gpui_kit::component::input::{Textarea, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::{Disableable as _, Icon, WindowExt as _, h_flex};
+use gpui_kit::component::{Disableable as _, Icon, WindowExt as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::{EventPeek, reminder_label};
@@ -33,30 +36,93 @@ const REMINDER_MINUTES: [u32; 11] = [0, 5, 10, 15, 30, 60, 120, 720, 1440, 2880,
 const WEEK_MINUTES: u32 = 10080;
 pub(crate) const SWATCH_SIZE: f32 = 10.;
 const DIVIDER_HEIGHT: f32 = 20.;
+pub(crate) const DELETE_SERIES_ID: &str = "calendar-delete-series";
 pub(crate) const PRINT_TAG: &str = "calendar-peek/print";
 
+/// Teams deletes an appointment and cancels a meeting.
+pub(crate) fn cancels_meeting(event: &CalendarEvent) -> bool {
+    event.response == ResponseType::Organizer && !event.cancelled && event.is_meeting()
+}
+
+/// Asks before the event goes. A meeting takes a note to everybody invited, and an event of a
+/// series can take the whole series along; both only in the Teams calendar.
 pub(crate) fn confirm_delete(
     calendar: Entity<CalendarState>,
-    key: String,
-    title: String,
+    event: &CalendarEvent,
     window: &mut Window,
     cx: &mut App,
 ) {
+    let outlook = event.source == CalendarSource::Outlook;
+    let cancels = outlook && cancels_meeting(event);
+    let has_series = outlook && event.series_master_id.is_some();
+    let key = event.object_id.clone();
+    let title = if cancels {
+        tr("calendar.actions.cancel_meeting_title")
+    } else {
+        let subject = match event.subject.trim() {
+            "" => tr("calendar.peek.no_title"),
+            subject => subject.to_owned(),
+        };
+        tr_with("calendar.actions.delete_title", &[("title", &subject)])
+    };
+    let note = cancels.then(|| {
+        cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(3, 6)
+                .placeholder(tr("calendar.actions.cancel_note"))
+        })
+    });
+    let one = match (cancels, has_series) {
+        (true, true) => "calendar.actions.cancel_occurrence",
+        (true, false) => "calendar.actions.cancel_meeting",
+        (false, true) => "calendar.actions.delete_occurrence",
+        (false, false) => "common.delete",
+    };
+    let all = if cancels {
+        "calendar.actions.cancel_series"
+    } else {
+        "calendar.actions.delete_series"
+    };
     window.open_alert_dialog(cx, move |alert, _, _| {
-        let (calendar, key) = (calendar.clone(), key.clone());
-        let cancel = Button::new("calendar-delete-cancel")
+        let button = |id: &'static str, label: &str, series: bool| {
+            let (calendar, key, note) = (calendar.clone(), key.clone(), note.clone());
+            Button::new(id)
+                .label(tr(label))
+                .on_click(move |_, window, cx| {
+                    let note = note
+                        .as_ref()
+                        .map(|note| note.read(cx).value().trim().to_owned());
+                    calendar.update(cx, |state, cx| {
+                        state.delete_calendar_event(&key, series, note, cx)
+                    });
+                    window.close_dialog(cx);
+                })
+        };
+        let back = Button::new("calendar-delete-cancel")
             .label(tr("common.cancel"))
             .on_click(|_, window, cx| window.close_dialog(cx));
-        let delete = Button::new("calendar-delete-confirm")
-            .label(tr("common.delete"))
-            .primary()
-            .on_click(move |_, window, cx| {
-                calendar.update(cx, |state, cx| state.delete_calendar_event(&key, cx));
-                window.close_dialog(cx);
-            });
         alert
             .title(title.clone())
-            .footer(DialogFooter::new().child(cancel).child(delete))
+            .when_some(note.clone(), |alert, note| {
+                let body = tr("calendar.actions.cancel_meeting_body");
+                alert.accessibility_description(body.clone()).child(
+                    v_flex()
+                        .gap_3()
+                        .child(read_text("cancel-meeting-text", body))
+                        .child(Textarea::new(&note)),
+                )
+            })
+            .footer(
+                DialogFooter::new()
+                    .child(back)
+                    .when(has_series, |footer| {
+                        footer.child(
+                            button(DELETE_SERIES_ID, all, true)
+                                .debug_selector(|| DELETE_SERIES_ID.into()),
+                        )
+                    })
+                    .child(button("calendar-delete-confirm", one, false).primary()),
+            )
             .on_ok(|_, _, _| false)
     });
 }
@@ -128,7 +194,7 @@ fn printed_rows(event: &CalendarEvent, organizer: &str) -> Vec<PrintRow> {
     rows
 }
 
-pub(crate) fn duplicate_copy(event: &CalendarEvent, me: Option<&str>) -> Option<MeetingCopy> {
+pub(crate) fn duplicate_copy(event: &CalendarEvent, me: Option<&str>) -> MeetingCopy {
     let all_day = is_effective_all_day(event, Local);
     let (start, end) = if all_day {
         let (first, after_last) = all_day_dates(event, Local);
@@ -143,10 +209,7 @@ pub(crate) fn duplicate_copy(event: &CalendarEvent, me: Option<&str>) -> Option<
             event.end.with_timezone(&Local).naive_local(),
         )
     };
-    if start.date() != end.date() {
-        return None;
-    }
-    Some(MeetingCopy {
+    MeetingCopy {
         title: event.subject.clone(),
         people: copied_people(&event.attendees, true, me),
         optional_people: copied_people(&event.attendees, false, me),
@@ -159,7 +222,7 @@ pub(crate) fn duplicate_copy(event: &CalendarEvent, me: Option<&str>) -> Option<
             .as_deref()
             .map(chatsvc::reusable_event_text)
             .unwrap_or_default(),
-    })
+    }
 }
 
 pub(crate) fn category_choices(
@@ -262,26 +325,24 @@ impl EventPeek {
         Button::new("calendar-peek-delete")
             .ghost()
             .icon(IconName::Trash)
-            .tooltip(tr("common.delete"))
+            .tooltip(tr(if cancels_meeting(&self.event) {
+                "calendar.actions.cancel_meeting"
+            } else {
+                "common.delete"
+            }))
             .on_click(cx.listener(|this, _, window, cx| {
-                let (calendar, key) = (this.calendar.clone(), this.event.object_id.clone());
-                let title = tr_with(
-                    "calendar.actions.delete_title",
-                    &[("title", &this.subject_label())],
-                );
+                let (calendar, event) = (this.calendar.clone(), this.event.clone());
                 this.close(cx);
-                confirm_delete(calendar, key, title, window, cx);
+                confirm_delete(calendar, &event, window, cx);
             }))
             .into_any_element()
     }
 
-    /// The form has only one day, so longer events have no Duplicate.
     fn duplicate_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let event = &self.event;
         if self.state.read(cx).mode.read_only || event.source.is_read_only() {
             return None;
         }
-        duplicate_copy(event, None)?;
         Some(
             Button::new("calendar-peek-duplicate")
                 .ghost()
@@ -291,9 +352,7 @@ impl EventPeek {
                     let state = this.state.clone();
                     let me = state.read(cx).directory.me.as_ref();
                     let me = me.map(|me| me.display_name.as_str());
-                    let Some(copy) = duplicate_copy(&this.event, me) else {
-                        return;
-                    };
+                    let copy = duplicate_copy(&this.event, me);
                     this.close(cx);
                     open_meeting_copy(state, copy, window, cx);
                 }))
@@ -461,14 +520,9 @@ impl EventPeek {
             .into_any_element()
     }
 
-    fn change_item(
-        peek: &Entity<Self>,
-        item: PopupMenuItem,
-        chosen: bool,
-        change: EventChange,
-    ) -> PopupMenuItem {
+    fn change_item(peek: &Entity<Self>, item: PopupMenuItem, change: EventChange) -> PopupMenuItem {
         let peek = peek.clone();
-        item.checked(chosen).on_click(move |_, _, cx| {
+        item.on_click(move |_, _, cx| {
             peek.update(cx, |peek, cx| peek.change(change.clone(), cx));
         })
     }
@@ -485,8 +539,7 @@ impl EventPeek {
                 ShowAs::ALL.into_iter().fold(menu, |menu, show_as| {
                     menu.item(Self::change_item(
                         &peek,
-                        PopupMenuItem::new(show_as_label(show_as)),
-                        show_as == current,
+                        PopupMenuItem::new(show_as_label(show_as)).checked(show_as == current),
                         EventChange::ShowAs(show_as),
                     ))
                 })
@@ -513,8 +566,7 @@ impl EventPeek {
                     };
                     menu.item(Self::change_item(
                         &peek,
-                        PopupMenuItem::new(label),
-                        Some(*reminder) == current,
+                        PopupMenuItem::new(label).checked(Some(*reminder) == current),
                         EventChange::Reminder(*reminder),
                     ))
                 })
@@ -552,11 +604,12 @@ impl EventPeek {
                                         .bg(color.unwrap_or_else(theme::text_muted)),
                                 )
                                 .child(label.clone())
-                        });
+                        })
+                        .aria_label(name.clone())
+                        .checked(current.contains(name));
                         menu.item(Self::change_item(
                             &peek,
                             item,
-                            current.contains(name),
                             EventChange::Categories(toggled_category(&current, name)),
                         ))
                     });
@@ -566,7 +619,6 @@ impl EventPeek {
                     menu.separator().item(Self::change_item(
                         &peek,
                         PopupMenuItem::new(tr("calendar.actions.clear_categories")),
-                        false,
                         EventChange::Categories(Vec::new()),
                     ))
                 })
@@ -592,7 +644,44 @@ fn reminder_choices(current: Option<EventReminder>) -> Vec<EventReminder> {
 mod tests {
     use chatsvc::{CalendarEvent, EventAttendee, EventReminder, ResponseType};
 
-    use super::{REMINDER_MINUTES, copied_people, printed_rows, reminder_choices};
+    use super::{REMINDER_MINUTES, copied_people, duplicate_copy, printed_rows, reminder_choices};
+
+    #[test]
+    fn a_copy_runs_over_the_same_days() {
+        let at = |day, hour| {
+            let date = chrono::NaiveDate::from_ymd_opt(2026, 12, day).unwrap();
+            crate::call::utc_of(
+                &chrono::Local,
+                date,
+                chrono::NaiveTime::from_hms_opt(hour, 0, 0).unwrap(),
+            )
+            .unwrap()
+        };
+        let night = CalendarEvent {
+            start: at(14, 22),
+            end: at(15, 1),
+            ..Default::default()
+        };
+        let copy = duplicate_copy(&night, None);
+        assert_eq!(copy.start.to_string(), "2026-12-14 22:00:00");
+        assert_eq!(copy.end.to_string(), "2026-12-15 01:00:00");
+        let midnight = |day| {
+            at(day, 0)
+                .with_timezone(&chrono::Local)
+                .naive_local()
+                .and_utc()
+        };
+        let offsite = CalendarEvent {
+            start: midnight(14),
+            end: midnight(17),
+            all_day: true,
+            ..Default::default()
+        };
+        let copy = duplicate_copy(&offsite, None);
+        assert!(copy.all_day);
+        let days = [copy.start, copy.end].map(|moment| moment.date().to_string());
+        assert_eq!(days, ["2026-12-14", "2026-12-16"]);
+    }
 
     #[test]
     fn a_copy_invites_everyone_but_the_user() {

@@ -1,11 +1,10 @@
-use std::collections::HashMap;
-
 use chatsvc::{
-    CallLogEntry, EventKind, ForwardResult, MessageEvent, MessageReminder, PinnedMessage,
-    PostFollowState, ReminderChange, SavedMessage,
+    CallLogEntry, EventKind, ForwardResult, MessageEvent, MessageReminder, NewTab, PinnedMessage,
+    PostFollowState, ReminderChange, SavedMessage, calllog::CALL_LOG_CONVERSATION,
 };
+use graph::MessageExtras;
 
-use crate::draft::sent_html;
+use crate::draft::{Draft, Mark, MarkKind, sent_html};
 use crate::engine::{Conversation, SyncEngine};
 use crate::error::{Error, Result};
 use crate::events::CoreEvent;
@@ -19,6 +18,18 @@ use crate::scheduled::NOTES_CHAT_ID;
 pub struct Pinbar {
     pub messages: Vec<PinnedMessage>,
     pub tabs: Vec<store::ChannelTabRecord>,
+}
+
+fn recording_html(comment_markdown: &str, title: &str, url: &str) -> String {
+    let link = Mark {
+        range: 0..title.len(),
+        kind: MarkKind::Link(url.to_owned()),
+    };
+    let link = Draft::inline(title, &[link]).to_html();
+    match comment_markdown.trim() {
+        "" => link,
+        comment => format!("{}{link}", sent_html(comment)),
+    }
 }
 
 impl<R: Remote> SyncEngine<R> {
@@ -53,6 +64,51 @@ impl<R: Remote> SyncEngine<R> {
             self.report(format!("cannot refresh a forward target: {error}"));
         }
         Ok(result)
+    }
+
+    /// Sends the link to a recording. With `grant` the people of the chat may watch it first;
+    /// `people` are those of a chat that was created just now.
+    pub async fn share_recording(
+        &self,
+        target_conversation_id: &str,
+        people: &[String],
+        (url, title): (&str, &str),
+        comment_markdown: &str,
+        grant: bool,
+    ) -> Result<()> {
+        if grant
+            && matches!(
+                self.resolve(target_conversation_id).await?,
+                Conversation::Chat
+            )
+        {
+            let file = graph::CloudFile {
+                name: title.to_owned(),
+                size: 0,
+                web_url: url.to_owned(),
+                drive_id: None,
+                item_id: None,
+                last_opened: None,
+            };
+            let file = self.remote.cloud_file_reference(&file).await?;
+            if people.is_empty() {
+                self.share_attachment(target_conversation_id, &file).await?;
+            } else {
+                let recipients: Vec<_> = people
+                    .iter()
+                    .cloned()
+                    .map(graph::Recipient::ObjectId)
+                    .collect();
+                self.remote
+                    .share_file(&file, &recipients, graph::ShareRole::Read)
+                    .await?;
+            }
+        }
+        let html = recording_html(comment_markdown, title, url);
+        let extras = MessageExtras::default();
+        self.send_message_with_extras(target_conversation_id, &html, None, &[], &extras)
+            .await?;
+        Ok(())
     }
 
     /// `root_id` is the channel root post id, `None` in chats.
@@ -90,17 +146,14 @@ impl<R: Remote> SyncEngine<R> {
         } else {
             PostFollowState::ExplicitUnfollow
         };
-        self.store
-            .set_thread_follow(channel_id, root_id, state.code())?;
+        // Teams has the change already: a cache that cannot be written does not undo it.
+        if let Err(error) = self
+            .store
+            .set_thread_follow(channel_id, root_id, state.code())
+        {
+            log::warn!("follow state of a thread not stored: {error}");
+        }
         Ok(annotation)
-    }
-
-    pub async fn post_follow_states(
-        &self,
-        channel_id: &str,
-        root_ids: &[String],
-    ) -> Result<HashMap<String, PostFollowState>> {
-        self.remote.post_follow_states(channel_id, root_ids).await
     }
 
     pub async fn list_saved(&self) -> Result<Vec<SavedMessage>> {
@@ -130,7 +183,18 @@ impl<R: Remote> SyncEngine<R> {
     }
 
     pub async fn list_call_logs(&self) -> Result<Vec<CallLogEntry>> {
-        self.remote.list_call_logs().await
+        Ok(self.call_log().await?.0)
+    }
+
+    /// The calls, and whether the retention policy of the organization took older ones away.
+    pub async fn call_log(&self) -> Result<(Vec<CallLogEntry>, bool)> {
+        let mut calls = self.remote.list_call_logs().await?;
+        let listed = calls.len();
+        if let Some(until) = self.store.retention_until(CALL_LOG_CONVERSATION)? {
+            calls.retain(|call| call.started_at.timestamp_millis() > until);
+        }
+        let ends_early = calls.len() < listed;
+        Ok((calls, ends_early))
     }
 
     pub async fn pinbar(&self, conversation_id: &str) -> Result<Pinbar> {
@@ -143,7 +207,7 @@ impl<R: Remote> SyncEngine<R> {
                 })
             }
             Conversation::Channel { team_id } => {
-                let team_thread_id = self.team_thread_id(&team_id)?;
+                let team_thread_id = self.post_thread_id(&team_id)?;
                 let messages = self
                     .remote
                     .channel_pinned_posts(&team_thread_id, conversation_id)
@@ -154,6 +218,24 @@ impl<R: Remote> SyncEngine<R> {
                 })
             }
         }
+    }
+
+    pub async fn add_chat_tab(&self, chat_id: &str, tab: &NewTab) -> Result<()> {
+        self.remote.add_chat_tab(chat_id, tab).await?;
+        self.announce_pins(chat_id);
+        Ok(())
+    }
+
+    pub async fn rename_chat_tab(&self, chat_id: &str, tab_id: &str, name: &str) -> Result<()> {
+        self.remote.rename_chat_tab(chat_id, tab_id, name).await?;
+        self.announce_pins(chat_id);
+        Ok(())
+    }
+
+    pub async fn remove_chat_tab(&self, chat_id: &str, tab_id: &str) -> Result<()> {
+        self.remote.remove_chat_tab(chat_id, tab_id).await?;
+        self.announce_pins(chat_id);
+        Ok(())
     }
 
     pub async fn pin_message(&self, conversation_id: &str, message_id: &str) -> Result<()> {
@@ -204,18 +286,21 @@ impl<R: Remote> SyncEngine<R> {
         if is_reply {
             return Err(Error::Unsupported("pinning a channel reply"));
         }
-        let team_thread_id = self.team_thread_id(team_id)?;
+        let team_thread_id = self.post_thread_id(team_id)?;
         self.remote
             .set_post_pinned(&team_thread_id, channel_id, post_id, pinned)
             .await
     }
 
-    /// The Teams service names a team by its thread id, the id of its General channel; the
-    /// store keeps Graph's group id.
-    pub(crate) fn team_thread_id(&self, team_id: &str) -> Result<String> {
-        self.store
-            .team_thread_id(team_id)?
-            .ok_or_else(|| Error::UnknownConversation(team_id.to_owned()))
+    /// The Teams service names a team by its thread id, the id of its General channel; the store
+    /// keeps Graph's group id. A team the user is not in has no General channel stored, so the id
+    /// its listing gave counts, for requests about messages only.
+    pub(crate) fn post_thread_id(&self, team_id: &str) -> Result<String> {
+        match self.store.team_thread_id(team_id)? {
+            Some(thread_id) => Ok(thread_id),
+            None => (self.store.listed_team_thread_id(team_id)?)
+                .ok_or_else(|| Error::UnknownConversation(team_id.to_owned())),
+        }
     }
 
     pub async fn message_link(&self, conversation_id: &str, message_id: &str) -> Result<String> {
@@ -237,7 +322,7 @@ impl<R: Remote> SyncEngine<R> {
             .ok_or_else(|| Error::UnknownConversation(conversation_id.to_owned()))?;
         let team = self
             .store
-            .team(&team_id)?
+            .team(&channel.team_id)?
             .ok_or_else(|| Error::UnknownConversation(team_id.clone()))?;
         let record = self
             .store
@@ -273,5 +358,21 @@ impl<R: Remote> SyncEngine<R> {
         let _ = self.events.send(CoreEvent::PinsChanged {
             conversation_id: conversation_id.to_owned(),
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_link_to_a_recording_keeps_its_title_and_address() {
+        assert_eq!(
+            super::recording_html("", "Plan [Q1]_2 * a", "https://contoso.example/a(1).mp4"),
+            "<p><a href=\"https://contoso.example/a(1).mp4\">Plan [Q1]_2 * a</a></p>"
+        );
+        let html = super::recording_html("**Look**", "Plan", "https://contoso.example/r.mp4");
+        assert_eq!(
+            html,
+            "<p><b>Look</b></p><p><a href=\"https://contoso.example/r.mp4\">Plan</a></p>"
+        );
     }
 }

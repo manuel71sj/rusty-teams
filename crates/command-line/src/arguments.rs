@@ -665,7 +665,7 @@ pub enum MessageVerb {
         /// A picture in the message, up to 4.
         #[arg(long = "image", value_name = "PATH")]
         images: Vec<String>,
-        /// An attached file, up to 4. It always waits for your review.
+        /// An attached file, up to 4. Paths need review unless allowed in MCP and CLI settings.
         #[arg(long = "file", value_name = "PATH")]
         files: Vec<String>,
         /// Teams sends it at this time, at most 7 days ahead. Only with text.
@@ -1597,6 +1597,9 @@ mod tests {
         let parses = |line: &str| Arguments::try_parse_from(line.split(' ')).is_ok();
         assert!(parses("teams message list --saved"));
         assert!(parses("teams message list 19:x --saved --since 7d"));
+        assert!(parses("teams event watch --once --quiet 5 --since v1:a:b"));
+        assert!(!parses("teams event watch --quiet 5"));
+        assert!(!parses("teams event watch --once --quiet 51"));
         assert!(parses("teams message list 19:x --pinned"));
         assert!(!parses("teams message list --pinned"));
         assert!(!parses("teams message list 19:x --pinned --saved"));

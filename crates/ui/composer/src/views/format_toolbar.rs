@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use app_ui_kit::spoken::{SpokenControl as _, joined, read_news};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{Align, Placement as Side, Positioner};
 use gpui_kit::component::input::{Input, InputState};
@@ -270,9 +271,10 @@ impl FormatButton {
     pub fn menu_label(self) -> String {
         let tooltip = self.tooltip();
         tooltip
-            .split(" (")
+            .split('(')
             .next()
             .unwrap_or(tooltip.as_str())
+            .trim_end()
             .to_owned()
     }
 
@@ -417,10 +419,36 @@ pub enum Mode<'a> {
         overlay: &'a mut dyn FnMut(FormatButton) -> Option<AnyElement>,
     },
     Link {
+        text: Option<&'a Entity<InputState>>,
         field: &'a Entity<InputState>,
         refused: bool,
         on_apply: ApplyHandler,
     },
+}
+
+fn toggled(format: FormatState) -> Toggled {
+    match format {
+        FormatState::Off => Toggled::False,
+        FormatState::Mixed => Toggled::Mixed,
+        FormatState::On => Toggled::True,
+    }
+}
+
+/// Names a button and tells whether its menu is open or its format is on.
+fn spoken(button: Stateful<Div>, format: FormatButton, state: &ButtonState) -> Stateful<Div> {
+    let value = state.label.clone().unwrap_or_default();
+    let button = button
+        .button_named(joined([format.menu_label(), value.to_string()]))
+        .aria_disabled(!state.enabled);
+    match format {
+        _ if format.opens_popup() => button.aria_expands_on_click(state.format == FormatState::On),
+        FormatButton::ClearFormatting
+        | FormatButton::Link
+        | FormatButton::Outdent
+        | FormatButton::Indent
+        | FormatButton::Rule => button,
+        _ => button.aria_toggled(toggled(state.format)),
+    }
 }
 
 pub(super) fn button(
@@ -435,8 +463,8 @@ pub(super) fn button(
     } else {
         theme::text_soft()
     };
-    div()
-        .id(ElementId::Name(format!("format-{format:?}").into()))
+    let button = div().id(ElementId::Name(format!("format-{format:?}").into()));
+    spoken(button, format, &state)
         .debug_selector(move || format!("composer/format-{format:?}"))
         .relative()
         .w(px(format.width()))
@@ -621,10 +649,10 @@ fn menu_row(
         FormatButton::ParagraphStyle => symbol("format_h1", 20., color).into_any_element(),
         _ => format.content(color, None),
     };
-    div()
-        .id(ElementId::Name(
-            format!("format-overflow-{format:?}").into(),
-        ))
+    let row = div().id(ElementId::Name(
+        format!("format-overflow-{format:?}").into(),
+    ));
+    spoken(row, format, &state)
         .debug_selector(move || format!("composer/format-{format:?}"))
         .relative()
         .mx(px(MENU_PADDING))
@@ -657,27 +685,48 @@ fn menu_row(
         .children(overlay.map(overlay_beside))
 }
 
-fn link_editor(field: &Entity<InputState>, refused: bool, on_apply: ApplyHandler) -> Div {
+fn link_field(field: &Entity<InputState>, label: &str, refused: bool) -> Div {
+    div()
+        .h(px(BUTTON))
+        .rounded(px(6.))
+        .border_1()
+        .border_color(if refused {
+            theme::red()
+        } else {
+            theme::accent()
+        })
+        .bg(theme::popup_hover())
+        .child(
+            Input::new(field)
+                .appearance(false)
+                .bordered(false)
+                .aria_label(tr(label)),
+        )
+}
+
+fn link_label(label: &str) -> Div {
+    div()
+        .pb(px(4.))
+        .px(px(2.))
+        .text_size(theme::text_caption())
+        .text_color(theme::text_soft())
+        .child(tr(label))
+}
+
+fn link_editor(
+    text: Option<&Entity<InputState>>,
+    field: &Entity<InputState>,
+    refused: bool,
+    on_apply: ApplyHandler,
+) -> Div {
     let row = h_flex()
         .gap(px(BUTTON_GAP * 2.))
         .items_center()
-        .child(
-            div()
-                .w(px(LINK_FIELD_WIDTH))
-                .h(px(BUTTON))
-                .rounded(px(6.))
-                .border_1()
-                .border_color(if refused {
-                    theme::red()
-                } else {
-                    theme::accent()
-                })
-                .bg(theme::popup_hover())
-                .child(Input::new(field).appearance(false).bordered(false)),
-        )
+        .child(link_field(field, "composer.format.link_address", refused).w(px(LINK_FIELD_WIDTH)))
         .child(
             div()
                 .id("format-link-apply")
+                .button_named(tr("composer.format.link_apply"))
                 .w(px(APPLY_WIDTH))
                 .h(px(BUTTON))
                 .flex()
@@ -697,14 +746,21 @@ fn link_editor(field: &Entity<InputState>, refused: bool, on_apply: ApplyHandler
                 })
                 .on_click(move |_, window, cx| on_apply(window, cx)),
         );
-    v_flex().child(row).when(refused, |editor| {
+    let editor = v_flex()
+        .when_some(text, |editor, text| {
+            editor
+                .child(link_label("composer.format.link_text"))
+                .child(link_field(text, "composer.format.link_text", false).mb(px(PADDING)))
+        })
+        .child(link_label("composer.format.link_address"))
+        .child(row);
+    editor.when(refused, |editor| {
         editor.child(
-            div()
+            read_news("link-problem", tr("composer.format.link_invalid"))
                 .pt(px(4.))
                 .px(px(2.))
                 .text_size(theme::text_caption())
-                .text_color(theme::red_soft())
-                .child(tr("composer.format.link_invalid")),
+                .text_color(theme::red_soft()),
         )
     })
 }
@@ -742,10 +798,11 @@ pub fn render(placement: Placement, mode: Mode<'_>) -> AnyElement {
             overlay,
         } => bar(state, on_press, overlay),
         Mode::Link {
+            text,
             field,
             refused,
             on_apply,
-        } => link_editor(field, refused, on_apply),
+        } => link_editor(text, field, refused, on_apply),
     };
     deferred(
         anchored()

@@ -1,7 +1,7 @@
 use std::sync::{Arc, Mutex};
 
 use graph::{HostedImage, Message, MessageExtras, UploadedFile};
-use teams_core::{CoreEvent, Error};
+use teams_core::{CoreEvent, Error, ShareRole};
 
 use super::channels::channel_engine;
 use super::common::*;
@@ -81,6 +81,32 @@ async fn a_file_in_the_home_drive_is_shared_by_email() {
     assert!(
         fake.calls()
             .contains(&"share item-1 ada@example.com".to_owned())
+    );
+}
+#[tokio::test]
+async fn the_people_of_a_chat_get_access_to_a_pasted_link() {
+    const LINK: &str = "https://contoso.sharepoint.com/:w:/s/team/x";
+    let fake = Arc::new(Fake::default());
+    *fake.cloud_file.lock().unwrap() = Some(uploaded());
+    let engine = chat_engine(&fake, small_pages()).await;
+    let access = engine.link_access(CHAT, LINK).await.unwrap().unwrap();
+    let group = fake.calls().contains(&format!("check {LINK} 2"));
+    assert!(access.someone_lacks);
+    assert_eq!(access.later_people_lack, group);
+    engine
+        .grant_link_access(CHAT, LINK, ShareRole::Write)
+        .await
+        .unwrap();
+    let calls = fake.calls();
+    assert!(
+        calls
+            .iter()
+            .any(|call| call.starts_with("share item-1 ") && call.ends_with(" to edit"))
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|call| call.starts_with(&format!("grant {LINK} ")))
     );
 }
 #[tokio::test]
@@ -314,6 +340,7 @@ async fn library_download_uses_the_listing_url_and_refetches_the_item_without_on
         name: "big.bin".into(),
         size: 2 * graph::DOWNLOAD_CHUNK_BYTES + 3,
         cached_url: cached_url.map(str::to_owned),
+        version_id: None,
     };
     let fake = Arc::new(Fake::default());
     let engine = chat_engine(&fake, small_pages()).await;
@@ -342,6 +369,21 @@ async fn library_download_uses_the_listing_url_and_refetches_the_item_without_on
         calls
             .iter()
             .any(|call| call.starts_with("range https://dl.example/fresh "))
+    );
+    let earlier = teams_core::LibraryFile {
+        version_id: Some("1.0".into()),
+        ..library_file(None)
+    };
+    engine
+        .download_library_file(&earlier, |_| Ok(()), |_| {})
+        .await
+        .unwrap();
+    let calls = fake.calls();
+    assert!(calls.contains(&"resolve version drive/item 1.0".to_owned()));
+    assert!(
+        calls
+            .iter()
+            .any(|call| call.starts_with("range https://dl.example/version "))
     );
 }
 #[tokio::test]
@@ -429,6 +471,7 @@ async fn send_with_extras_hands_images_and_files_to_the_remote() {
     let fake = Arc::new(Fake::default());
     let engine = chat_engine(&fake, small_pages()).await;
     let extras = MessageExtras {
+        new_file_count: 0,
         kept: Vec::new(),
         images: vec![HostedImage {
             content_type: "image/png".into(),
@@ -437,6 +480,8 @@ async fn send_with_extras_hands_images_and_files_to_the_remote() {
         files: Vec::new(),
         importance: None,
         links_json: None,
+        share_in_main: false,
+        client_message_id: None,
     };
 
     engine
@@ -464,6 +509,7 @@ async fn a_sent_image_is_cached_under_the_server_url_without_a_download() {
         .unwrap();
     engine.refresh_sidebar().await.unwrap();
     let extras = MessageExtras {
+        new_file_count: 0,
         kept: Vec::new(),
         images: vec![HostedImage {
             content_type: "image/png".into(),
@@ -472,6 +518,8 @@ async fn a_sent_image_is_cached_under_the_server_url_without_a_download() {
         files: Vec::new(),
         importance: None,
         links_json: None,
+        share_in_main: false,
+        client_message_id: None,
     };
     let mut events = engine.subscribe();
 
@@ -503,6 +551,7 @@ async fn engines_on_one_picture_folder_see_each_others_downloads() {
         .unwrap();
     home.refresh_sidebar().await.unwrap();
     let extras = MessageExtras {
+        new_file_count: 0,
         kept: Vec::new(),
         images: vec![HostedImage {
             content_type: "image/png".into(),
@@ -511,6 +560,8 @@ async fn engines_on_one_picture_folder_see_each_others_downloads() {
         files: Vec::new(),
         importance: None,
         links_json: None,
+        share_in_main: false,
+        client_message_id: None,
     };
 
     home.send_message_with_extras(CHAT, "look", None, &[], &extras)

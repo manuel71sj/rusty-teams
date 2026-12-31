@@ -16,6 +16,8 @@ pub const MIN_VISIBLE: Duration = Duration::from_secs(3);
 const DEMO_OFFLINE_VARIABLE: &str = "TEAMS_DEMO_OFFLINE";
 /// The value of `TEAMS_DEMO_OFFLINE` that shows the banner of a lost sign-in instead.
 const DEMO_SIGN_IN_LOST: &str = "sign-in";
+/// The value that shows the banner of a login Microsoft ended.
+const DEMO_SIGN_IN_AGAIN: &str = "sign-in-again";
 /// Shows the sign-in banner in the demo, its value as the host the window shows.
 const DEMO_SIGN_IN_VARIABLE: &str = "TEAMS_DEMO_SIGN_IN";
 const DEMO_LAST_SYNC_AGO: chrono::Duration = chrono::Duration::minutes(12);
@@ -29,6 +31,8 @@ pub enum BannerKind {
     /// before the sign-in finished: a new sign-in brings the tab back.
     SignInLost,
     SignIn,
+    /// Connected, but Microsoft gives no new tokens until the next sign-in.
+    SignInAgain,
     UnsupportedAccount,
     OtherAccount,
     LiveUnavailable,
@@ -119,6 +123,10 @@ pub fn banner_text(kind: BannerKind, last_sync: Option<DateTime<Utc>>) -> Banner
             banner.action = Some(app_base::ui_locale::tr("auth.sign_in"));
             banner
         }
+        BannerKind::SignInAgain => BannerText {
+            action: Some(app_base::ui_locale::tr("auth.sign_in")),
+            ..text("auth.banner.sign_in_again")
+        },
         BannerKind::OtherAccount => BannerText {
             action: Some(app_base::ui_locale::tr("common.retry")),
             ..text("auth.banner.other_account")
@@ -173,6 +181,18 @@ pub struct BannerTiming {
     /// Since when the Teams tab is missing: Sign in waits for this episode alone, not for an
     /// earlier bad state or a banner already on screen.
     lost_since: Option<Instant>,
+    /// What is wrong, also while the app tries again.
+    problem: Option<BannerKind>,
+    /// Someone asked for the next try, so its result is said also when it is the same.
+    try_requested: bool,
+    requested_tries: u64,
+}
+
+/// What a screen reader says about the connection, again after each press of Retry.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ConnectionNews {
+    pub words: String,
+    pub requested_tries: u64,
 }
 
 impl BannerTiming {
@@ -197,9 +217,27 @@ impl BannerTiming {
             wanted
         };
         let recheck = self.update_kind(wanted, now);
+        self.remember_problem();
         match (recheck, lost_wait) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
+        }
+    }
+
+    /// The banner a screen reader says. A failed try shows Connecting before the problem is back.
+    fn said(&self) -> Option<BannerKind> {
+        self.problem.or(self.visible())
+    }
+
+    fn remember_problem(&mut self) {
+        match self.visible() {
+            None => (self.problem, self.try_requested) = (None, false),
+            Some(BannerKind::Connecting | BannerKind::Reconnecting) => {
+                if std::mem::take(&mut self.try_requested) {
+                    self.problem = None;
+                }
+            }
+            problem => self.problem = problem,
         }
     }
 
@@ -260,6 +298,7 @@ impl AppState {
                 }
                 offline.map(|value| match value.as_str() {
                     DEMO_SIGN_IN_LOST => BannerKind::SignInLost,
+                    DEMO_SIGN_IN_AGAIN => BannerKind::SignInAgain,
                     _ => BannerKind::Offline,
                 })
             }
@@ -301,6 +340,15 @@ impl AppState {
         Some(banner)
     }
 
+    /// What a screen reader says about the banner when it changes.
+    pub fn connection_news(&self) -> ConnectionNews {
+        let kind = self.connection_banner.said();
+        ConnectionNews {
+            words: kind.map_or_else(String::new, |kind| banner_text(kind, None).text),
+            requested_tries: self.connection_banner.requested_tries,
+        }
+    }
+
     /// The banner the current state asks for. Sign in needs the managed browser (none with
     /// `--endpoint`), and its plain window signs in to the home org only, so a guest org that
     /// lost its tab keeps the offline banner and its way home.
@@ -311,7 +359,49 @@ impl AppState {
         {
             return Some(BannerKind::Offline);
         }
-        kind
+        // The sign-in reloads the page that carries a call.
+        let sign_in_again = self.login_ended
+            && self.browser.is_some()
+            && self.orgs.active_guest().is_none()
+            && !self.in_call();
+        kind.or_else(|| sign_in_again.then_some(BannerKind::SignInAgain))
+    }
+
+    /// Runs the banner's Sign in for an ended login; `false` when the banner is about something else.
+    pub fn sign_in_again(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.connection_banner.visible() != Some(BannerKind::SignInAgain)
+            || self.wanted_banner() != Some(BannerKind::SignInAgain)
+        {
+            return false;
+        }
+        let (Some(engine), Some(browser)) = (&self.engine, self.browser.clone()) else {
+            return false;
+        };
+        let session = engine.remote().session().clone();
+        let left = crate::runtime::spawn(async move { session.sign_in_again().await });
+        let log = self.diagnostics.clone();
+        cx.spawn(async move |this, cx| {
+            let left = match left.await {
+                Ok(Ok(left)) => left,
+                Ok(Err(error)) => {
+                    log.record(format!("session: sign in again: {error}"));
+                    false
+                }
+                Err(_) => false,
+            };
+            if !left {
+                return;
+            }
+            browser.open_login_window(true);
+            this.update(cx, |state, cx| {
+                state.login_ended = false;
+                state.refresh_connection_banner(cx);
+                state.retry_live(cx);
+            })
+            .ok();
+        })
+        .detach();
+        true
     }
 
     /// Whether the banner's action opens the sign-in window rather than retrying the live
@@ -334,6 +424,9 @@ impl AppState {
             return;
         };
         retry.notify_one();
+        self.connection_banner.try_requested = true;
+        self.connection_banner.requested_tries += 1;
+        cx.notify();
         if self.wanted_banner() == Some(BannerKind::Offline) {
             self.apply(BackendEvent::Connection(ConnectionState::Connecting), cx);
         }
@@ -370,6 +463,7 @@ mod tests {
         let mut orgs = Orgs {
             active: Some("bbbb-02".into()),
             list: vec![org("aaaa-01", "Home", false), org("bbbb-02", "Guest", true)],
+            ..Default::default()
         };
         let leave = leave_label(BannerKind::SignIn, &orgs).expect("offered");
         assert!(leave.contains("Home"));
@@ -439,6 +533,33 @@ mod tests {
         assert_eq!(timing.visible(), Some(BannerKind::Offline));
         assert_eq!(timing.update(None, shown_at + MIN_VISIBLE), None);
         assert_eq!(timing.visible(), None);
+    }
+
+    #[test]
+    fn a_problem_is_not_said_again_after_each_try() {
+        let mut timing = BannerTiming::default();
+        let start = Instant::now();
+        let later = start + CONNECTING_SHOW_AFTER;
+        timing.update(Some(BannerKind::Connecting), start);
+        timing.update(Some(BannerKind::Connecting), later);
+        assert_eq!(timing.said(), Some(BannerKind::Connecting));
+        for kind in [BannerKind::Offline, BannerKind::Connecting] {
+            timing.update(Some(kind), later);
+            assert_eq!(timing.visible(), Some(kind));
+            assert_eq!(timing.said(), Some(BannerKind::Offline));
+        }
+        timing.try_requested = true;
+        // The old problem can still be on screen after the press.
+        for kind in [
+            BannerKind::Offline,
+            BannerKind::Connecting,
+            BannerKind::Offline,
+        ] {
+            timing.update(Some(kind), later);
+            assert_eq!(timing.said(), Some(kind));
+        }
+        timing.update(None, later + MIN_VISIBLE);
+        assert_eq!(timing.said(), None);
     }
 
     #[test]
@@ -585,6 +706,27 @@ mod tests {
         retry.notified().await;
     }
 
+    /// "Reconnecting" stays the same text after a failed try.
+    #[gpui_kit::test]
+    fn retry_is_answered_also_while_the_app_reconnects(cx: &mut TestAppContext) {
+        offline_app(cx).update(cx, |state, cx| {
+            state.apply(BackendEvent::LiveRetry(Arc::default()), cx);
+            state.connection = ConnectionState::Online;
+            state.live = LiveState::Reconnecting;
+            let now = Instant::now();
+            let reconnecting = Some(BannerKind::Reconnecting);
+            state.connection_banner = BannerTiming::default();
+            state.connection_banner.update(reconnecting, now);
+            state
+                .connection_banner
+                .update(reconnecting, now + SHOW_AFTER);
+            let before = state.connection_news();
+            state.retry_live(cx);
+            assert_eq!(state.connection_news().words, before.words);
+            assert_ne!(state.connection_news(), before);
+        });
+    }
+
     struct NoWindow;
 
     impl crate::browser_control::BrowserControl for NoWindow {
@@ -601,6 +743,23 @@ mod tests {
             state.apply(BackendEvent::LiveRetry(Arc::default()), cx);
             state.retry_live(cx);
             assert_eq!(state.connection, ConnectionState::NoAppTab);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn an_ended_login_offers_to_sign_in_while_chats_still_work(cx: &mut TestAppContext) {
+        offline_app(cx).update(cx, |state, cx| {
+            state.browser = Some(Arc::new(NoWindow));
+            state.connection = ConnectionState::Online;
+            assert_eq!(state.wanted_banner(), None);
+            state.apply(BackendEvent::LoginEnded(true), cx);
+            assert_eq!(state.wanted_banner(), Some(BannerKind::SignInAgain));
+            assert!(!state.banner_action_signs_in());
+            state.connection = ConnectionState::LoginRequired;
+            assert_eq!(state.wanted_banner(), Some(BannerKind::SignIn));
+            state.connection = ConnectionState::Online;
+            state.apply(BackendEvent::LoginEnded(false), cx);
+            assert_eq!(state.wanted_banner(), None);
         });
     }
 

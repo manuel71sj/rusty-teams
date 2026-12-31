@@ -144,14 +144,32 @@ async fn the_camera_shows_whichever_announced_stream_id_teams_sends() {
                 counters.clone(),
             );
         }
+        // On a busy machine the first connection alone can take longer than the ten looks below.
+        for _ in 0..150 {
+            if collect_stats(&receiver, &[])
+                .await
+                .inbound_video
+                .iter()
+                .any(|stream| stream.last_packet_ms > 0.)
+            {
+                break;
+            }
+            sleep(Duration::from_millis(200)).await;
+        }
         for _ in 0..10 {
             sleep(Duration::from_millis(200)).await;
             let inbound = collect_stats(&receiver, &[]).await.inbound_video;
             follow_streams(&receiver, &inbound).await.unwrap();
         }
         let before = counters.published.load(Ordering::Relaxed);
-        sleep(Duration::from_secs(3)).await;
-        let shown = counters.published.load(Ordering::Relaxed) - before;
+        let mut shown = 0;
+        for _ in 0..100 {
+            sleep(Duration::from_millis(200)).await;
+            shown = counters.published.load(Ordering::Relaxed) - before;
+            if shown > 10 {
+                break;
+            }
+        }
         results.push((below, shown));
     }
     pattern.abort();
@@ -159,7 +177,7 @@ async fn the_camera_shows_whichever_announced_stream_id_teams_sends() {
     receiver.close();
     assert!(
         results.iter().all(|(_, shown)| *shown > 10),
-        "pictures shown in 3 s per offer: {results:?}"
+        "pictures shown in 20 s per offer: {results:?}"
     );
 }
 

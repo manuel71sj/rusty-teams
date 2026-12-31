@@ -27,7 +27,7 @@ impl Session {
     /// Reads the Teams Free page's ready token and account name. Bearers stay in the page.
     pub async fn personal_sign_in(&self) -> Result<PersonalSignIn> {
         self.ensure_live()?;
-        let body = format!("return await {PERSONAL_SIGN_IN_EXPRESSION};");
+        let body = format!("return await {};", *PERSONAL_SIGN_IN_EXPRESSION);
         let value = self
             .run_page_script(App::Personal, &body, &json!({}), false)
             .await?;
@@ -141,6 +141,7 @@ impl Session {
             let outcome: Outcome = serde_json::from_value(outcome)
                 .map_err(|error| Error::Cdp(format!("unexpected page answer: {error}")))?;
             let reason = outcome.refresh_error.unwrap_or_default();
+            self.login_ended.token_refused(&scope.to_string(), &reason);
             if reason.starts_with(NOT_GRANTED_PREFIX) {
                 return Err(Error::LoginRequired(format!(
                     "{app} app is not granted {scope}"
@@ -159,6 +160,7 @@ impl Session {
                 detail,
             });
         }
+        self.login_ended.token_works(&scope.to_string());
         Ok(outcome)
     }
 

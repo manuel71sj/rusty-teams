@@ -3,6 +3,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
+use rmcp::schemars;
 use serde::Serialize;
 use store::{
     AgentMeetingRecord, AgentProposalMention, AgentProposalRecord, AgentReactionRecord,
@@ -177,6 +178,32 @@ pub struct ForwardedFrom {
 }
 
 impl Proposal {
+    fn local_paths(&self) -> impl Iterator<Item = &str> {
+        self.files
+            .iter()
+            .filter_map(|file| file.path.as_deref())
+            .chain(self.images.iter().filter_map(|image| image.path.as_deref()))
+    }
+
+    fn may_skip_review(&self, state: &HubState, policy: &AgentPolicy) -> bool {
+        !needs_review(state, &self.conversation_id, self.writer.as_deref())
+            && self.goes_out_within_the_window(state)
+            && self
+                .local_paths()
+                .all(|path| policy.allows_attachment(path))
+    }
+
+    /// A time window does not cover a message Teams sends after its end.
+    fn goes_out_within_the_window(&self, state: &HubState) -> bool {
+        let Some(send_at) = self.send_at.filter(|_| state.policy.review) else {
+            return true;
+        };
+        state
+            .free_writing
+            .get(&self.conversation_id)
+            .is_some_and(|window| send_at <= window.until)
+    }
+
     /// It has something the compose box cannot hold, a time or a forwarded message. So it cannot
     /// be edited there, and it stays a draft until Teams has taken it.
     pub fn goes_as_it_is(&self) -> bool {
@@ -682,6 +709,102 @@ impl ReactionOutcome {
     }
 }
 
+/// The name of an [`EventKind`], as `type` in JSON. An agent says by name which events it waits for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, schemars::JsonSchema)]
+#[schemars(rename_all = "snake_case")]
+pub enum EventName {
+    NewMessage,
+    UserTyping,
+    UserSent,
+    ProposalResolved,
+    ReactionResolved,
+    MessageChangeResolved,
+    ReactionChanged,
+    MessageBatch,
+    ProposalHeld,
+    FreeWritingChanged,
+    MeetingResolved,
+    ChangeResolved,
+    MessageEdited,
+    MessageDeleted,
+    OwnMessage,
+    LateMessage,
+    ConnectionChanged,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LiveConnection {
+    Lost,
+    /// It works again, and the app read the messages written meanwhile.
+    Restored,
+    /// Teams dropped updates while the connection stayed up. The app read their messages.
+    MessagesMissed,
+}
+
+impl EventName {
+    pub const ALL: [EventName; 17] = [
+        EventName::NewMessage,
+        EventName::UserTyping,
+        EventName::UserSent,
+        EventName::ProposalResolved,
+        EventName::ReactionResolved,
+        EventName::MessageChangeResolved,
+        EventName::ReactionChanged,
+        EventName::MessageBatch,
+        EventName::ProposalHeld,
+        EventName::FreeWritingChanged,
+        EventName::MeetingResolved,
+        EventName::ChangeResolved,
+        EventName::MessageEdited,
+        EventName::MessageDeleted,
+        EventName::OwnMessage,
+        EventName::LateMessage,
+        EventName::ConnectionChanged,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EventName::NewMessage => "new_message",
+            EventName::UserTyping => "user_typing",
+            EventName::UserSent => "user_sent",
+            EventName::ProposalResolved => "proposal_resolved",
+            EventName::ReactionResolved => "reaction_resolved",
+            EventName::MessageChangeResolved => "message_change_resolved",
+            EventName::ReactionChanged => "reaction_changed",
+            EventName::MessageBatch => "message_batch",
+            EventName::ProposalHeld => "proposal_held",
+            EventName::FreeWritingChanged => "free_writing_changed",
+            EventName::MeetingResolved => "meeting_resolved",
+            EventName::ChangeResolved => "change_resolved",
+            EventName::MessageEdited => "message_edited",
+            EventName::MessageDeleted => "message_deleted",
+            EventName::OwnMessage => "own_message",
+            EventName::LateMessage => "late_message",
+            EventName::ConnectionChanged => "connection_changed",
+        }
+    }
+
+    /// The events a caller asked for. The error names all there are, for a caller that named none
+    /// or an unknown one.
+    pub fn parse_all(names: &[String]) -> Result<Vec<EventName>, String> {
+        let there_are = || EventName::ALL.map(EventName::as_str).join(", ");
+        if names.is_empty() {
+            return Err(format!(
+                "say which types of events to wait for, there are {}",
+                there_are()
+            ));
+        }
+        (names.iter())
+            .map(|name| {
+                (EventName::ALL.into_iter())
+                    .find(|known| known.as_str() == name)
+                    .ok_or_else(|| format!("unknown type {name}, there are {}", there_are()))
+            })
+            .collect()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum EventKind {
@@ -729,6 +852,39 @@ pub enum EventKind {
         conversation_id: String,
         message_id: String,
         reactions: Vec<ReactionInfo>,
+    },
+    MessageEdited {
+        conversation_id: String,
+        message_id: String,
+        sender: Option<String>,
+        own: bool,
+        edited_at: DateTime<Utc>,
+        preview: String,
+    },
+    MessageDeleted {
+        conversation_id: String,
+        message_id: String,
+        sender: Option<String>,
+        own: bool,
+    },
+    /// The user wrote it, here or in another Teams client.
+    OwnMessage {
+        conversation_id: String,
+        message_id: String,
+        sender: Option<String>,
+        preview: String,
+    },
+    /// Stored only after a newer message of the conversation, for example after a lost connection.
+    LateMessage {
+        conversation_id: String,
+        message_id: String,
+        sender: Option<String>,
+        own: bool,
+        sent_at: DateTime<Utc>,
+        preview: String,
+    },
+    ConnectionChanged {
+        state: LiveConnection,
     },
     /// A message that was on its way out waits for the user after all.
     ProposalHeld {
@@ -778,7 +934,7 @@ fn conversation_access(
         return Ok(false);
     }
     if policy.granted.contains(conversation_id) {
-        return Ok(true);
+        return Ok(!policy.copy_blocked.contains(conversation_id));
     }
     Ok(match conversation_kind(store, conversation_id)? {
         Some(kind) => policy.can_read(kind, conversation_id),
@@ -826,21 +982,27 @@ fn events_readable(store: &Store, policy: &AgentPolicy, conversation_id: &str) -
 }
 
 impl EventKind {
-    /// The names of the kinds, as `type` in JSON.
-    pub const TYPES: [&'static str; 12] = [
-        "new_message",
-        "user_typing",
-        "user_sent",
-        "proposal_resolved",
-        "reaction_resolved",
-        "message_change_resolved",
-        "reaction_changed",
-        "message_batch",
-        "proposal_held",
-        "free_writing_changed",
-        "meeting_resolved",
-        "change_resolved",
-    ];
+    pub fn name(&self) -> EventName {
+        match self {
+            EventKind::NewMessage { .. } => EventName::NewMessage,
+            EventKind::UserTyping { .. } => EventName::UserTyping,
+            EventKind::UserSent { .. } => EventName::UserSent,
+            EventKind::ProposalResolved { .. } => EventName::ProposalResolved,
+            EventKind::ReactionResolved { .. } => EventName::ReactionResolved,
+            EventKind::MessageChangeResolved { .. } => EventName::MessageChangeResolved,
+            EventKind::ReactionChanged { .. } => EventName::ReactionChanged,
+            EventKind::MessageBatch { .. } => EventName::MessageBatch,
+            EventKind::ProposalHeld { .. } => EventName::ProposalHeld,
+            EventKind::FreeWritingChanged { .. } => EventName::FreeWritingChanged,
+            EventKind::MeetingResolved { .. } => EventName::MeetingResolved,
+            EventKind::ChangeResolved { .. } => EventName::ChangeResolved,
+            EventKind::MessageEdited { .. } => EventName::MessageEdited,
+            EventKind::MessageDeleted { .. } => EventName::MessageDeleted,
+            EventKind::OwnMessage { .. } => EventName::OwnMessage,
+            EventKind::LateMessage { .. } => EventName::LateMessage,
+            EventKind::ConnectionChanged { .. } => EventName::ConnectionChanged,
+        }
+    }
 
     /// Visibility for the `wait_for_event` tool. The notice that a user-granted write window
     /// closed still arrives when the access went with it.
@@ -852,7 +1014,8 @@ impl EventKind {
             EventKind::FreeWritingChanged {
                 closes_access: true,
                 ..
-            } => policy.enabled,
+            }
+            | EventKind::ConnectionChanged { .. } => policy.enabled,
             other => events_readable(store, policy, other.conversation_id()),
         }
     }
@@ -866,7 +1029,8 @@ impl EventKind {
             EventKind::FreeWritingChanged {
                 closes_access: true,
                 ..
-            } => Ok(policy.enabled),
+            }
+            | EventKind::ConnectionChanged { .. } => Ok(policy.enabled),
             other => conversation_access(store, policy, other.conversation_id()),
         }
     }
@@ -884,7 +1048,9 @@ impl EventKind {
 
     pub fn conversation_id(&self) -> &str {
         match self {
-            EventKind::MeetingResolved { .. } | EventKind::ChangeResolved { .. } => "",
+            EventKind::MeetingResolved { .. }
+            | EventKind::ChangeResolved { .. }
+            | EventKind::ConnectionChanged { .. } => "",
             EventKind::NewMessage {
                 conversation_id, ..
             }
@@ -908,6 +1074,18 @@ impl EventKind {
             | EventKind::ReactionChanged {
                 conversation_id, ..
             }
+            | EventKind::MessageEdited {
+                conversation_id, ..
+            }
+            | EventKind::MessageDeleted {
+                conversation_id, ..
+            }
+            | EventKind::OwnMessage {
+                conversation_id, ..
+            }
+            | EventKind::LateMessage {
+                conversation_id, ..
+            }
             | EventKind::FreeWritingChanged {
                 conversation_id, ..
             } => conversation_id,
@@ -920,6 +1098,9 @@ impl EventKind {
             EventKind::NewMessage { .. }
                 | EventKind::UserTyping { .. }
                 | EventKind::UserSent { .. }
+                | EventKind::MessageEdited { .. }
+                | EventKind::OwnMessage { .. }
+                | EventKind::LateMessage { .. }
         )
     }
 }
@@ -1021,6 +1202,7 @@ pub enum UiEvent {
 
 #[derive(Default)]
 struct HubState {
+    store: Option<Arc<Store>>,
     policy: AgentPolicy,
     pending: HashMap<String, Proposal>,
     /// The pending draft of a conversation whose files are on their way up, by proposal id.
@@ -1052,6 +1234,8 @@ struct Delivery {
     proposal_id: String,
     outbox_id: String,
     result: Option<DeliveryResult>,
+    // Only for the local settings view. Never put these paths in MCP events or on the wire.
+    local_attachments: Option<(String, Vec<String>)>,
 }
 
 /// The id Teams gave the message, when it told one, or why it was not sent.
@@ -1074,12 +1258,21 @@ pub struct AgentHub {
     sign_in_needed: std::sync::atomic::AtomicBool,
     /// Identifies this process's event sequence so cursors from an earlier run are detected.
     epoch: String,
+    /// Whether the app read the chat list since it started and since the live updates last broke
+    /// off. Before that it does not know what was written meanwhile.
+    chat_list_read: tokio::sync::watch::Sender<bool>,
+    started: Instant,
 }
+
+/// How long after the start somebody waits for the first chat list. Without a network it may never
+/// come, and the stored messages must not be held back each time.
+const FIRST_LIST_LIMIT: Duration = Duration::from_secs(30);
 
 impl AgentHub {
     pub fn new(store: Arc<Store>, policy: AgentPolicy, ui: UnboundedSender<UiEvent>) -> Arc<Self> {
         Arc::new(AgentHub {
             state: Mutex::new(HubState {
+                store: Some(store.clone()),
                 policy,
                 ..HubState::default()
             }),
@@ -1091,7 +1284,25 @@ impl AgentHub {
             headless: std::sync::atomic::AtomicBool::new(false),
             sign_in_needed: std::sync::atomic::AtomicBool::new(false),
             epoch: uuid::Uuid::new_v4().simple().to_string(),
+            chat_list_read: tokio::sync::watch::Sender::new(false),
+            started: Instant::now(),
         })
+    }
+
+    pub fn set_chat_list_read(&self, read: bool) {
+        self.chat_list_read.send_replace(read);
+    }
+
+    /// Waits until the chat list was read. False when that takes longer than `limit`, does not work
+    /// soon after the start, or Teams wants a new sign-in.
+    pub(crate) async fn chat_list_ready(&self, limit: Duration) -> bool {
+        if self.sign_in_needed() {
+            return false;
+        }
+        let limit = limit.min(FIRST_LIST_LIMIT.saturating_sub(self.started.elapsed()));
+        let mut read = self.chat_list_read.subscribe();
+        let ready = tokio::time::timeout(limit, read.wait_for(|read| *read)).await;
+        matches!(ready, Ok(Ok(_)))
     }
 
     pub fn set_headless(&self, headless: bool) {
@@ -1277,6 +1488,7 @@ impl AgentHub {
 
     pub fn set_policy(&self, mut policy: AgentPolicy) {
         policy.granted.clear();
+        policy.copy_blocked.clear();
         self.lock().policy = policy;
     }
 
@@ -1507,15 +1719,7 @@ impl AgentHub {
     }
 
     pub fn add_proposal(&self, new: NewProposal) -> Result<Proposal, String> {
-        // The app may read files the agent itself may not, so the user sees them before they leave.
-        let direct = new.direct
-            && new.files.iter().all(|file| file.path.is_none())
-            && new.images.iter().all(|image| image.path.is_none())
-            && !self.needs_review(&new.conversation_id, new.writer.as_deref());
-        if !direct && self.is_headless() {
-            return Err(NO_WINDOW.to_owned());
-        }
-        let proposal = Proposal {
+        let mut proposal = Proposal {
             id: uuid::Uuid::new_v4().to_string(),
             conversation_id: new.conversation_id,
             reply_to_message_id: new.reply_to_message_id,
@@ -1534,8 +1738,15 @@ impl AgentHub {
             writer: new.writer,
             session_id: new.session_id,
             created_at: now_millis(),
-            direct,
+            direct: new.direct,
         };
+        if proposal.direct {
+            let state = self.lock();
+            proposal.direct = proposal.may_skip_review(&state, &effective_policy(&state));
+        }
+        if !proposal.direct && self.is_headless() {
+            return Err(NO_WINDOW.to_owned());
+        }
         if is_uploading(&self.lock(), &proposal.conversation_id) {
             return Err(UPLOAD_RUNNING.to_owned());
         }
@@ -1697,8 +1908,8 @@ impl AgentHub {
             }
         };
         let conversation_id = &proposal.conversation_id;
-        effective_policy(&state).can_write(kind, conversation_id)
-            && !needs_review(&state, conversation_id, proposal.writer.as_deref())
+        let policy = effective_policy(&state);
+        policy.can_write(kind, conversation_id) && proposal.may_skip_review(&state, &policy)
     }
 
     /// Lets go of a draft that goes out without a review, as sent. Checked under the lock that
@@ -1736,7 +1947,7 @@ impl AgentHub {
             .into_iter()
             .any(|kind| policy.can_write(kind, conversation_id)),
         };
-        can_write && !needs_review(state, conversation_id, proposal.writer.as_deref())
+        can_write && proposal.may_skip_review(state, &policy)
     }
 
     /// Keeps the draft in place until `queue_uploaded` or `hold`: a message the user writes
@@ -1824,8 +2035,21 @@ impl AgentHub {
         state.deliveries.push_back(Delivery {
             proposal_id: proposal_id.to_owned(),
             outbox_id: outbox_id.to_owned(),
+            local_attachments: None,
             result: None,
         });
+    }
+
+    /// Recent confirmed sends by path, with the writer identity used by write windows.
+    pub fn recent_attachment_sends(&self) -> Vec<(String, Vec<String>)> {
+        self.lock()
+            .deliveries
+            .iter()
+            .rev()
+            .filter(|delivery| matches!(delivery.result, Some(Ok(_))))
+            .filter_map(|delivery| delivery.local_attachments.clone())
+            .take(5)
+            .collect()
     }
 
     /// Does nothing for a message that no draft was tied to.
@@ -1839,6 +2063,10 @@ impl AgentHub {
         else {
             return;
         };
+        // The original send and outbox recovery can finish in either order.
+        if result.is_err() && matches!(delivery.result, Some(Ok(_))) {
+            return;
+        }
         delivery.result = Some(result);
         drop(state);
         self.wake.notify_waiters();
@@ -2050,11 +2278,11 @@ impl AgentHub {
         self.take_readable_outcomes(writers, |_, _| true)
     }
 
-    /// As `take_outcomes`, but only for conversations `readable` still allows by their actual kind.
+    /// As `take_outcomes`, but only those `readable` lets through, by the actual kind of their conversation.
     pub fn take_readable_outcomes(
         &self,
         writers: &[String],
-        readable: impl Fn(&AgentPolicy, &str) -> bool,
+        readable: impl Fn(&AgentPolicy, &UnseenOutcome) -> bool,
     ) -> Vec<UnseenOutcome> {
         let mut state = self.lock();
         let now = Instant::now();
@@ -2077,7 +2305,7 @@ impl AgentHub {
         let visible = state.outcomes.take(writers, |outcome| {
             policy.enabled
                 && policy.can_read_any_kind(&outcome.conversation_id)
-                && readable(&policy, &outcome.conversation_id)
+                && readable(&policy, outcome)
         });
         if !visible.is_empty() {
             self.save_outcomes(&state);
@@ -2393,6 +2621,10 @@ impl AgentHub {
         self.lock().captions.remove(conversation_id);
     }
 
+    pub fn connection_changed(&self, state: LiveConnection) {
+        self.push(EventKind::ConnectionChanged { state });
+    }
+
     pub fn user_typing(&self, conversation_id: &str) {
         self.push(EventKind::UserTyping {
             conversation_id: conversation_id.to_owned(),
@@ -2427,6 +2659,15 @@ impl AgentHub {
             if answers_pending {
                 self.stale_pending(conversation_id);
             }
+            self.push_at(
+                EventKind::OwnMessage {
+                    conversation_id: conversation_id.to_owned(),
+                    message_id: message_id.to_owned(),
+                    sender,
+                    preview: preview.to_owned(),
+                },
+                created_at,
+            );
             return;
         }
         self.push_at(
@@ -2448,6 +2689,13 @@ impl AgentHub {
     /// Identifies this process's event sequence; cursors carry it to detect restarts.
     pub fn events_epoch(&self) -> &str {
         &self.epoch
+    }
+
+    /// Whether events after `since` are gone, or it is no position of this process at all.
+    pub(crate) fn events_gone(&self, since: u64) -> bool {
+        let state = self.lock();
+        let oldest = state.events.front();
+        since > state.last_seq || oldest.is_some_and(|first| first.seq > since.saturating_add(1))
     }
 
     /// Events after `since` with their strict visibility, plus whether the ring buffer had
@@ -2513,8 +2761,20 @@ impl AgentHub {
         )
     }
 
+    /// Events of every type.
     pub async fn wait_events(&self, since: Option<u64>, timeout: Duration) -> (Vec<Event>, u64) {
-        self.wait_events_scoped(since, timeout, Duration::ZERO, None)
+        self.wait_events_scoped(since, timeout, Duration::ZERO, None, None)
+            .await
+    }
+
+    /// Like `wait_events`, only for these types.
+    pub async fn wait_events_of(
+        &self,
+        since: Option<u64>,
+        timeout: Duration,
+        types: &[EventName],
+    ) -> (Vec<Event>, u64) {
+        self.wait_events_scoped(since, timeout, Duration::ZERO, None, Some(types))
             .await
     }
 
@@ -2524,7 +2784,7 @@ impl AgentHub {
         timeout: Duration,
         writers: &[String],
     ) -> (Vec<Event>, u64) {
-        self.wait_events_scoped(since, timeout, Duration::ZERO, Some(writers))
+        self.wait_events_scoped(since, timeout, Duration::ZERO, Some(writers), None)
             .await
     }
 
@@ -2534,8 +2794,9 @@ impl AgentHub {
         timeout: Duration,
         quiet: Duration,
         writers: &[String],
+        types: &[EventName],
     ) -> (Vec<Event>, u64) {
-        self.wait_events_scoped(since, timeout, quiet, Some(writers))
+        self.wait_events_scoped(since, timeout, quiet, Some(writers), Some(types))
             .await
     }
 
@@ -2545,6 +2806,7 @@ impl AgentHub {
         timeout: Duration,
         quiet: Duration,
         writers: Option<&[String]>,
+        types: Option<&[EventName]>,
     ) -> (Vec<Event>, u64) {
         let deadline = tokio::time::Instant::now() + timeout;
         let last_seq = self.lock().last_seq;
@@ -2558,7 +2820,7 @@ impl AgentHub {
             tokio::pin!(notified);
             notified.as_mut().enable();
             let (events, next, quiet_base) =
-                self.events_for_wait(cursor, writers, !quiet.is_zero());
+                self.events_for_wait(cursor, writers, types, !quiet.is_zero());
             if events.is_empty() {
                 cursor = next;
                 if tokio::time::timeout_at(deadline, notified).await.is_err() {
@@ -2829,6 +3091,7 @@ impl AgentHub {
         &self,
         cursor: u64,
         writers: Option<&[String]>,
+        types: Option<&[EventName]>,
         compute_quiet: bool,
     ) -> (Vec<Event>, u64, Option<tokio::time::Instant>) {
         let state = self.lock();
@@ -2837,6 +3100,7 @@ impl AgentHub {
             .events
             .iter()
             .filter(|event| event.seq > cursor)
+            .filter(|event| types.is_none_or(|types| types.contains(&event.kind.name())))
             .filter(|event| event.kind.visible(&self.store, &policy))
             .filter(|event| revision_addressed_to(event, &state, writers))
             .cloned()
@@ -2854,7 +3118,7 @@ impl AgentHub {
 
     #[cfg(test)]
     fn events_after(&self, cursor: u64, writers: Option<&[String]>) -> (Vec<Event>, u64) {
-        let (events, next, _) = self.events_for_wait(cursor, writers, false);
+        let (events, next, _) = self.events_for_wait(cursor, writers, None, false);
         (events, next)
     }
 
@@ -2979,6 +3243,20 @@ impl AgentHub {
         feedback: Option<String>,
         suppress_outcome: bool,
     ) {
+        if proposal.direct
+            && outcome == Outcome::Sent
+            && let Some(writer) = &proposal.writer
+            && let Some(delivery) = state
+                .deliveries
+                .iter_mut()
+                .rev()
+                .find(|d| d.proposal_id == proposal.id)
+        {
+            let paths: Vec<_> = proposal.local_paths().map(str::to_owned).collect();
+            if !paths.is_empty() {
+                delivery.local_attachments = Some((writer.clone(), paths));
+            }
+        }
         push_event(
             state,
             EventKind::ProposalResolved {
@@ -3015,7 +3293,8 @@ impl AgentHub {
         self.wake.notify_waiters();
     }
 
-    fn push_at(&self, kind: EventKind, at: DateTime<Utc>) {
+    /// Records an event that happened at `at`.
+    pub fn push_at(&self, kind: EventKind, at: DateTime<Utc>) {
         push_event_at(&mut self.lock(), kind, at);
         self.wake.notify_waiters();
     }
@@ -3054,13 +3333,18 @@ fn may_upload(state: &HubState, proposal: &Proposal, target: store::OutboxTarget
         store::OutboxTarget::Thread | store::OutboxTarget::Post => crate::ConversationKind::Channel,
     };
     let conversation_id = &proposal.conversation_id;
-    state
+    if !state
         .pending
         .get(conversation_id)
         .is_some_and(|current| current.id == proposal.id)
-        && (!proposal.direct
-            || (effective_policy(state).can_write(kind, conversation_id)
-                && !needs_review(state, conversation_id, proposal.writer.as_deref())))
+    {
+        return false;
+    }
+    if !proposal.direct {
+        return true;
+    }
+    let policy = effective_policy(state);
+    policy.can_write(kind, conversation_id) && proposal.may_skip_review(state, &policy)
 }
 
 fn effective_policy(state: &HubState) -> AgentPolicy {
@@ -3071,17 +3355,27 @@ fn effective_policy(state: &HubState) -> AgentPolicy {
         .filter(|(_, grant)| grant.from_user && grant.until > now)
         .map(|(conversation_id, _)| conversation_id.clone())
         .collect();
-    if !state.policy.enabled && !granted.is_empty() {
+    if !state.policy.enabled && granted.is_empty() {
+        return state.policy.clone();
+    }
+    let copy_blocked = state
+        .store
+        .as_deref()
+        .map(teams_core::copy_blocked_conversations)
+        .unwrap_or_default();
+    if !state.policy.enabled {
         return AgentPolicy {
             enabled: true,
             port: state.policy.port,
             review: state.policy.review,
             granted,
+            copy_blocked,
             ..AgentPolicy::default()
         };
     }
     AgentPolicy {
         granted,
+        copy_blocked,
         ..state.policy.clone()
     }
 }
@@ -3384,6 +3678,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_chat_list_is_not_ready_after_a_break_until_it_was_read_again() {
+        let (hub, _ui, _store) = hub_with(open_policy());
+        let ready = || hub.chat_list_ready(SHORT);
+        for read in [false, true, false, true] {
+            hub.set_chat_list_read(read);
+            assert_eq!(ready().await, read);
+        }
+        hub.set_sign_in_needed(true);
+        assert!(!ready().await);
+    }
+
+    #[tokio::test]
     async fn open_channels_do_not_tell_about_chats_that_are_not_selected() {
         let (hub, _ui, store) = hub_with(AgentPolicy {
             enabled: true,
@@ -3678,6 +3984,52 @@ mod tests {
             .collect();
         assert_eq!(kinds.len(), 3);
         assert_eq!(kinds[1], None);
+    }
+
+    #[test]
+    fn a_window_does_not_cover_a_message_scheduled_after_its_end() {
+        let (hub, _ui, _store) = hub_with(open_policy());
+        let until = now_millis() + chrono::Duration::minutes(15);
+        hub.grant_free_writing("c1", until, None, None, false);
+        let skips = |send_at| {
+            let proposal = hub
+                .add_proposal(NewProposal {
+                    conversation_id: "c1".into(),
+                    text: "later".into(),
+                    send_at: Some(send_at),
+                    ..Default::default()
+                })
+                .unwrap();
+            let state = hub.lock();
+            proposal.may_skip_review(&state, &effective_policy(&state))
+        };
+        assert!(skips(until));
+        assert!(!skips(until + chrono::Duration::minutes(1)));
+        hub.set_policy(AgentPolicy {
+            review: false,
+            ..open_policy()
+        });
+        assert!(skips(until + chrono::Duration::days(1)));
+    }
+
+    #[test]
+    fn a_chat_with_a_copy_ban_is_closed_to_agents() {
+        let (hub, _ui, store) = hub_with(open_policy());
+        let reads = |id| hub.policy().can_read(ConversationKind::Chat, id);
+        assert!(reads("c1") && reads("c2"));
+        store.set_meta("copy_blocked_chats", r#"["c1"]"#).unwrap();
+        hub.grant_free_writing(
+            "c1",
+            Utc::now() + chrono::Duration::minutes(5),
+            None,
+            None,
+            true,
+        );
+        assert!(!reads("c1") && reads("c2"));
+        assert!(!hub.policy().can_read_any_kind("c1"));
+        assert!(!conversation_readable(&store, &hub.policy(), "c1"));
+        store.set_meta("copy_blocked_chats", "[]").unwrap();
+        assert!(reads("c1"));
     }
 
     #[test]
@@ -4455,7 +4807,7 @@ mod tests {
     }
 
     #[test]
-    fn an_image_with_a_path_is_never_direct() {
+    fn an_image_with_a_path_needs_review_by_default() {
         let policy = AgentPolicy {
             review: false,
             ..open_policy()
@@ -4937,6 +5289,7 @@ mod tests {
                 Duration::from_secs(3),
                 Duration::from_millis(250),
                 &[],
+                &EventName::ALL,
             )
             .await;
         emitter.await.unwrap();
@@ -4951,6 +5304,133 @@ mod tests {
             elapsed >= Duration::from_millis(400),
             "expected quiet reset across burst, elapsed={elapsed:?}"
         );
+    }
+
+    fn edited(conversation_id: &str) -> EventKind {
+        EventKind::MessageEdited {
+            conversation_id: conversation_id.to_owned(),
+            message_id: "m1".to_owned(),
+            sender: Some("Ada".to_owned()),
+            own: false,
+            edited_at: Utc::now(),
+            preview: "new text".to_owned(),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_event_reaches_only_who_asked_for_its_type() {
+        let (hub, _events, store) = hub_with(open_policy());
+        seed_chats(&store, &["c1"]);
+        let cursor = hub.last_seq();
+        hub.message_arrived("c1", "theirs", false, Utc::now(), None, "theirs");
+        hub.message_arrived("c1", "mine", true, Utc::now(), None, "mine");
+        hub.push_at(edited("c1"), Utc::now());
+
+        let short = Duration::from_millis(30);
+        let unasked = [EventName::ReactionChanged, EventName::MessageDeleted];
+        let (events, next) = hub.wait_events_of(Some(cursor), short, &unasked).await;
+        assert!(events.is_empty(), "{events:?}");
+        assert_eq!(next, hub.last_seq());
+
+        for (asked, message) in [
+            (EventName::NewMessage, "theirs"),
+            (EventName::OwnMessage, "mine"),
+        ] {
+            let (events, _) = hub.wait_events_of(Some(cursor), short, &[asked]).await;
+            assert_eq!(events.len(), 1);
+            let event = serde_json::to_value(&events[0]).unwrap();
+            assert_eq!(event["type"], asked.as_str());
+            assert_eq!(event["message_id"], message);
+        }
+        assert_eq!(hub.wait_events(Some(cursor), short).await.0.len(), 3);
+    }
+
+    #[test]
+    fn a_caller_that_names_no_known_type_hears_which_there_are() {
+        let parse = |names: &[&str]| {
+            let names: Vec<String> = names.iter().map(|name| (*name).to_owned()).collect();
+            EventName::parse_all(&names)
+        };
+        for names in [&[][..], &["new_message", "new_mesage"]] {
+            let error = parse(names).unwrap_err();
+            for known in EventName::ALL {
+                assert!(error.contains(known.as_str()), "{error}");
+            }
+        }
+        let all = EventName::ALL.map(EventName::as_str);
+        assert_eq!(parse(&all).unwrap(), EventName::ALL);
+    }
+
+    #[tokio::test]
+    async fn the_connection_is_told_only_when_asked_for_and_with_mcp_on() {
+        let (hub, _events, _store) = hub_with(open_policy());
+        let short = Duration::from_millis(30);
+        let asked = [EventName::ConnectionChanged];
+        hub.connection_changed(LiveConnection::Lost);
+        let (events, _) = hub.wait_events_of(Some(0), short, &asked).await;
+        assert_eq!(events.len(), 1);
+        assert_eq!(serde_json::to_value(&events[0]).unwrap()["state"], "lost");
+        let other = [EventName::NewMessage];
+        assert!(
+            hub.wait_events_of(Some(0), short, &other)
+                .await
+                .0
+                .is_empty()
+        );
+
+        hub.set_policy(AgentPolicy::default());
+        let (events, _) = hub.wait_events_of(Some(0), short, &asked).await;
+        assert!(events.is_empty(), "MCP is off");
+    }
+
+    #[tokio::test]
+    async fn an_event_nobody_asked_for_does_not_hold_back_a_quiet_chat() {
+        let (hub, _events, store) = hub_with(open_policy());
+        seed_chats(&store, &["c1"]);
+        let cursor = hub.last_seq();
+        hub.message_arrived("c1", "m1", false, Utc::now(), None, "one");
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        hub.message_arrived("c1", "mine", true, Utc::now(), None, "mine");
+        hub.push_at(
+            EventKind::UserTyping {
+                conversation_id: "c1".to_owned(),
+            },
+            Utc::now(),
+        );
+        let quiet = Duration::from_millis(100);
+        let asked = [EventName::NewMessage];
+        let (events, _) = hub
+            .wait_events_quiet_for(Some(cursor), Duration::ZERO, quiet, &[], &asked)
+            .await;
+        assert_eq!(events.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn edits_and_deletions_in_a_chat_that_is_not_allowed_stay_hidden() {
+        let (hub, _events, store) = hub_with(AgentPolicy {
+            chats: Access::Selected(["c1".to_owned()].into()),
+            channels: Access::None,
+            ..open_policy()
+        });
+        seed_chats(&store, &["c1", "secret"]);
+        let cursor = hub.last_seq();
+        hub.push_at(edited("secret"), Utc::now());
+        hub.push_at(
+            EventKind::MessageDeleted {
+                conversation_id: "secret".to_owned(),
+                message_id: "m2".to_owned(),
+                sender: None,
+                own: false,
+            },
+            Utc::now(),
+        );
+        hub.push_at(edited("c1"), Utc::now());
+        let asked = [EventName::MessageEdited, EventName::MessageDeleted];
+        let (events, _) = hub
+            .wait_events_of(Some(cursor), Duration::from_millis(30), &asked)
+            .await;
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind.conversation_id(), "c1");
     }
 
     #[tokio::test]
@@ -4974,6 +5454,7 @@ mod tests {
                 Duration::from_secs(3),
                 Duration::from_secs(5),
                 &[],
+                &EventName::ALL,
             )
             .await;
 
@@ -4999,6 +5480,7 @@ mod tests {
                 Duration::ZERO,
                 Duration::from_millis(600),
                 &[],
+                &EventName::ALL,
             )
             .await;
         assert!(events.is_empty());
@@ -5010,6 +5492,7 @@ mod tests {
                 Duration::from_millis(350),
                 Duration::from_millis(600),
                 &[],
+                &EventName::ALL,
             )
             .await;
         assert!(events.is_empty());
@@ -5021,6 +5504,7 @@ mod tests {
                 Duration::from_secs(2),
                 Duration::from_millis(600),
                 &[],
+                &EventName::ALL,
             )
             .await;
         let total = arrived.elapsed();
@@ -5055,6 +5539,7 @@ mod tests {
                 Duration::from_secs(2),
                 Duration::from_millis(220),
                 &[],
+                &EventName::ALL,
             )
             .await;
         let elapsed = start.elapsed();
@@ -5099,6 +5584,7 @@ mod tests {
                 Duration::from_secs(2),
                 Duration::from_millis(200),
                 &[],
+                &EventName::ALL,
             )
             .await;
         let elapsed = start.elapsed();
@@ -5143,6 +5629,7 @@ mod tests {
                 Duration::from_secs(2),
                 Duration::from_millis(240),
                 &[],
+                &EventName::ALL,
             )
             .await;
         let waited_from_allowed = allowed_at.elapsed();
@@ -5171,7 +5658,13 @@ mod tests {
         hub.message_arrived("c1", "m1", false, Utc::now(), None, "one");
         let start = tokio::time::Instant::now();
         let (events, next) = hub
-            .wait_events_quiet_for(Some(cursor), Duration::from_secs(2), Duration::ZERO, &[])
+            .wait_events_quiet_for(
+                Some(cursor),
+                Duration::from_secs(2),
+                Duration::ZERO,
+                &[],
+                &EventName::ALL,
+            )
             .await;
         assert_eq!(events.len(), 1);
         assert_eq!(next, events[0].seq);
@@ -5185,6 +5678,7 @@ mod tests {
                 Duration::from_secs(2),
                 Duration::from_millis(120),
                 &[],
+                &EventName::ALL,
             )
             .await;
         assert_eq!(events.len(), 1);

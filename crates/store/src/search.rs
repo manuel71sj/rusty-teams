@@ -4,7 +4,7 @@ use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
 use crate::error::Result;
-use crate::models::{ConversationHit, MessageRecord, SearchHit};
+use crate::models::{ConversationHit, MessageRecord, SearchHit, resolved_name};
 use crate::sidebar::folded_name;
 use crate::store::{Store, json_ids};
 use crate::text::plain_text;
@@ -12,9 +12,14 @@ use crate::time::{from_millis, to_millis};
 
 const SNIPPET_TOKENS: i64 = 12;
 const SENDER_FILTER: &str = "from:";
-// Removed conversations keep their cached history, but must not take a slot in the result limit.
-const LISTED_CONVERSATION: &str = "(k.conversation_id IN (SELECT id FROM chats)
-    OR k.conversation_id IN (SELECT id FROM channels))";
+// Hidden conversations keep their cached history, but must not take a slot in the result limit.
+// A message that a rule blocked is found only by its sender. The mark is the one of
+// `teams_core::PolicyMark`, JSON inside JSON.
+const LISTED_CONVERSATION: &str = r#"(k.conversation_id IN (SELECT id FROM chats)
+    OR k.conversation_id IN (SELECT id FROM channels))
+    AND (instr(m.attachments_json, 'rusty-teams.policy-mark') = 0
+    OR instr(m.attachments_json, '\"blocked\":true') = 0
+    OR m.sender_id = (SELECT value FROM meta WHERE key = 'me_user_id'))"#;
 
 // bm25 is lower for a better match. The text counts more than the sender, and a message of today
 // three times as much as a very old one, two times after a month.
@@ -89,9 +94,21 @@ pub(crate) fn index_message(
 }
 
 pub(crate) fn backfill(transaction: &Transaction<'_>) -> Result<()> {
-    let mut statement = transaction.prepare(
-        "SELECT conversation_id, message_id, sender_name, body_html FROM messages WHERE deleted = 0",
-    )?;
+    index_where(transaction, "deleted = 0")
+}
+
+/// Words with formatting inside were indexed in pieces.
+pub(crate) fn reindex_formatted(transaction: &Transaction<'_>) -> Result<()> {
+    index_where(
+        transaction,
+        &format!("deleted = 0 AND {}", crate::text::HAS_INLINE_TAGS),
+    )
+}
+
+fn index_where(transaction: &Transaction<'_>, condition: &str) -> Result<()> {
+    let mut statement = transaction.prepare(&format!(
+        "SELECT conversation_id, message_id, sender_name, body_html FROM messages WHERE {condition}",
+    ))?;
     let rows = statement
         .query_map([], |row| {
             Ok(MessageRecord {
@@ -187,7 +204,7 @@ fn search_hit(row: &Row<'_>) -> rusqlite::Result<SearchHit> {
     Ok(SearchHit {
         conversation_id: row.get(0)?,
         message_id: row.get(1)?,
-        sender_name: row.get(2)?,
+        sender_name: resolved_name(row.get(2)?),
         created_at: from_millis(row.get(3)?),
         snippet: row.get(4)?,
         sender_id: row.get(5)?,

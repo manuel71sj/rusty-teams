@@ -1,11 +1,15 @@
 use std::time::Instant;
 
 use app_ui_kit::render::elements::emoji_text;
+use app_ui_kit::spoken::{SpokenControl as _, counted, joined, read_text};
+use calling::VideoKey;
+use calling::together::TOGETHER_BOT_MRI;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     popover::Popover,
+    spinner::Spinner,
     tooltip::Tooltip,
     v_flex,
 };
@@ -14,7 +18,7 @@ use gpui_kit::*;
 
 use super::avatar::person_avatar;
 use super::call_organizer::render_focus_stage;
-use super::call_view::{own_tile, person_tile};
+use super::call_view::{own_tile, person_tile, picture_filling};
 use super::widgets::icon;
 use crate::app_state::AppState;
 use crate::call::{
@@ -89,6 +93,10 @@ fn without_video_chip(app: &Entity<AppState>, model: &CallModel) -> Option<AnyEl
         return None;
     }
     let app = app.clone();
+    let without_video = tr_with(
+        "calls.layout.without_video",
+        &[("count", &count.to_string())],
+    );
     Some(
         div()
             .absolute()
@@ -105,12 +113,11 @@ fn without_video_chip(app: &Entity<AppState>, model: &CallModel) -> Option<AnyEl
                     .tooltip(|window, cx| {
                         Tooltip::new(tr("calls.layout.show_without_video")).build(window, cx)
                     })
+                    .button_named(without_video.clone())
+                    .aria_description(tr("calls.layout.show_without_video"))
                     .child(icon(IconName::VideoOff, 15., theme::white()))
-                    .child(tr_with(
-                        "calls.layout.without_video",
-                        &[("count", &count.to_string())],
-                    ))
-                    .on_click(move |_, _, cx| {
+                    .child(without_video)
+                    .on_press(move |_, _, cx| {
                         app.update(cx, |state, cx| state.toggle_call_hide_no_video(cx))
                     }),
             )
@@ -137,8 +144,9 @@ fn show_me_pill(app: &Entity<AppState>, model: &CallModel, bottom: f32) -> Optio
                         Tooltip::new(tr("calls.layout.show_me")).build(window, cx)
                     })
                     .child(icon(IconName::Eye, 15., theme::white()))
+                    .button_named(tr("calls.layout.show_me"))
                     .child(tr("common.you"))
-                    .on_click(move |_, _, cx| {
+                    .on_press(move |_, _, cx| {
                         app.update(cx, |state, cx| state.set_call_hide_me(false, cx))
                     }),
             )
@@ -175,6 +183,8 @@ fn chat_bubbles(
                 let id = SharedString::from(format!("call-bubble-{}", bubble.id));
                 h_flex()
                     .id(id.clone())
+                    .button_named(joined([bubble.name.clone(), bubble.text.clone()]))
+                    .aria_description(tr("calls.chrome.open_chat"))
                     .max_w(px(width))
                     .pl(px(6.))
                     .pr(px(14.))
@@ -210,7 +220,7 @@ fn chat_bubbles(
                                     .child(emoji_text(bubble.text.clone())),
                             ),
                     )
-                    .on_click(move |_, _, cx| {
+                    .on_press(move |_, _, cx| {
                         app.update(cx, |state, cx| {
                             if state.call_chat_thread().is_none() {
                                 state.toggle_call_chat(cx);
@@ -241,7 +251,7 @@ fn fullscreen_hint(call: &ActiveCall, now: Instant, bottom: f32) -> Option<AnyEl
                 .child(
                     dark_chip()
                         .h(px(32.))
-                        .child(tr("calls.layout.fullscreen_hint")),
+                        .child(read_text("hint", tr("calls.layout.fullscreen_hint"))),
                 )
                 .into_any_element()
         })
@@ -303,6 +313,7 @@ fn overflow_tile(
         .offset(px(8.))
         .trigger(
             Button::new("call-hidden")
+                .accessibility_label(counted(&tr("calls.gallery.show_more_people"), hidden.len()))
                 .ghost()
                 .p_0()
                 .w(px(size.width))
@@ -323,6 +334,7 @@ fn overflow_tile(
                     let pinned_mri = mri.clone();
                     h_flex()
                         .id(SharedString::from(format!("call-hidden-{mri}")))
+                        .button_named(joined([name.clone(), tr("calls.organizer.pin_for_me")]))
                         .flex_none()
                         .w_full()
                         .px(px(8.))
@@ -339,7 +351,7 @@ fn overflow_tile(
                             HIDDEN_AVATAR,
                         ))
                         .child(div().min_w_0().flex_1().truncate().child(name.clone()))
-                        .on_click(move |_, window, cx| {
+                        .on_press(move |_, window, cx| {
                             app_for_click
                                 .update(cx, |state, cx| state.toggle_call_pin(&pinned_mri, cx));
                             popover
@@ -362,7 +374,7 @@ fn own_slot(model: &CallModel, shown: &[&Tile]) -> usize {
     }
 }
 
-fn rows_of(cells: Vec<AnyElement>, columns: usize) -> Vec<Div> {
+fn rows_of(cells: Vec<AnyElement>, columns: usize, gap: f32) -> Vec<Div> {
     let mut rows = Vec::new();
     let mut remaining = cells.into_iter();
     loop {
@@ -370,7 +382,7 @@ fn rows_of(cells: Vec<AnyElement>, columns: usize) -> Vec<Div> {
         if row.is_empty() {
             return rows;
         }
-        rows.push(h_flex().gap(px(TILE_GAP)).justify_center().children(row));
+        rows.push(h_flex().gap(px(gap)).justify_center().children(row));
     }
 }
 
@@ -395,13 +407,15 @@ fn pager_button(
         .items_center()
         .justify_center()
         .rounded_full()
+        .button_named(tooltip.clone())
+        .aria_disabled(!enabled)
         .child(icon(glyph, PAGER_ICON, color))
         .when(enabled, |button| {
             button
                 .cursor_pointer()
                 .hover(|button| button.bg(theme::row_hover()))
                 .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
-                .on_click(move |_, _, cx| {
+                .on_press(move |_, _, cx| {
                     app.update(cx, |state, cx| state.turn_call_gallery_page(forward, cx));
                 })
         })
@@ -409,6 +423,7 @@ fn pager_button(
 }
 
 fn gallery_pager(app: &Entity<AppState>, page: usize, pages: usize) -> AnyElement {
+    let position = format!("{} / {}", page + 1, pages);
     h_flex()
         .debug_selector(|| GALLERY_PAGER_TAG.into())
         .h(px(PAGER_HEIGHT))
@@ -427,11 +442,13 @@ fn gallery_pager(app: &Entity<AppState>, page: usize, pages: usize) -> AnyElemen
         ))
         .child(
             div()
+                .id("call-gallery-page")
+                .text_reading(position.clone())
                 .min_w(px(40.))
                 .text_center()
                 .text_size(px(12.))
                 .text_color(theme::text_soft())
-                .child(format!("{} / {}", page + 1, pages)),
+                .child(position),
         )
         .child(pager_button(
             app,
@@ -493,7 +510,7 @@ fn gallery_body(
         .items_center()
         .justify_center()
         .gap(px(TILE_GAP))
-        .children(rows_of(tiles, grid.columns))
+        .children(rows_of(tiles, grid.columns, TILE_GAP))
         .when(paged, |body| {
             body.child(gallery_pager(app, page.page, page.pages))
         })
@@ -572,9 +589,13 @@ fn people_strip(
     state: &AppState,
     model: &CallModel,
     now: Instant,
-    stage: (f32, f32),
+    split: StripSplit<'_>,
 ) -> Stateful<Div> {
-    let StripSplit { others, plan } = strip_split(model, stage);
+    let StripSplit {
+        others,
+        plan,
+        side_columns,
+    } = split;
     let size = TileSize::sixteen_by_nine(plan.tile_width);
     let shown = &others[..plan.overflow.shown];
     let mut cells: Vec<AnyElement> = shown
@@ -605,14 +626,18 @@ fn people_strip(
             &others[plan.overflow.shown..],
         ));
     }
-    h_flex()
+    let strip = match side_columns {
+        Some(columns) => v_flex()
+            .h_full()
+            .children(rows_of(cells, columns, STRIP_GAP)),
+        None => h_flex().w_full().children(cells),
+    };
+    strip
         .id("call-strip")
         .debug_selector(|| "shell/islands/main/call-stage/share-strip".into())
         .flex_none()
-        .w_full()
         .justify_center()
         .gap(px(STRIP_GAP))
-        .children(cells)
 }
 
 fn share_body(
@@ -624,16 +649,23 @@ fn share_body(
     layout: CallLayout,
     stage: (f32, f32),
 ) -> AnyElement {
-    v_flex()
-        .id("call-share-body")
+    let split = (layout != CallLayout::Content).then(|| strip_split(model, stage));
+    let beside = (split.as_ref()).is_some_and(|split| split.side_columns.is_some());
+    let strip = split.map(|split| people_strip(app, state, model, now, split));
+    let body = if beside {
+        h_flex()
+            .child(h_flex().flex_1().min_w_0().h_full().child(share))
+            .children(strip)
+    } else {
+        v_flex()
+            .children(strip)
+            .child(h_flex().flex_1().min_h_0().w_full().child(share))
+    };
+    body.id("call-share-body")
         .absolute()
         .inset_0()
         .p(px(GRID_PADDING))
         .gap(px(STRIP_GAP))
-        .when(layout != CallLayout::Content, |column| {
-            column.child(people_strip(app, state, model, now, stage))
-        })
-        .child(h_flex().flex_1().min_h_0().w_full().child(share))
         .into_any_element()
 }
 
@@ -665,13 +697,36 @@ fn content_aside_body(
                             .inset_0()
                             .occlude()
                             .cursor_pointer()
-                            .on_click(move |_, _, cx| {
+                            .button_named(tr("calls.stage.shared_content"))
+                            .on_press(move |_, _, cx| {
                                 app.update(cx, |state, cx| state.set_call_content_aside(false, cx))
                             }),
                     ),
             ),
         )
         .child(div().relative().flex_1().min_h_0().w_full().child(people))
+        .into_any_element()
+}
+
+fn together_body(call: &ActiveCall, now: Instant) -> AnyElement {
+    let key = VideoKey::Person(TOGETHER_BOT_MRI.to_owned());
+    let title = tr("calls.together.title");
+    let picture = match call.pictures.live(&key, now) {
+        Some(image) => picture_filling(image)
+            .object_fit(ObjectFit::Contain)
+            .into_any_element(),
+        None => Spinner::new().into_any_element(),
+    };
+    h_flex()
+        .id("call-together")
+        .debug_selector(|| "call-together".into())
+        .group_named(title)
+        .absolute()
+        .inset_0()
+        .p(px(GRID_PADDING))
+        .items_center()
+        .justify_center()
+        .child(picture)
         .into_any_element()
 }
 
@@ -705,13 +760,16 @@ pub(super) fn stage_region(
     } else {
         OVERLAY_INSET
     };
-    let shows_people = hold.is_none() && !(share_stage.is_some() && layout == CallLayout::Content);
+    let shows_people = hold.is_none()
+        && layout != CallLayout::Together
+        && !(share_stage.is_some() && layout == CallLayout::Content);
     let body = match (hold, share_stage) {
         (Some(hold), _) => v_flex().absolute().inset_0().child(hold).into_any_element(),
         (None, Some(share)) if !aside => share_body(app, state, model, now, share, layout, stage),
         (None, share) => {
             let people = match layout {
                 CallLayout::Speaker => speaker_body(app, state, model, now, people_stage),
+                CallLayout::Together => together_body(call, now),
                 _ => gallery_body(app, state, model, now, people_stage),
             };
             match share {

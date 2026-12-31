@@ -1,5 +1,6 @@
 //! Managed sign-in browser for Linux and macOS.
 
+use app_base::diagnostics::SessionDiagnostics;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
@@ -49,6 +50,7 @@ pub struct BrowserHost(Arc<Host>);
 
 struct Host {
     account: Account,
+    log: SessionDiagnostics,
     context: TeamsContext,
     ui_events: mpsc::UnboundedSender<BackendEvent>,
     browser: OnceLock<browser::Browser>,
@@ -124,17 +126,26 @@ impl BrowserHost {
     /// `ui_events` carries the splash and banner updates into the session's event loop.
     pub fn new(
         account: Account,
+        log: SessionDiagnostics,
         context: TeamsContext,
         ui_events: mpsc::UnboundedSender<BackendEvent>,
         stale_guest_logins: Vec<String>,
         in_guest_org: bool,
     ) -> BrowserHost {
         let typed_email = TypedEmail::new(AccountContext::path(&account), context, in_guest_org);
-        BrowserHost::with_typed_email(account, context, ui_events, stale_guest_logins, typed_email)
+        BrowserHost::with_typed_email(
+            account,
+            log,
+            context,
+            ui_events,
+            stale_guest_logins,
+            typed_email,
+        )
     }
 
     fn with_typed_email(
         account: Account,
+        log: SessionDiagnostics,
         context: TeamsContext,
         ui_events: mpsc::UnboundedSender<BackendEvent>,
         stale_guest_logins: Vec<String>,
@@ -142,6 +153,7 @@ impl BrowserHost {
     ) -> BrowserHost {
         BrowserHost(Arc::new(Host {
             account,
+            log,
             context,
             ui_events,
             browser: OnceLock::new(),
@@ -247,7 +259,7 @@ impl BrowserHost {
         };
         let visible = browser.is_visible_managed();
         if force && visible {
-            bring_login_window_forward(browser);
+            bring_login_window_forward(browser, self.0.log.clone());
             return;
         }
         let busy = browser.is_busy();
@@ -274,7 +286,7 @@ impl BrowserHost {
             if host.0.context == TeamsContext::Work {
                 let _ = browser.close_app_tabs(browser::App::Personal).await;
             }
-            match open_login_window(&browser).await {
+            match open_login_window(&browser, &host.0.log).await {
                 Ok(()) => {
                     host.set_login_launch(LoginLaunch::Shown);
                     host.publish_sign_in(BrowserSignInState::AwaitingSignIn);
@@ -483,7 +495,7 @@ impl BrowserHost {
                         let sign_in = browser.personal_sign_in(tab).await;
                         let seen = (sign_in.ready, sign_in.account.is_some());
                         if noted_sign_in.replace(seen) != Some(seen) {
-                            app_base::diagnostics::record(format!(
+                            self.0.log.record(format!(
                                 "browser_sign_in: Teams Free is open, token ready: {}, account named: {}",
                                 seen.0, seen.1
                             ));
@@ -494,7 +506,7 @@ impl BrowserHost {
                 }
             };
             if let Some(account) = follow.step(&sign_in) {
-                app_base::diagnostics::record(
+                self.0.log.record(
                     "browser_sign_in: the work window signed in to Teams Free, following the personal account",
                 );
                 // As on a refused consumer token: the app owns the context write and the
@@ -547,8 +559,12 @@ impl BrowserHost {
     }
 
     /// The work or personal Teams Free browser, with account- and context-scoped profile names.
-    /// Personal opens `teams.live.com` and never parks: it has no MSAL cache to check (ADR 0031).
-    pub fn start(&self, store: Arc<store::Store>) -> Arc<dyn session::Transport> {
+    /// Personal opens `teams.live.com`, whose idle page gets light (`linux_park_personal`, ADR 0067).
+    pub fn start(
+        &self,
+        store: Arc<store::Store>,
+        cached_user: session::ExpectedUser,
+    ) -> Arc<dyn session::Transport> {
         let (account, context) = (&self.0.account, self.0.context);
         let personal = context == TeamsContext::Personal;
         let candidates = account.port_candidates(browser::DEFAULT_PORT);
@@ -568,7 +584,7 @@ impl BrowserHost {
                 return Arc::new(browser::PipeTransport::without_browser());
             }
         };
-        let endpoint = &endpoint(browser.config().port);
+        let endpoint = &endpoint(browser.config().port());
         let expected_personal_account = if personal {
             AccountContext::path(&self.0.account)
                 .map(|path| AccountContext::load(&path).personal_account)
@@ -712,7 +728,7 @@ impl BrowserHost {
                     browser::BrowserEvent::Started | browser::BrowserEvent::Restarted => {
                         if supervisor_browser.port_taken().await {
                             let error =
-                                browser::BrowserError::PortTaken(supervisor_browser.config().port);
+                                browser::BrowserError::PortTaken(supervisor_browser.config().port());
                             log::warn!("{error}: not using it");
                             host.publish_sign_in(BrowserSignInState::Failed(describe_browser_error(&error)));
                             continue;
@@ -727,12 +743,19 @@ impl BrowserHost {
                 }
             }
         });
-        // Parking navigates over a raw CDP transport, so Chromium Work browsers only.
-        if browser.bidi().is_none() && !personal {
+        // Parking navigates over a raw CDP transport, so Chromium browsers only.
+        if browser.bidi().is_none() && personal {
+            crate::linux_park_personal::spawn(
+                park.clone(),
+                browser.clone(),
+                endpoint,
+                self.0.log.clone(),
+            );
+        } else if browser.bidi().is_none() {
             let host = self.clone();
             let on_guest_tenant = move || host.guest_session_tenant().is_some();
             #[cfg(target_os = "macos")]
-            crate::mac_open_browser::spawn(browser.clone());
+            crate::mac_open_browser::spawn(browser.clone(), self.0.log.clone());
             linux_park::spawn(park.clone(), browser.clone(), endpoint, on_guest_tenant);
         }
         if !personal {
@@ -741,12 +764,14 @@ impl BrowserHost {
             linux_park::spawn_sleep(park.clone(), browser.clone(), personal, on_guest_tenant);
         }
         Arc::new(LinuxTransport::new(
+            self.0.log.clone(),
             endpoint,
             browser,
             init_done_rx,
             headless_notify,
             park,
             expected_personal_account,
+            (!personal).then_some(cached_user),
         ))
     }
 
@@ -781,19 +806,19 @@ impl crate::browser_control::BrowserControl for BrowserHost {
                 tokio::time::timeout(CARRY_TIMEOUT, host.carry_personal_session_now(live.clone()))
                     .await;
             if outcome.is_err() {
-                app_base::diagnostics::record(
-                    "browser_sign_in: personal session handoff timed out",
-                );
-                let stopped = live.stop_personal().await;
+                host.0
+                    .log
+                    .record("browser_sign_in: personal session handoff timed out");
+                let stopped = live.stop_personal(&host.0.log).await;
                 if stopped {
                     host.restore_failed_carry(&live).await;
                 } else if let Some(personal) = live.personal_browser() {
                     // The copy browser is still up, so restore on that instance instead of
                     // leaving a partial write in place.
                     let restored = host.restore_personal_cookies(&personal, &live).await;
-                    let stopped = live.stop_personal().await;
+                    let stopped = live.stop_personal(&host.0.log).await;
                     if stopped && !restored && !live.profile_existed.load(Ordering::SeqCst) {
-                        live.discard_if_written();
+                        live.discard_if_written(&host.0.log);
                     }
                 }
             }
@@ -817,7 +842,7 @@ struct CarryLive {
 impl CarryLive {
     /// Stops the personal browser this copy started. The handle stays until the stop finishes, so a
     /// timeout during stop can try again instead of treating a missing handle as already stopped.
-    async fn stop_personal(&self) -> bool {
+    async fn stop_personal(&self, log: &SessionDiagnostics) -> bool {
         let personal = self
             .personal
             .lock()
@@ -832,7 +857,7 @@ impl CarryLive {
             match personal.stop_or_kill().await {
                 Ok(()) => true,
                 Err(error) => {
-                    app_base::diagnostics::record(format!(
+                    log.record(format!(
                         "browser_sign_in: personal profile still running after a failed session handoff: {error}"
                     ));
                     false
@@ -855,7 +880,7 @@ impl CarryLive {
             .clone()
     }
 
-    fn discard_if_written(&self) {
+    fn discard_if_written(&self, log: &SessionDiagnostics) {
         if !self.wrote.load(Ordering::SeqCst)
             || self.written_ok.load(Ordering::SeqCst)
             || self.carried.load(Ordering::SeqCst)
@@ -868,7 +893,7 @@ impl CarryLive {
             .unwrap_or_else(|error| error.into_inner())
             .clone()
         {
-            discard_personal_profile(&profile);
+            discard_personal_profile(&profile, log);
         }
     }
 
@@ -898,7 +923,7 @@ impl BrowserHost {
             .map(str::trim)
             .is_none_or(|account| account.is_empty())
         {
-            app_base::diagnostics::record(
+            self.0.log.record(
                 "browser_sign_in: Teams Free cookies stay put until the work profile names the handoff account",
             );
             return;
@@ -921,7 +946,7 @@ impl BrowserHost {
                     Some(account),
                 )
             }) {
-                app_base::diagnostics::record(
+                self.0.log.record(
                     "browser_sign_in: Teams Free cookies stay put until the work profile names the handoff account",
                 );
                 return;
@@ -931,7 +956,7 @@ impl BrowserHost {
         let cookies = match work.cookies().await {
             Ok(cookies) => cookies,
             Err(error) => {
-                app_base::diagnostics::record(format!(
+                self.0.log.record(format!(
                     "browser_sign_in: personal session cookies not read: {error}"
                 ));
                 return;
@@ -942,9 +967,9 @@ impl BrowserHost {
             .map_or(0, |elapsed| elapsed.as_secs());
         let Some(params) = session::personal_handoff::personal_session_cookies(&cookies, now_secs)
         else {
-            app_base::diagnostics::record(
-                "browser_sign_in: work browser had no Teams Free session to carry",
-            );
+            self.0
+                .log
+                .record("browser_sign_in: work browser had no Teams Free session to carry");
             return;
         };
         let count = params["cookies"].as_array().map_or(0, Vec::len);
@@ -964,10 +989,10 @@ impl BrowserHost {
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = Some(personal.clone());
         if let Err(error) = personal.ensure_running().await {
-            app_base::diagnostics::record(format!(
+            self.0.log.record(format!(
                 "browser_sign_in: personal profile not started for the session handoff: {error}"
             ));
-            live.stop_personal().await;
+            live.stop_personal(&self.0.log).await;
             return;
         }
         match personal.cookies().await {
@@ -978,10 +1003,10 @@ impl BrowserHost {
                     .unwrap_or_else(|error| error.into_inner()) = Some(snapshot);
             }
             Err(error) => {
-                app_base::diagnostics::record(format!(
+                self.0.log.record(format!(
                     "browser_sign_in: personal profile cookies not read before the session handoff: {error}"
                 ));
-                live.stop_personal().await;
+                live.stop_personal(&self.0.log).await;
                 return;
             }
         }
@@ -993,30 +1018,30 @@ impl BrowserHost {
         }
         if written.is_err() {
             let restored = self.restore_personal_cookies(&personal, &live).await;
-            let stopped = live.stop_personal().await;
+            let stopped = live.stop_personal(&self.0.log).await;
             match written {
                 Err(error) => {
-                    app_base::diagnostics::record(format!(
+                    self.0.log.record(format!(
                         "browser_sign_in: personal session handoff failed: {error}"
                     ));
                 }
                 Ok(()) => {}
             }
             if stopped && !restored && !live.profile_existed.load(Ordering::SeqCst) {
-                live.discard_if_written();
+                live.discard_if_written(&self.0.log);
             }
             return;
         }
-        let stopped = live.stop_personal().await;
+        let stopped = live.stop_personal(&self.0.log).await;
         match (written, stopped) {
             (Ok(()), true) => {
                 live.carried.store(true, Ordering::SeqCst);
-                app_base::diagnostics::record(format!(
+                self.0.log.record(format!(
                     "browser_sign_in: carried {count} Teams Free cookies into the personal profile"
                 ));
             }
             (_, false) => {
-                app_base::diagnostics::record(
+                self.0.log.record(
                     "browser_sign_in: personal session handoff left the profile in place because the browser did not stop",
                 );
             }
@@ -1032,7 +1057,7 @@ impl BrowserHost {
         }
         let Some(config) = account_browser_config(&self.0.account, TeamsContext::Personal) else {
             if !live.profile_existed.load(Ordering::SeqCst) {
-                live.discard_if_written();
+                live.discard_if_written(&self.0.log);
             }
             return;
         };
@@ -1043,7 +1068,7 @@ impl BrowserHost {
             .unwrap_or_else(|error| error.into_inner()) = Some(personal.clone());
         if personal.ensure_running().await.is_err() {
             if !live.profile_existed.load(Ordering::SeqCst) {
-                live.discard_if_written();
+                live.discard_if_written(&self.0.log);
             }
             return;
         }
@@ -1051,9 +1076,9 @@ impl BrowserHost {
         if !restored {
             restored = self.restore_personal_cookies(&personal, live).await;
         }
-        let stopped = live.stop_personal().await;
+        let stopped = live.stop_personal(&self.0.log).await;
         if stopped && !restored && !live.profile_existed.load(Ordering::SeqCst) {
-            live.discard_if_written();
+            live.discard_if_written(&self.0.log);
         }
     }
 
@@ -1087,11 +1112,11 @@ impl BrowserHost {
 
 /// Drops a personal profile that received a partial or unverified cookie copy, so the next
 /// start asks to sign in instead of reusing a half-written Microsoft session.
-fn discard_personal_profile(profile: &str) {
+fn discard_personal_profile(profile: &str, log: &SessionDiagnostics) {
     if let Err(error) = std::fs::remove_dir_all(profile)
         && error.kind() != std::io::ErrorKind::NotFound
     {
-        app_base::diagnostics::record(format!(
+        log.record(format!(
             "browser_sign_in: personal profile not cleared after a failed session handoff: {error}"
         ));
     }
@@ -1248,23 +1273,26 @@ fn unix_millis() -> u64 {
 /// the old one is killed. When that fails too, the hidden browser starts again: without it the
 /// app has no Teams tab at all and waits minutes for the next sign-in prompt, while the
 /// banner's sign-in action can still open the window.
-async fn open_login_window(browser: &browser::Browser) -> Result<(), browser::BrowserError> {
+async fn open_login_window(
+    browser: &browser::Browser,
+    log: &SessionDiagnostics,
+) -> Result<(), browser::BrowserError> {
     let Err(first) = browser.login_window().await else {
         return Ok(());
     };
-    app_base::diagnostics::record(format!(
+    log.record(format!(
         "browser_sign_in: window did not open ({first}), trying again"
     ));
     let _ = browser.stop_or_kill().await;
     let Err(second) = browser.login_window().await else {
         return Ok(());
     };
-    app_base::diagnostics::record(format!(
+    log.record(format!(
         "browser_sign_in: window did not open again ({second}), back to the hidden browser"
     ));
     let _ = browser.stop_or_kill().await;
     if let Err(error) = browser.headless().await {
-        app_base::diagnostics::record(format!(
+        log.record(format!(
             "browser_sign_in: hidden browser did not start: {error}"
         ));
     }
@@ -1272,10 +1300,10 @@ async fn open_login_window(browser: &browser::Browser) -> Result<(), browser::Br
 }
 
 /// The banner's Sign in while the window is open: it may be hidden behind other windows.
-fn bring_login_window_forward(browser: browser::Browser) {
+fn bring_login_window_forward(browser: browser::Browser, log: SessionDiagnostics) {
     app_base::runtime::handle().spawn(async move {
         let pid = browser.show_login_window().await;
-        app_base::diagnostics::record(format!(
+        log.record(format!(
             "browser_sign_in: bring the open window forward (pid {pid:?})"
         ));
         #[cfg(target_os = "macos")]
@@ -1503,30 +1531,36 @@ fn endpoint(port: u16) -> String {
 }
 
 struct LinuxTransport {
+    log: SessionDiagnostics,
     inner: Arc<dyn session::Transport>,
     browser: browser::Browser,
     init_done: watch::Receiver<bool>,
     headless_notify: Arc<Notify>,
     park: Arc<ParkClock>,
     expected_personal_account: Option<String>,
+    expected_user: Option<session::ExpectedUser>,
 }
 
 impl LinuxTransport {
     fn new(
+        log: SessionDiagnostics,
         endpoint: &str,
         browser: browser::Browser,
         init_done: watch::Receiver<bool>,
         headless_notify: Arc<Notify>,
         park: Arc<ParkClock>,
         expected_personal_account: Option<String>,
+        expected_user: Option<session::ExpectedUser>,
     ) -> Self {
         LinuxTransport {
+            log,
             inner: browser::session_transport(&browser, endpoint),
             browser,
             init_done,
             headless_notify,
             park,
             expected_personal_account,
+            expected_user,
         }
     }
 
@@ -1535,7 +1569,7 @@ impl LinuxTransport {
             personal_profile_check(&self.browser, self.expected_personal_account.as_deref()).await;
         match check {
             session::PersonalAccountCheck::Match => {}
-            session::PersonalAccountCheck::Mismatch => app_base::diagnostics::record(
+            session::PersonalAccountCheck::Mismatch => self.log.record(
                 "browser_sign_in: the Teams Free profile is signed in to a different Microsoft account",
             ),
             session::PersonalAccountCheck::Unverified => {}
@@ -1554,7 +1588,7 @@ impl LinuxTransport {
         if !self.browser.port_taken().await {
             return Ok(());
         }
-        let port = self.browser.config().port;
+        let port = self.browser.config().port();
         Err(session::Error::NoBrowser {
             endpoint: format!("127.0.0.1:{port}"),
             reason: browser::BrowserError::PortTaken(port).to_string(),
@@ -1569,13 +1603,17 @@ impl LinuxTransport {
             .wake_from_sleep(parked)
             .await
             .map_err(|error| session::Error::NoBrowser {
-                endpoint: format!("127.0.0.1:{}", self.browser.config().port),
+                endpoint: format!("127.0.0.1:{}", self.browser.config().port()),
                 reason: error.to_string(),
             })
     }
 }
 
 impl session::Transport for LinuxTransport {
+    fn expected_user(&self) -> Option<String> {
+        self.expected_user.as_ref().and_then(|user| user())
+    }
+
     fn supports_cdp(&self) -> bool {
         self.inner.supports_cdp()
     }
@@ -1598,7 +1636,7 @@ impl session::Transport for LinuxTransport {
                     return Ok(());
                 }
                 return Err(session::Error::NoBrowser {
-                    endpoint: format!("127.0.0.1:{}", self.browser.config().port),
+                    endpoint: format!("127.0.0.1:{}", self.browser.config().port()),
                     reason: "the sleeping browser profile is missing".into(),
                 });
             }
@@ -1630,7 +1668,7 @@ impl session::Transport for LinuxTransport {
                         }
                         PersonalCheckWait::Wait => {
                             if !logged_unverified {
-                                app_base::diagnostics::record(
+                                self.log.record(
                                     "browser_sign_in: the Teams Free profile could not verify the expected Microsoft account",
                                 );
                                 logged_unverified = true;
@@ -1726,7 +1764,20 @@ impl session::Transport for LinuxTransport {
         })
     }
 
+    fn lease_page(&self, app: session::App) -> session::BoxFuture<'_, Option<session::PageLease>> {
+        Box::pin(async move {
+            match app {
+                session::App::Personal => Some(self.park.lease().await),
+                session::App::Teams => None,
+            }
+        })
+    }
+
     fn hold(&self, app: session::App, held: bool) {
+        if !held && app == session::App::Personal {
+            // What ends a call would still run in the page, so the quiet period starts first.
+            self.park.touch();
+        }
         self.park.hold(held);
         self.inner.hold(app, held)
     }
@@ -1930,6 +1981,7 @@ mod tests {
         let (ui_events, _ui_events) = mpsc::unbounded_channel();
         let host = BrowserHost::with_typed_email(
             Account::default(),
+            SessionDiagnostics::default(),
             TeamsContext::Work,
             ui_events,
             Vec::new(),

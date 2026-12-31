@@ -1,18 +1,23 @@
 pub mod actions;
+pub mod breakout_actions;
+pub mod busy_on_busy;
 pub mod calendar;
 pub mod caption_attribution;
+pub mod chat_call;
 pub mod consult;
 pub mod device_name;
 pub mod end_actions;
 pub mod features;
 pub mod headset_buttons;
 pub mod history;
+pub mod incoming_noise;
 pub mod join;
 pub mod launcher;
 pub mod list;
 pub mod meeting_create;
 pub mod meeting_edit;
 pub(crate) mod meeting_switch;
+pub mod merge;
 pub mod outlook_reminders;
 pub mod people_actions;
 pub mod prejoin;
@@ -28,13 +33,14 @@ pub mod speed_dial;
 pub mod summary;
 pub mod system_mic;
 pub mod target;
+pub mod together_actions;
 pub mod view_actions;
 
 pub use app_call_model::{
     agenda, alone, background, bubbles, calendar_list, calendar_now, calendar_prefs, caption_style,
     demo, end_screen, fullscreen, health, media, meeting_info, mic, model, options_dialog, people,
     preview, record_rights, recording_menu, report, ring, share_view, side_panel, slot_select,
-    stage_layout, stage_split, transcript, view_settings, week_grid,
+    stage_layout, stage_split, together, transcript, view_settings, week_grid,
 };
 
 pub use actions::{
@@ -48,8 +54,11 @@ pub use background::{
     load_custom_backgrounds,
 };
 pub use bubbles::{BUBBLE_SHOWN, shown_bubbles};
+pub use busy_on_busy::SecondCall;
+pub use calling::call::prejoin::{Attendance, Attendee};
 pub use caption_attribution::CaptionAttribution;
-pub use caption_style::{CaptionPosition, CaptionSize};
+pub use caption_style::{CaptionColor, CaptionHeight, CaptionPosition, CaptionSize};
+pub use chat_call::ChatCallRoster;
 pub use demo::DemoScene;
 pub use features::TransferCandidate;
 pub use graph::MeetingRoom;
@@ -63,8 +72,7 @@ pub use meeting_info::MeetingInfo;
 pub use mic::load_mic;
 pub use model::ConsultCall;
 pub use model::{
-    ActiveCall, CAPTION_SHOWN, CallKind, CallModel, Focus, ListedApp, REACTION_SHOWN, Tile,
-    TileSize, TileState,
+    ActiveCall, CallKind, CallModel, Focus, ListedApp, REACTION_SHOWN, Tile, TileSize, TileState,
 };
 pub use options_dialog::OptionsDialog;
 pub use people::{PeopleSections, PersonRow, people_count, people_sections};
@@ -89,6 +97,9 @@ pub use stage_split::{
     drawn_scale, gallery_page, gallery_page_grid, measured_stage, own_on_top_width, speaker_split,
     stage_gallery_cells, strip_split, video_wants,
 };
-pub use target::{has_group_room, is_echo_chat, plan_for_chat};
+pub use target::{
+    asks_before_ringing, has_group_room, is_echo_chat, plan_for_chat, too_big_to_ring,
+    too_big_to_ring_text,
+};
 pub use transcript::clock_label;
 pub use view_settings::{CallLayout, ViewSettings};

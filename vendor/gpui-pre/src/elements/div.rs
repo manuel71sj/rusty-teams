@@ -1411,9 +1411,30 @@ pub trait StatefulInteractiveElement: InteractiveElement {
         self
     }
 
+    /// Like `aria_expanded`, for an element that opens and closes something when it is clicked.
+    /// A request of assistive technology to expand or collapse it clicks it too: Windows never
+    /// asks such an element for a click.
+    fn aria_expands_on_click(mut self, expanded: bool) -> Self {
+        self.interactivity().aria.expands_on_click = true;
+        self.aria_expanded(expanded)
+    }
+
     /// Set the toggled state for this element.
     fn aria_toggled(mut self, toggled: accesskit::Toggled) -> Self {
         self.interactivity().aria.toggled = Some(toggled);
+        self
+    }
+
+    /// Set whether this element is shown but can't be used now.
+    fn aria_disabled(mut self, disabled: bool) -> Self {
+        self.interactivity().aria.disabled = disabled;
+        self
+    }
+
+    /// Make a screen reader say the value of this element when it appears or changes, once it has
+    /// finished what it is saying.
+    fn aria_live_polite(mut self) -> Self {
+        self.interactivity().aria.live_polite = true;
         self
     }
 
@@ -2144,7 +2165,10 @@ pub(crate) struct AriaProperties {
     pub(crate) keyshortcuts: Option<SharedString>,
     pub(crate) selected: Option<bool>,
     pub(crate) expanded: Option<bool>,
+    pub(crate) expands_on_click: bool,
     pub(crate) toggled: Option<accesskit::Toggled>,
+    pub(crate) disabled: bool,
+    pub(crate) live_polite: bool,
     pub(crate) numeric_value: Option<f64>,
     pub(crate) min_numeric_value: Option<f64>,
     pub(crate) max_numeric_value: Option<f64>,
@@ -2448,7 +2472,10 @@ impl Interactivity {
 
                             let scroll_offset =
                                 self.clamp_scroll_position(bounds, &style, window, cx);
-                            let result = f(&style, scroll_offset, hitbox, window, cx);
+                            let scrolls = style.overflow.y == Overflow::Scroll;
+                            let result = window.with_scroll_viewport(scrolls, |window| {
+                                f(&style, scroll_offset, hitbox, window, cx)
+                            });
                             (result, element_state)
                         },
                     )
@@ -2544,7 +2571,12 @@ impl Interactivity {
                 scroll_handle_state.bounds = bounds;
             }
 
-            *scroll_offset
+            // An offset counts from the start of the content, which is at the right when mirrored.
+            let mut shift = *scroll_offset;
+            if crate::mirrored() {
+                shift.x = -shift.x;
+            }
+            shift
         } else {
             Point::default()
         }
@@ -2653,6 +2685,11 @@ impl Interactivity {
 
                                         if window.a11y.is_active() {
                                             if let Some(global_id) = global_id {
+                                                if self.aria.expands_on_click {
+                                                    window.click_to_expand(
+                                                        global_id.accesskit_node_id(),
+                                                    );
+                                                }
                                                 if !self.a11y_action_listeners.is_empty() {
                                                     let node_id = global_id.accesskit_node_id();
                                                     for (action, listener) in
@@ -2666,7 +2703,10 @@ impl Interactivity {
                                             }
                                         }
 
-                                        f(&style, window, cx);
+                                        let scrolls = style.overflow.y == Overflow::Scroll;
+                                        window.with_scroll_viewport(scrolls, |window| {
+                                            f(&style, window, cx)
+                                        });
 
                                         if let Some(_hitbox) = hitbox {
                                             #[cfg(any(feature = "inspector", debug_assertions))]
@@ -3251,6 +3291,10 @@ impl Interactivity {
                     .long_press_tooltip_active
                     .get_or_insert_with(Default::default)
                     .clone();
+                let tooltip_dismissed = element_state
+                    .tooltip_dismissed
+                    .get_or_insert_with(Default::default)
+                    .clone();
 
                 let tooltip_is_hoverable = tooltip_builder.hoverable;
                 let build_tooltip = Rc::new(move |window: &mut Window, cx: &mut App| {
@@ -3259,17 +3303,45 @@ impl Interactivity {
                 // Use bounds instead of testing hitbox since this is called during prepaint.
                 let check_is_hovered_during_prepaint = Rc::new({
                     let pending_mouse_down = pending_mouse_down.clone();
+                    let tooltip_dismissed = tooltip_dismissed.clone();
                     let source_bounds = hitbox.bounds;
                     move |window: &Window| {
                         !window.last_input_was_keyboard()
+                            && !tooltip_dismissed.get()
                             && pending_mouse_down.borrow().is_none()
                             && source_bounds.contains(&window.mouse_position())
                     }
                 });
                 let check_is_hovered = Rc::new({
                     let hitbox = hitbox.clone();
+                    let tooltip_dismissed = tooltip_dismissed.clone();
                     move |window: &Window| {
-                        pending_mouse_down.borrow().is_none() && hitbox.is_hovered(window)
+                        !tooltip_dismissed.get()
+                            && pending_mouse_down.borrow().is_none()
+                            && hitbox.is_hovered(window)
+                    }
+                });
+                // A press ends the tooltip until the mouse has left the element.
+                window.on_mouse_event({
+                    let (active_tooltip, tooltip_dismissed) =
+                        (active_tooltip.clone(), tooltip_dismissed.clone());
+                    let hitbox = hitbox.clone();
+                    move |_: &MouseDownEvent, phase, window, _| {
+                        if phase.capture() && hitbox.is_hovered(window) {
+                            tooltip_dismissed.set(true);
+                            let mut tooltip = active_tooltip.borrow_mut();
+                            if matches!(*tooltip, Some(ActiveTooltip::WaitingForShow { .. })) {
+                                tooltip.take();
+                            }
+                        }
+                    }
+                });
+                window.on_mouse_event({
+                    let hitbox = hitbox.clone();
+                    move |_: &MouseMoveEvent, phase, window, _| {
+                        if phase.capture() && !hitbox.is_hovered(window) {
+                            tooltip_dismissed.set(false);
+                        }
                     }
                 });
                 register_tooltip_mouse_handlers(
@@ -3391,6 +3463,7 @@ impl Interactivity {
             let line_height = window.line_height();
             let hitbox = hitbox.clone();
             let current_view = window.current_view();
+            let mirrored = crate::mirrored();
             let area_id = Rc::as_ptr(&scroll_offset) as usize;
             let area: ScrollArea = Rc::new(move |delta, _, cx| {
                 scroll_within(&scroll_offset, delta, scroll_max, current_view, cx);
@@ -3411,6 +3484,7 @@ impl Interactivity {
                     }
 
                     let mut delta_x = match overflow.x {
+                        Overflow::Scroll if !delta.x.is_zero() && mirrored => -delta.x,
                         Overflow::Scroll if !delta.x.is_zero() => delta.x,
                         Overflow::Scroll
                             if !restrict_scroll_to_axis && overflow.y != Overflow::Scroll =>
@@ -3607,6 +3681,12 @@ impl Interactivity {
         if let Some(toggled) = self.aria.toggled {
             node.set_toggled(toggled);
         }
+        if self.aria.disabled {
+            node.set_disabled();
+        }
+        if self.aria.live_polite {
+            node.set_live(accesskit::Live::Polite);
+        }
         if let Some(value) = self.aria.numeric_value {
             node.set_numeric_value(value);
         }
@@ -3652,6 +3732,13 @@ impl Interactivity {
         if !self.click_listeners.is_empty() {
             node.add_action(accesskit::Action::Click);
         }
+        if self.aria.expands_on_click && !self.aria.disabled {
+            node.add_action(accesskit::Action::Click);
+            node.add_action(match self.aria.expanded {
+                Some(true) => accesskit::Action::Collapse,
+                _ => accesskit::Action::Expand,
+            });
+        }
         if self.tracked_focus_handle.is_some() || self.focusable {
             node.add_action(accesskit::Action::Focus);
         }
@@ -3681,6 +3768,7 @@ pub struct InteractiveElementState {
     pub(crate) scroll_offset: Option<Rc<RefCell<Point<Pixels>>>>,
     ongoing_scroll: Option<Rc<RefCell<OngoingScroll>>>,
     pub(crate) active_tooltip: Option<Rc<RefCell<Option<ActiveTooltip>>>>,
+    pub(crate) tooltip_dismissed: Option<Rc<Cell<bool>>>,
     long_press_tooltip_active: Option<Rc<Cell<bool>>>,
 }
 
@@ -4438,7 +4526,15 @@ impl ScrollHandle {
                 if state.overflow.x == Overflow::Scroll {
                     let child_width = bounds.size.width;
                     let viewport_width = state.bounds.size.width;
-                    if child_width > viewport_width {
+                    if crate::mirrored() {
+                        let start = bounds.right() - state.bounds.right();
+                        let end = bounds.left() - state.bounds.left();
+                        if child_width > viewport_width || start > scroll_offset.x {
+                            scroll_offset.x = start;
+                        } else if end < scroll_offset.x {
+                            scroll_offset.x = end;
+                        }
+                    } else if child_width > viewport_width {
                         scroll_offset.x = state.bounds.left() - bounds.left();
                     } else if bounds.left() + scroll_offset.x < state.bounds.left() {
                         scroll_offset.x = state.bounds.left() - bounds.left();

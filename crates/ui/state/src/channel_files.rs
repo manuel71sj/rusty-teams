@@ -4,7 +4,8 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, FixedOffset, NaiveDate, Utc};
 use store::MessageRecord;
 use teams_core::{
-    DriveEntry, DriveFolder, FileCard, LibraryFile, files, preview_text, public_links,
+    DriveEntry, DriveFolder, DriveItemVersion, FileCard, LibraryFile, files, preview_text,
+    public_links,
 };
 
 use app_base::format;
@@ -28,7 +29,32 @@ pub fn library_file(entry: &DriveEntry, listed_at: Option<Instant>, now: Instant
         name: entry.name.clone(),
         size: entry.size,
         cached_url: entry.download_url.clone().filter(|_| fresh),
+        version_id: None,
     }
+}
+
+/// An earlier version under a name of its own: "Report.docx" of version 1.0 is
+/// "Report (1.0).docx". Its address is asked for with the download, the listed one expires.
+pub fn library_version(entry: &DriveEntry, version: &DriveItemVersion) -> (FileCard, LibraryFile) {
+    let (stem, extension) = match entry.name.rsplit_once('.') {
+        Some((stem, extension)) if !stem.is_empty() => (stem, format!(".{extension}")),
+        _ => (entry.name.as_str(), String::new()),
+    };
+    let name = format!("{stem} ({}){extension}", version.id);
+    let size = version.size.unwrap_or(entry.size);
+    let card = FileCard {
+        name: name.clone(),
+        size: Some(size),
+        ..file_card(entry)
+    };
+    let file = LibraryFile {
+        name,
+        size,
+        cached_url: None,
+        version_id: Some(version.id.clone()),
+        ..library_file(entry, None, Instant::now())
+    };
+    (card, file)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -311,6 +337,45 @@ fn post_label(root: Option<&MessageRecord>) -> String {
     }
 }
 
+/// Shared searches a bounded recent window of the existing local cache.
+/// The user may deliberately expand it; no Teams request is made here.
+pub const INITIAL_SHARED_CACHE_LIMIT: usize = 5_000;
+pub const MAX_SHARED_CACHE_LIMIT: usize = 20_000;
+pub const SHARED_CACHE_STEP: usize = 1_000;
+
+pub struct SharedCacheWindow {
+    pub items: Vec<SharedItem>,
+    pub scanned_messages: usize,
+    /// There is at least one additional *cached* message, not necessarily
+    /// another file/link or any message available from the server.
+    pub has_more_cached: bool,
+    pub scan_limit: usize,
+}
+
+pub fn shared_cache_window(
+    store: &store::Store,
+    conversation_id: &str,
+    requested_limit: usize,
+) -> store::Result<SharedCacheWindow> {
+    let scan_limit = requested_limit.clamp(INITIAL_SHARED_CACHE_LIMIT, MAX_SHARED_CACHE_LIMIT);
+    // Store returns the newest records in ascending (timestamp, id) order.
+    // The sentinel is the oldest extra record, so this also handles a tie in
+    // created_at without skipping messages at a timestamp-only cursor.
+    let mut records = store.messages(conversation_id, None, scan_limit + 1)?;
+    let has_more_cached = records.len() > scan_limit;
+    if has_more_cached {
+        records.drain(..records.len() - scan_limit);
+    }
+    let scanned_messages = records.len();
+    let items = shared_items(&records);
+    Ok(SharedCacheWindow {
+        items,
+        scanned_messages,
+        has_more_cached,
+        scan_limit,
+    })
+}
+
 pub fn shared_items(records: &[MessageRecord]) -> Vec<SharedItem> {
     let roots: HashMap<&str, &MessageRecord> = records
         .iter()
@@ -450,6 +515,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_earlier_version_is_saved_under_its_own_name() {
+        let version = DriveItemVersion {
+            id: "1.0".into(),
+            modified_at: None,
+            modified_by: None,
+            size: Some(3),
+            download_url: Some("https://x/expires".into()),
+        };
+        let (card, file) = library_version(&entry("Report.docx", None, 9), &version);
+        assert_eq!(card.name, "Report (1.0).docx");
+        assert_eq!((file.name.as_str(), file.size), (card.name.as_str(), 3));
+        assert_eq!(file.version_id.as_deref(), Some("1.0"));
+        assert_eq!(file.cached_url, None);
+        let (card, _) = library_version(&entry("README", None, 9), &version);
+        assert_eq!(card.name, "README (1.0)");
+    }
+
     fn record(id: &str, reply_to: Option<&str>, days_ago: i64, html: &str) -> MessageRecord {
         MessageRecord {
             conversation_id: "channel".to_owned(),
@@ -470,6 +553,7 @@ mod tests {
             subject: None,
             call_event_json: None,
             importance: Default::default(),
+            shared_in_main: false,
         }
     }
 
@@ -483,6 +567,97 @@ mod tests {
     fn today() -> (NaiveDate, FixedOffset) {
         let offset = FixedOffset::east_opt(0).unwrap();
         (NaiveDate::from_ymd_opt(2026, 10, 9).unwrap(), offset)
+    }
+
+    #[test]
+    fn shared_cache_window_finds_older_attachment_and_keeps_timestamp_ties_local() {
+        let store = store::Store::open_in_memory().unwrap();
+        let mut records = (0..=INITIAL_SHARED_CACHE_LIMIT)
+            .map(|i| {
+                let id = format!("{i:05}");
+                if i == 0 {
+                    with_file(
+                        record(&id, None, 0, "<p>old attachment</p>"),
+                        "Older-report.docx",
+                    )
+                } else {
+                    record(&id, None, 0, "<p>message</p>")
+                }
+            })
+            .collect::<Vec<_>>();
+        let mut foreign = with_file(
+            record("foreign", None, 0, "<p>foreign</p>"),
+            "Other-chat.docx",
+        );
+        foreign.conversation_id = "different-conversation".into();
+        records.push(foreign);
+        store.upsert_messages(&records).unwrap();
+
+        // Every selected record has the same timestamp; stable newest ID
+        // sorting means the sentinel still reveals that there is more.
+        let first = shared_cache_window(&store, "channel", INITIAL_SHARED_CACHE_LIMIT).unwrap();
+        assert_eq!(first.scanned_messages, INITIAL_SHARED_CACHE_LIMIT);
+        assert!(first.has_more_cached);
+        assert!(first.items.is_empty());
+        let next = shared_cache_window(
+            &store,
+            "channel",
+            INITIAL_SHARED_CACHE_LIMIT + SHARED_CACHE_STEP,
+        )
+        .unwrap();
+        assert_eq!(next.scanned_messages, INITIAL_SHARED_CACHE_LIMIT + 1);
+        assert!(!next.has_more_cached);
+        assert_eq!(next.items.len(), 1);
+        assert_eq!(next.items[0].name(), "Older-report.docx");
+        assert_eq!(next.items[0].message_id, "00000");
+        assert!(next.items[0].matches_query(MessageFilter::Files, "older"));
+        assert!(!next.items[0].matches_query(MessageFilter::Links, "older"));
+        let empty = shared_cache_window(&store, "no-such-conversation", usize::MAX).unwrap();
+        assert_eq!(empty.scan_limit, MAX_SHARED_CACHE_LIMIT);
+        assert_eq!(empty.scanned_messages, 0);
+        assert!(!empty.has_more_cached);
+    }
+
+    #[test]
+    fn shared_result_groups_preserve_indices_across_the_continuous_list() {
+        let (today, offset) = today();
+        let items = (0..410)
+            .map(|index| SharedItem {
+                content: SharedContent::Link(format!(
+                    "https://example.test/{}-{index}",
+                    if index % 2 == 0 { "even" } else { "odd" }
+                )),
+                author: String::new(),
+                post_label: String::new(),
+                message_id: index.to_string(),
+                created_at: Utc
+                    .with_ymd_and_hms(2026, 10, if index < 205 { 9 } else { 1 }, 0, 0, 0)
+                    .unwrap(),
+            })
+            .collect::<Vec<_>>();
+        let groups = grouped_items(&items, MessageFilter::All, "", today, offset);
+        assert_eq!(
+            groups,
+            vec![
+                (SharedGroup::ThisWeek, (0..205).collect::<Vec<usize>>()),
+                (SharedGroup::Earlier, (205..410).collect::<Vec<usize>>()),
+            ]
+        );
+        let filtered = grouped_items(&items, MessageFilter::Links, "even", today, offset);
+        assert_eq!(
+            filtered,
+            vec![
+                (
+                    SharedGroup::ThisWeek,
+                    (0..205).step_by(2).collect::<Vec<usize>>()
+                ),
+                (
+                    SharedGroup::Earlier,
+                    (206..410).step_by(2).collect::<Vec<usize>>()
+                ),
+            ]
+        );
+        assert!(grouped_items(&items, MessageFilter::Files, "", today, offset).is_empty());
     }
 
     #[test]

@@ -96,6 +96,22 @@ impl A11yDebug {
         self.last_node_info = node_info.clone();
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn node_labelled(&self, label: &str) -> Option<NodeId> {
+        self.only_node(|text| text == label)
+            .or_else(|| self.only_node(|text| text.starts_with(label)))
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn only_node(&self, is_wanted: impl Fn(&str) -> bool) -> Option<NodeId> {
+        let nodes = &self.last_tree_update.as_ref()?.nodes;
+        let mut found = nodes
+            .iter()
+            .filter(|(_, node)| node.label().is_some_and(&is_wanted));
+        let (id, _) = found.next()?;
+        found.next().is_none().then_some(*id)
+    }
+
     /// Serialize the last tree update to a readable JSON string. Node ids are
     /// replaced with short ephemeral ids (`a`, `b`, ..., `z`, `aa`, ...).
     pub(crate) fn to_json(&self) -> Option<String> {
@@ -267,6 +283,12 @@ fn node_to_json(
     }
     if let Some(v) = node.toggled() {
         aria.insert("toggled".into(), json!(format!("{v:?}")));
+    }
+    if node.is_disabled() {
+        aria.insert("disabled".into(), json!(true));
+    }
+    if let Some(v) = node.live() {
+        aria.insert("live".into(), json!(format!("{v:?}")));
     }
     if let Some(v) = node.orientation() {
         aria.insert("orientation".into(), json!(format!("{v:?}")));

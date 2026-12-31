@@ -1,3 +1,7 @@
+use std::cell::Cell;
+use std::rc::Rc;
+
+use app_ui_kit::spoken::{SpokenControl as _, counted, joined, read_heading};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogFooter;
@@ -23,18 +27,25 @@ use crate::i18n::{tr, tr_with};
 use crate::notice::truncated;
 use crate::theme;
 
-const POPUP_WIDTH: f32 = 246.;
-const LIST_MAX_HEIGHT: f32 = 300.;
-const POPUP_OFFSET: f32 = 16.;
+pub(super) const POPUP_WIDTH: f32 = 246.;
+pub(super) const LIST_MAX_HEIGHT: f32 = 300.;
+pub(super) const POPUP_OFFSET: f32 = 16.;
 const SECTION_HEIGHT: f32 = 24.;
 const ROW_HEIGHT: f32 = 40.;
 const OWN_ROW_HEIGHT: f32 = 43.;
 const AVATAR_SIZE: f32 = 32.;
-const EDGE_PADDING: f32 = 12.;
+pub(super) const EDGE_PADDING: f32 = 12.;
 const ACTION_RADIUS: f32 = 6.;
 const REMOVE_BUTTON: f32 = 24.;
 
-pub fn members_popover(app: &Entity<AppState>, chat_id: &str, trigger: Div) -> AnyElement {
+pub fn members_popover(
+    app: &Entity<AppState>,
+    chat_id: &str,
+    count: usize,
+    trigger: Div,
+    open: &Rc<Cell<bool>>,
+) -> AnyElement {
+    let is_open = open.clone();
     let app = app.clone();
     let chat_id = chat_id.to_owned();
     Popover::new("chat-members")
@@ -46,10 +57,32 @@ pub fn members_popover(app: &Entity<AppState>, chat_id: &str, trigger: Div) -> A
                 .ghost()
                 .compact()
                 .tooltip(tr("members.view_and_add"))
+                .accessibility_label(counted(&tr("members.view_and_add"), count))
                 .child(trigger),
         )
+        .open(open.get())
+        .on_open_change(move |open, _, _| is_open.set(*open))
         .content(move |_, _, cx| members_panel(&app, &chat_id, cx))
         .into_any_element()
+}
+
+/// Says above a list of people who they are.
+pub(super) fn list_heading(text: String) -> Div {
+    div()
+        .h(px(SECTION_HEIGHT))
+        .flex_none()
+        .px(px(EDGE_PADDING))
+        .flex()
+        .items_center()
+        .text_size(theme::text_small())
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(theme::text_muted())
+        .child(
+            read_heading("list-heading", text)
+                .min_w_0()
+                .flex_1()
+                .truncate(),
+        )
 }
 
 fn members_panel(
@@ -80,8 +113,7 @@ fn members_panel(
         )
     } else {
         format!(
-            "{} · {}, {}",
-            tr("members.participants"),
+            "{}, {}",
             tr_with("members.people_count", &[("count", &people.to_string())]),
             tr_with("members.agents_count", &[("count", &agents.to_string())]),
         )
@@ -92,18 +124,7 @@ fn members_panel(
             .max_h(px(LIST_MAX_HEIGHT))
             .overflow_y_scroll()
             .py(px(4.))
-            .child(
-                div()
-                    .h(px(SECTION_HEIGHT))
-                    .flex_none()
-                    .px(px(EDGE_PADDING))
-                    .flex()
-                    .items_center()
-                    .text_size(theme::text_small())
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::text_muted())
-                    .child(div().min_w_0().flex_1().truncate().child(heading)),
-            )
+            .child(list_heading(heading))
             .children(rows.iter().enumerate().map(|(index, row)| {
                 member_row(app, &popover, &state.directory, chat_id, index, row)
             }))
@@ -135,7 +156,7 @@ fn members_panel(
                             )
                             .cursor_pointer()
                             .hover(|row| row.bg(theme::popup_hover()))
-                            .on_click(move |_, window, cx| {
+                            .on_press(move |_, window, cx| {
                                 popover.update(cx, |state, cx| state.dismiss(window, cx));
                                 open_add_people(&app, &chat_id, false, window, cx);
                             })
@@ -151,7 +172,7 @@ fn members_panel(
                                 )
                                 .cursor_pointer()
                                 .hover(|row| row.bg(theme::popup_hover()))
-                                .on_click(move |_, window, cx| {
+                                .on_press(move |_, window, cx| {
                                     popover.update(cx, |state, cx| state.dismiss(window, cx));
                                     confirm_leave(&app, &chat_id, &title, member_count, window, cx);
                                 }),
@@ -184,9 +205,9 @@ fn member_row(
         .into_any_element(),
         None => avatar,
     };
-    let opens_chat = user_id
+    let open_chat = user_id
         .filter(|_| !row.is_self && !row.is_agent)
-        .map(str::to_owned);
+        .map(|id| opens_chat_with(app, popover, id));
     let subtitle = if row.is_agent {
         Some(tr("members.agent"))
     } else if row.is_self {
@@ -194,6 +215,7 @@ fn member_row(
     } else {
         None
     };
+    let words = row_words(directory, row, subtitle.as_ref());
     let row_height = if subtitle.is_some() {
         OWN_ROW_HEIGHT
     } else {
@@ -219,8 +241,18 @@ fn member_row(
         )
         .child(
             v_flex()
+                .id(("chat-member-name", index))
                 .flex_1()
                 .min_w_0()
+                .map(|column| match open_chat.clone() {
+                    // Not the whole row: macOS leaves out what is inside a button.
+                    Some(open) => column
+                        .button_named(words)
+                        .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
+                            open(window, cx)
+                        }),
+                    None => column.text_reading(words),
+                })
                 .child(
                     div()
                         .truncate()
@@ -240,14 +272,35 @@ fn member_row(
         .when(row.removable, |element| {
             element.child(remove_button(app, popover, chat_id, index, row, group))
         })
-        .when_some(opens_chat, |element, user_id| {
-            let (app, popover) = (app.clone(), popover.clone());
-            element.cursor_pointer().on_click(move |_, window, cx| {
-                popover.update(cx, |state, cx| state.dismiss(window, cx));
-                app.update(cx, |state, cx| state.open_chat_with(&user_id, cx));
-            })
+        .when_some(open_chat, |element, open| {
+            element
+                .cursor_pointer()
+                .on_click(move |_, window, cx| open(window, cx))
         })
         .into_any_element()
+}
+
+fn opens_chat_with(
+    app: &Entity<AppState>,
+    popover: &Entity<PopoverState>,
+    user_id: &str,
+) -> impl Fn(&mut Window, &mut App) + Clone + 'static {
+    let (app, popover, user_id) = (app.clone(), popover.clone(), user_id.to_owned());
+    move |window, cx| {
+        popover.update(cx, |state, cx| state.dismiss(window, cx));
+        app.update(cx, |state, cx| state.open_chat_with(&user_id, cx));
+    }
+}
+
+/// The name with what the row draws around it: who it is and the presence.
+fn row_words(directory: &Directory, row: &MemberRow, subtitle: Option<&String>) -> String {
+    let presence = row.user_id.as_deref().filter(|_| !row.is_agent);
+    let presence = presence.map(|id| directory.badge_presence_of(id).kind().label());
+    joined([
+        row.name.clone(),
+        subtitle.cloned().unwrap_or_default(),
+        presence.unwrap_or_default(),
+    ])
 }
 
 fn remove_button(
@@ -263,6 +316,11 @@ fn remove_button(
     let user_id = row.user_id.clone().unwrap_or_default();
     let name = row.name.clone();
     let is_agent = row.is_agent;
+    let remove = Rc::new(move |window: &mut Window, cx: &mut App| {
+        popover.update(cx, |state, cx| state.dismiss(window, cx));
+        confirm_remove(&app, &chat_id, &user_id, &name, is_agent, window, cx);
+    });
+    let pressed = remove.clone();
     div()
         .size(px(REMOVE_BUTTON))
         .flex_none()
@@ -275,10 +333,14 @@ fn remove_button(
                 .xsmall()
                 .size(px(REMOVE_BUTTON))
                 .tooltip(tr("members.remove_from_chat"))
+                .accessibility_label(tr_with("team_page.remove", &[("name", &row.name)]))
                 .on_click(move |_, window, cx| {
                     cx.stop_propagation();
-                    popover.update(cx, |state, cx| state.dismiss(window, cx));
-                    confirm_remove(&app, &chat_id, &user_id, &name, is_agent, window, cx);
+                    remove(window, cx);
+                })
+                // The row can be scrolled away, with something else in its place.
+                .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
+                    pressed(window, cx)
                 }),
         )
 }
@@ -293,6 +355,7 @@ fn action_row(id: &'static str, icon_name: IconName, label: String) -> Stateful<
         .rounded(px(ACTION_RADIUS))
         .text_size(theme::text_body())
         .text_color(theme::text())
+        .button_named(label.clone())
         .child(
             div()
                 .size(MENU_ICON_SLOT)

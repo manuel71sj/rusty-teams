@@ -27,8 +27,13 @@ pub(super) enum Voice {
 }
 
 impl Composer {
+    /// A clip is recorded, being sent, or was not sent. No draft holds it.
+    pub fn has_voice_clip(&self, cx: &App) -> bool {
+        self.voice.is_some() || self.unsent_voice.keys().any(|id| self.is_known(id, cx))
+    }
+
     /// Chats only, as in Teams, and not while something else is written or edited.
-    fn offers_voice(&self, cx: &App) -> bool {
+    pub(super) fn offers_voice(&self, cx: &App) -> bool {
         self.voice.is_some()
             || self.editing.is_none()
                 && self.replies.is_empty()
@@ -50,15 +55,34 @@ impl Composer {
 
     /// A recording belongs to the chat it was made in. Leaving that chat stops the microphone, and
     /// one that was not sent is there again on the way back. Called before the chat changes.
-    pub(super) fn move_voice(&mut self, conversation_id: &str) {
+    pub(super) fn leave_voice(&mut self) {
         if let (Some(Voice::Kept(clip)), Some(left)) = (self.voice.take(), &self.conversation_id) {
             self.unsent_voice.insert(left.clone(), clip);
         }
         self.drop_voice();
+    }
+
+    pub(super) fn keeps_voice(&self) -> bool {
+        matches!(self.voice, Some(Voice::Kept(_)))
+    }
+
+    /// The chat of `old_id` goes on as `new_id`.
+    pub(super) fn move_waiting_voice(&mut self, old_id: &str, new_id: &str) {
+        let Some(clip) = self.unsent_voice.remove(old_id) else {
+            return;
+        };
+        if self.voice.is_none() && self.conversation_id.as_deref() == Some(new_id) {
+            self.voice = Some(Voice::Kept(clip));
+        } else {
+            self.unsent_voice.insert(new_id.to_owned(), clip);
+        }
+    }
+
+    pub(super) fn take_voice(&mut self, conversation_id: &str) {
         self.voice = self.unsent_voice.remove(conversation_id).map(Voice::Kept);
     }
 
-    fn press_voice(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn press_voice(&mut self, cx: &mut Context<Self>) {
         match self.voice.take() {
             None => {
                 self.voice = Some(Voice::Recording(self.app.read(cx).record_voice()));
@@ -249,6 +273,7 @@ impl Composer {
         };
         let main = button(id, VOICE_TAG, label)
             .child(symbol(glyph, COMPOSER_ICON_SIZE, color))
+            .aria_disabled(sending)
             .when(sending, |button| button.opacity(0.5))
             .when(!sending, |button| {
                 button

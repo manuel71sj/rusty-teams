@@ -1,5 +1,6 @@
 use crate::i18n::{tr, tr_shortcut, tr_with};
 use crate::views::image_memory::{bounded, cached_image, preview};
+use app_ui_kit::spoken::{read_news, read_text};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -23,6 +24,7 @@ use super::avatar::person_avatar;
 use super::image_menu::{ImageMenuActions, fill_image_menu};
 use super::shortcuts::{ZoomIn, ZoomOut, ZoomReset};
 use super::widgets::symbol;
+use super::window_drag::moves_window;
 use crate::app_state::AppState;
 use crate::data::{Directory, ImageEntry};
 use crate::downloads;
@@ -38,6 +40,7 @@ use crate::views::title_bar::TRAFFIC_LIGHTS_INSET;
 use crate::window_corners::WindowCorners as _;
 
 pub(super) const HEADER_HEIGHT: f32 = 52.;
+const IMAGE_VIEWER_BUTTONS_TAG: &str = "image-viewer/buttons";
 const FOOTER_HEIGHT: f32 = 120.;
 const BUTTON_SIZE: f32 = 36.;
 const BUTTON_RADIUS: f32 = 8.;
@@ -839,7 +842,7 @@ impl ImageViewer {
             return;
         }
         let command = event.keystroke.modifiers.secondary();
-        match (event.keystroke.key.as_str(), command) {
+        match (reading_key(&event.keystroke.key), command) {
             ("escape", _) => {
                 // the call window also listens to escape, it must only close the viewer
                 cx.stop_propagation();
@@ -889,11 +892,15 @@ impl ImageViewer {
             .left_0()
             .w_full()
             .h(px(HEADER_HEIGHT))
-            .pl(px(header_left_padding(
-                self.under_traffic_lights,
-                window.is_fullscreen(),
-            )))
-            .pr(px(SIDE_PADDING))
+            .map(|header| {
+                let lights = header_left_padding(self.under_traffic_lights, window.is_fullscreen());
+                // The traffic lights stay on the left in every language.
+                if mirrored() {
+                    header.pr(px(lights)).pl(px(SIDE_PADDING))
+                } else {
+                    header.pl(px(lights)).pr(px(SIDE_PADDING))
+                }
+            })
             .gap(px(12.))
             .items_center()
             .child(sender_heading(
@@ -904,7 +911,9 @@ impl ImageViewer {
             ))
             .child(
                 h_flex()
+                    .debug_selector(|| IMAGE_VIEWER_BUTTONS_TAG.into())
                     .flex_none()
+                    .occlude()
                     .gap(px(2.))
                     .items_center()
                     .child(control_button(
@@ -1091,7 +1100,7 @@ impl ImageViewer {
     /// Why a picture file can't be shown, with the other ways to get at it. Both close the viewer.
     fn refusal_view(reason: String, file: &OpenFile, cx: &Context<Self>) -> AnyElement {
         let (url, download) = (file.card_url.clone(), file.download.clone());
-        status_placeholder(reason)
+        status_placeholder(read_news("viewer-problem", reason))
             .child(
                 h_flex()
                     .pt(px(6.))
@@ -1250,11 +1259,11 @@ impl ImageViewer {
             .current()
             .map(|item| item.caption.clone())
             .unwrap_or_default();
-        let status = self
-            .notice
-            .clone()
-            .or_else(|| self.file_loading().then(|| tr("image_viewer.loading")))
-            .unwrap_or_else(|| counter_label(self.index, self.items.len()));
+        let status = match self.notice.clone() {
+            Some(notice) => read_news("viewer-notice", notice),
+            None if self.file_loading() => read_text("viewer-loading", tr("image_viewer.loading")),
+            None => read_text("viewer-count", counter_label(self.index, self.items.len())),
+        };
         v_flex()
             .id("viewer-footer")
             .absolute()
@@ -1275,7 +1284,7 @@ impl ImageViewer {
                     .text_center()
                     .text_size(theme::text_label())
                     .text_color(white().opacity(0.9))
-                    .child(caption),
+                    .child(read_text("viewer-caption", caption).truncate()),
             )
             .child(
                 div()
@@ -1297,7 +1306,7 @@ impl ImageViewer {
     }
 }
 
-fn status_placeholder(text: String) -> Div {
+fn status_placeholder(words: Stateful<Div>) -> Div {
     v_flex()
         .size_full()
         .gap(px(6.))
@@ -1305,15 +1314,14 @@ fn status_placeholder(text: String) -> Div {
         .justify_center()
         .child(symbol("image", 28., white().opacity(0.5)))
         .child(
-            div()
+            words
                 .text_size(theme::text_small())
-                .text_color(white().opacity(0.6))
-                .child(text),
+                .text_color(white().opacity(0.6)),
         )
 }
 
 fn loading_placeholder() -> AnyElement {
-    status_placeholder(tr("image_viewer.loading")).into_any_element()
+    status_placeholder(div().id("viewer-wait").child(tr("image_viewer.loading"))).into_any_element()
 }
 
 impl Render for ImageViewer {
@@ -1324,17 +1332,21 @@ impl Render for ImageViewer {
         let has_previous = self.index > 0;
         let has_next = self.index + 1 < self.items.len();
         let picture = match (layout, &self.file) {
-            (Some(layout), _) => self.picture(layout, cx),
+            (Some(layout), _) => {
+                left_to_right(div().absolute().size_full().child(self.picture(layout, cx)))
+                    .into_any_element()
+            }
             (None, Some(file)) => match file.refusal() {
                 Some(reason) => Self::refusal_view(reason.to_owned(), file, cx),
                 None => loading_placeholder(),
             },
             (None, None) if self.current_failed(cx) => {
-                status_placeholder(tr("image_viewer.unavailable")).into_any_element()
+                status_placeholder(read_news("viewer-problem", tr("image_viewer.unavailable")))
+                    .into_any_element()
             }
             (None, None) => loading_placeholder(),
         };
-        let header = self.header(layout, window, cx);
+        let header = moves_window(self.header(layout, window, cx), window, cx);
         let footer = self.footer(window, cx);
         div()
             .id("image-viewer")
@@ -1430,15 +1442,15 @@ mod tests {
         use gpui_kit::test::TestWindowExt as _;
         use gpui_kit::{
             AnyWindowHandle, AppContext as _, Bounds, ClipboardEntry, Entity, InputEvent as _,
-            Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Point, TestAppContext,
-            VisualTestContext, WindowBounds, WindowOptions, point, px, size,
+            Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point,
+            TestAppContext, VisualTestContext, WindowBounds, WindowOptions, point, px, size,
         };
         use store::Store;
         use teams_core::{FileCard, FileKind, ImageRef};
 
         use super::super::{
-            FOOTER_HEIGHT, HEADER_HEIGHT, IMAGE_VIEWER_BROWSER_TAG, IMAGE_VIEWER_DOWNLOAD_TAG,
-            ImageViewer, ImageViewerEvent,
+            FOOTER_HEIGHT, HEADER_HEIGHT, IMAGE_VIEWER_BROWSER_TAG, IMAGE_VIEWER_BUTTONS_TAG,
+            IMAGE_VIEWER_DOWNLOAD_TAG, ImageViewer, ImageViewerEvent,
         };
         use crate::app_state::{AppState, Mode};
         use crate::channel_files::DownloadSource;
@@ -1888,6 +1900,35 @@ mod tests {
                 .expect("an image on the clipboard");
             let decoded = image::load_from_memory(copied.bytes()).unwrap();
             assert_eq!((decoded.width(), decoded.height()), (60, 30));
+        }
+
+        #[gpui_kit::test]
+        fn the_header_moves_the_window_and_its_buttons_do_not(cx: &mut TestAppContext) {
+            use crate::views::window_drag::MOVES;
+            let opened = open(cx, false);
+            let mut visual = VisualTestContext::from_window(opened.handle, cx);
+            visual.simulate_resize(size(px(1000.), px(700.)));
+            visual.run_until_parked();
+            let drag = |visual: &mut VisualTestContext, from: Point<Pixels>| {
+                MOVES.with(|moves| moves.set(0));
+                visual.simulate_mouse_down(from, MouseButton::Left, Default::default());
+                let to = from + point(px(6.), px(0.));
+                visual.simulate_mouse_move(to, Some(MouseButton::Left), Default::default());
+                visual.simulate_mouse_up(to, MouseButton::Left, Default::default());
+                MOVES.with(|moves| moves.get())
+            };
+            let middle = px(HEADER_HEIGHT / 2.);
+            assert_eq!(drag(&mut visual, point(px(30.), middle)), 1);
+            let buttons = visual
+                .debug_bounds(IMAGE_VIEWER_BUTTONS_TAG)
+                .expect("buttons");
+            assert_eq!(drag(&mut visual, buttons.center()), 0);
+            assert_eq!(opened.closes.get(), 0);
+            assert_eq!(
+                drag(&mut visual, point(px(30.), px(HEADER_HEIGHT + 40.))),
+                0,
+                "the picture is dragged there"
+            );
         }
     }
 }

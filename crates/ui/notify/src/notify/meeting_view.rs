@@ -1,4 +1,5 @@
 use crate::i18n::tr;
+use app_ui_kit::spoken::{SpokenControl as _, announcement, joined, read_heading, read_text};
 use chrono::{Local, Offset, Utc};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{h_flex, v_flex};
@@ -25,12 +26,14 @@ pub struct MeetingToastView {
     app: Entity<AppState>,
     toast_id: u64,
     embedded: bool,
+    /// What a screen reader said last: once for each phase, not for each minute.
+    said: Option<(ReminderPhase, String)>,
     _subscriptions: [Subscription; 2],
 }
 
 impl MeetingToastView {
     pub fn new(center: Entity<NotificationCenter>, toast_id: u64, cx: &mut Context<Self>) -> Self {
-        let app = center.read(cx).home().clone();
+        let app = center.read(cx).meeting_owner(toast_id, cx);
         let subscriptions = [
             cx.observe(&app, |_, _, cx| cx.notify()),
             cx.observe(&center, |_, _, cx| cx.notify()),
@@ -40,6 +43,7 @@ impl MeetingToastView {
             app,
             toast_id,
             embedded: false,
+            said: None,
             _subscriptions: subscriptions,
         }
     }
@@ -47,6 +51,13 @@ impl MeetingToastView {
     pub fn embedded(mut self) -> Self {
         self.embedded = true;
         self
+    }
+
+    fn news(&mut self, phase: ReminderPhase, words: String) -> String {
+        if (self.said.as_ref()).is_none_or(|(said, _)| *said != phase) {
+            self.said = Some((phase, words.clone()));
+        }
+        self.said.as_ref().map_or(words, |(_, said)| said.clone())
     }
 }
 
@@ -60,6 +71,7 @@ impl Render for MeetingToastView {
             window.set_window_title(&subject);
         }
         let subtitle = meeting_subtitle(&toast, Utc::now(), Local::now().offset().fix());
+        let news = self.news(toast.phase, joined([subject.clone(), subtitle.clone()]));
         let toast_id = self.toast_id;
         let join_center = self.center.clone();
         let snooze_app = self.app.clone();
@@ -71,12 +83,13 @@ impl Render for MeetingToastView {
             theme::popup_hover(),
             theme::text(),
         )
-        .on_click(move |_, _, cx| {
+        .on_press(move |_, _, cx| {
             cx.stop_propagation();
             snooze_app.update(cx, |state, cx| state.snooze_meeting_toast(toast_id, cx));
         });
         let dismiss = div()
             .id("meeting-dismiss")
+            .button_named(tr("common.close"))
             .absolute()
             .top(px(CLOSE_INSET))
             .right(px(CLOSE_INSET))
@@ -88,7 +101,7 @@ impl Render for MeetingToastView {
             .cursor_pointer()
             .hover(|button| button.bg(theme::row_hover()))
             .child(icon(IconName::Close, 14., theme::text_muted()))
-            .on_click(move |_, _, cx| {
+            .on_press(move |_, _, cx| {
                 cx.stop_propagation();
                 dismiss_app.update(cx, |state, cx| state.dismiss_meeting_toast(toast_id, cx));
             });
@@ -99,7 +112,7 @@ impl Render for MeetingToastView {
             theme::accent(),
             theme::on_accent(),
         )
-        .on_click(move |_, _, cx| {
+        .on_press(move |_, _, cx| {
             cx.stop_propagation();
             join_center.update(cx, |center, cx| center.join_meeting_toast(toast_id, cx));
         });
@@ -111,10 +124,12 @@ impl Render for MeetingToastView {
         };
         div()
             .id(("meeting-toast", toast_id))
+            .group_named(subject.clone())
             .size_full()
             .rounded(toast_radius(window))
             .bg(theme::popup())
             .overflow_hidden()
+            .child(announcement("meeting-news", news))
             .child(
                 div().size_full().p(px(TOAST_PADDING)).child(
                     h_flex()
@@ -139,12 +154,11 @@ impl Render for MeetingToastView {
                                 .pr(px(CLOSE_CLEARANCE))
                                 .gap(px(2.))
                                 .child(
-                                    div()
+                                    read_heading("meeting-subject", subject)
                                         .truncate()
                                         .text_size(px(15.))
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme::text())
-                                        .child(subject),
+                                        .text_color(theme::text()),
                                 )
                                 .child(
                                     h_flex()
@@ -161,7 +175,7 @@ impl Render for MeetingToastView {
                                                     .bg(theme::green()),
                                             )
                                         })
-                                        .child(subtitle),
+                                        .child(read_text("meeting-when", subtitle)),
                                 )
                                 .child(buttons),
                         ),

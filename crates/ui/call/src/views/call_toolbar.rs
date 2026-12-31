@@ -1,10 +1,13 @@
+use app_ui_kit::spoken::{SpokenControl as _, joined};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::component::{h_flex, tooltip::Tooltip, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use super::call_view::DISABLED_OPACITY;
 use super::widgets::icon;
+use crate::i18n::tr;
 use crate::theme;
 
 pub(super) const TOOL_WIDTH: f32 = 56.;
@@ -26,21 +29,14 @@ const TOOL_WIDE_CHAR_WIDTH: f32 = 12.;
 /// Hangul, kana and CJK start here.
 const FIRST_WIDE_CHAR: char = '\u{1100}';
 
-/// A single word has no good place to break, so its tool grows instead.
-fn stays_on_one_line(label: &str) -> bool {
-    !label.contains(char::is_whitespace)
-}
-
-/// About how wide a tool with this label gets: room for its longest word.
+/// About how wide a tool with this label gets on one line.
 pub(super) fn tool_width(label: &str) -> f32 {
-    label
-        .split_whitespace()
-        .map(word_width)
-        .fold(TOOL_WIDTH, f32::max)
+    label_width(label).max(TOOL_WIDTH)
 }
 
-fn word_width(word: &str) -> f32 {
-    word.chars()
+fn label_width(label: &str) -> f32 {
+    label
+        .chars()
         .map(|letter| {
             if letter >= FIRST_WIDE_CHAR {
                 TOOL_WIDE_CHAR_WIDTH
@@ -75,17 +71,10 @@ pub(super) fn counted_tool_face(
         theme::text()
     };
     let label: SharedString = label.into();
-    let width = tool_width(&label);
-    let one_line = stays_on_one_line(&label);
     v_flex()
         .id(id)
-        .map(|face| {
-            if one_line {
-                face.min_w(px(TOOL_WIDTH)).px(px(TOOL_LABEL_PADDING))
-            } else {
-                face.w(px(width))
-            }
-        })
+        .min_w(px(TOOL_WIDTH))
+        .px(px(TOOL_LABEL_PADDING))
         .h(px(TOOL_HEIGHT))
         .flex_none()
         .items_center()
@@ -96,6 +85,7 @@ pub(super) fn counted_tool_face(
         .hover(|face| face.bg(theme::row_hover()))
         .child(
             h_flex()
+                .when(cfg!(test), |row| row.debug_selector(|| "tool-icon".into()))
                 .items_center()
                 .gap(px(3.))
                 .child(icon(glyph, TOOL_ICON, color))
@@ -112,10 +102,13 @@ pub(super) fn counted_tool_face(
         )
         .child(
             div()
+                .when(cfg!(test), |text| {
+                    text.debug_selector(|| "tool-label".into())
+                })
                 .text_size(px(TOOL_LABEL))
                 .line_height(px(TOOL_LABEL + 3.))
                 .text_color(color)
-                .when(one_line, |text| text.whitespace_nowrap())
+                .whitespace_nowrap()
                 .child(label),
         )
 }
@@ -127,10 +120,32 @@ pub(super) fn on_tool_click(
     handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
     tool.focusable()
-        .role(Role::Button)
-        .aria_label(label)
+        .button_named(label)
         .capture_key_down(ignore_held_space)
-        .on_click(handler)
+        .on_press(handler)
+}
+
+/// A tool that is drawn but can't be used now. The reason is its tooltip.
+pub(super) fn unusable_tool(
+    tool: Stateful<Div>,
+    label: impl Into<SharedString>,
+    reason: String,
+) -> Stateful<Div> {
+    dimmed_tool(tool, label)
+        .aria_description(reason.clone())
+        .tooltip(move |window, cx| Tooltip::new(reason.clone()).build(window, cx))
+}
+
+pub(super) fn dimmed_tool(tool: Stateful<Div>, label: impl Into<SharedString>) -> Stateful<Div> {
+    tool.opacity(DISABLED_OPACITY)
+        .cursor_default()
+        .button_named(label)
+        .aria_disabled(true)
+}
+
+/// Names the button that opens more choices for `name`.
+pub(super) fn more_for(name: &str) -> String {
+    joined([tr("calls.organizer.more"), name.to_owned()])
 }
 
 /// Only a fresh Space press clicks: a Ctrl+Space hold that outlives Ctrl must not flip the mic.
@@ -140,8 +155,13 @@ fn ignore_held_space(event: &KeyDownEvent, window: &mut Window, _: &mut App) {
     }
 }
 
-pub(super) fn tool_trigger(button_id: &'static str, face: Stateful<Div>) -> Button {
+pub(super) fn tool_trigger(
+    button_id: &'static str,
+    name: impl Into<SharedString>,
+    face: Stateful<Div>,
+) -> Button {
     Button::new(button_id)
+        .accessibility_label(name)
         .ghost()
         .p_0()
         .min_w(px(TOOL_WIDTH))
@@ -150,8 +170,9 @@ pub(super) fn tool_trigger(button_id: &'static str, face: Stateful<Div>) -> Butt
         .child(face)
 }
 
-pub(super) fn split_chevron(button_id: &'static str, face_id: &'static str) -> Button {
+pub(super) fn split_chevron(button_id: &'static str, face_id: &'static str, name: &str) -> Button {
     Button::new(button_id)
+        .accessibility_label(more_for(name))
         .ghost()
         .p_0()
         .w(px(SPLIT_CHEVRON_WIDTH))
@@ -198,38 +219,50 @@ mod tests {
         }
     }
 
-    fn face_width(label: &'static str, cx: &mut TestAppContext) -> f32 {
+    fn face_metrics(label: &'static str, cx: &mut TestAppContext) -> (f32, f32, f32) {
         let (_, window_cx) = cx.add_window_view(|_, _| OneTool(label));
         window_cx.update(|window, cx| window.draw(cx).clear(cx));
         let bounds = window_cx.debug_bounds("tool").expect("tool drawn");
+        let icon = window_cx.debug_bounds("tool-icon").expect("icon drawn");
+        let text = window_cx.debug_bounds("tool-label").expect("label drawn");
         assert_eq!(f32::from(bounds.size.height), TOOL_HEIGHT);
-        f32::from(bounds.size.width)
+        (
+            f32::from(bounds.size.width),
+            f32::from(icon.top() - bounds.top()),
+            f32::from(text.size.height),
+        )
     }
 
     #[gpui_kit::test]
-    fn a_long_single_word_widens_its_tool(cx: &mut TestAppContext) {
+    fn a_long_label_widens_its_tool_and_keeps_its_icon_aligned(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
-        assert_eq!(face_width("Chat", cx), TOOL_WIDTH);
-        assert!(face_width("Conversation", cx) > TOOL_WIDTH);
-        assert_eq!(face_width("In eigenem Fenster", cx), TOOL_WIDTH);
+        let (chat_width, chat_icon_top, chat_label_height) = face_metrics("Chat", cx);
+        assert_eq!(chat_width, TOOL_WIDTH);
+        let (pop_out_width, pop_out_icon_top, pop_out_label_height) = face_metrics("Pop out", cx);
+        assert_eq!(pop_out_width, TOOL_WIDTH);
+        assert_eq!(pop_out_icon_top, chat_icon_top);
+        assert_eq!(pop_out_label_height, chat_label_height);
+        for label in ["Conversation", "Bater papo", "Trò chuyện", "Κοινή χρήση"] {
+            let (width, icon_top, label_height) = face_metrics(label, cx);
+            assert!(width > TOOL_WIDTH, "{label}");
+            assert_eq!(icon_top, chat_icon_top, "{label}");
+            assert_eq!(label_height, chat_label_height, "{label}");
+        }
     }
 
     #[test]
-    fn the_estimate_grows_for_long_words_only() {
-        for label in [
-            "Chat",
-            "People",
-            "Reactions",
-            "Pop out",
-            "In eigenem Fenster",
-        ] {
+    fn the_estimate_grows_for_long_labels() {
+        for label in ["Chat", "People", "Reactions", "Pop out"] {
             assert_eq!(tool_width(label), TOOL_WIDTH, "{label}");
         }
         for label in [
             "Conversation",
+            "Bater papo",
+            "Trò chuyện",
+            "Κοινή χρήση",
+            "Отдельное окно",
             "Користувачі",
             "リアクション",
-            "Otvoriť v samostatnom okne",
         ] {
             assert!(tool_width(label) > TOOL_WIDTH, "{label}");
         }

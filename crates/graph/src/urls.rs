@@ -43,7 +43,7 @@ pub fn user_profile(user_id: &str) -> String {
 
 pub fn user_mail(user_id: &str) -> String {
     format!(
-        "{GRAPH}/v1.0/users/{}?$select=mail,userPrincipalName",
+        "{GRAPH}/v1.0/users/{}?$select=displayName,mail,userPrincipalName",
         segment(user_id)
     )
 }
@@ -230,8 +230,29 @@ pub fn drive_item(drive_id: &str, item_id: &str) -> String {
     )
 }
 
+pub fn drive_item_for_color(drive_id: &str, item_id: &str) -> String {
+    format!(
+        "{}?$select=id,name,eTag,folder,webUrl,parentReference,sharepointIds",
+        drive_item(drive_id, item_id)
+    )
+}
+
 pub fn drive_item_copy(drive_id: &str, item_id: &str) -> String {
     format!("{}/copy", drive_item(drive_id, item_id))
+}
+
+pub fn drive_item_versions(drive_id: &str, item_id: &str) -> String {
+    format!("{}/versions", drive_item(drive_id, item_id))
+}
+
+pub fn drive_item_version(drive_id: &str, item_id: &str, version_id: &str) -> String {
+    let versions = drive_item_versions(drive_id, item_id);
+    format!("{versions}/{}", segment(version_id))
+}
+
+pub fn drive_item_version_restore(drive_id: &str, item_id: &str, version_id: &str) -> String {
+    let version = drive_item_version(drive_id, item_id, version_id);
+    format!("{version}/restoreVersion")
 }
 
 pub fn recent_drive_items(top: usize) -> String {
@@ -266,6 +287,11 @@ pub fn shared_drive_item_as_html(share_id: &str) -> String {
     format!("{}/content?format=html", shared_drive_item(share_id))
 }
 
+/// What a sharing link lets people do.
+pub fn share_permission(share_id: &str) -> String {
+    format!("{GRAPH}/v1.0/shares/{}/permission", segment(share_id))
+}
+
 pub fn drive_item_invite(drive_id: &str, item_id: &str) -> String {
     format!(
         "{GRAPH}/v1.0/drives/{}/items/{}/invite",
@@ -286,6 +312,13 @@ pub fn joined_teams() -> String {
     format!("{GRAPH}/v1.0/me/joinedTeams?$select=id,displayName")
 }
 
+pub fn team_visibility(team_id: &str) -> String {
+    format!(
+        "{GRAPH}/v1.0/teams/{}?$select=id,visibility",
+        segment(team_id)
+    )
+}
+
 pub fn team_tags(team_id: &str) -> String {
     // List teamworkTags supports $filter and $top, but not $select.
     format!("{GRAPH}/v1.0/teams/{}/tags", segment(team_id))
@@ -296,6 +329,15 @@ pub fn channels(team_id: &str) -> String {
         "{GRAPH}/v1.0/teams/{}/channels?$select=id,displayName,membershipType",
         segment(team_id)
     )
+}
+
+/// The teams the user is in, and those that only host a shared channel the user is in.
+pub fn associated_teams() -> String {
+    format!("{GRAPH}/v1.0/me/teamwork/associatedTeams")
+}
+
+pub fn incoming_channels(team_id: &str) -> String {
+    format!("{GRAPH}/v1.0/teams/{}/incomingChannels", segment(team_id))
 }
 
 pub fn channel_description(team_id: &str, channel_id: &str) -> String {

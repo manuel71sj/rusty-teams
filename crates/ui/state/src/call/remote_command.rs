@@ -28,10 +28,12 @@ const HOLD_COMMAND: &str = "hold";
 const RESUME_COMMAND: &str = "resume";
 const OPEN_LINK_COMMAND: &str = "open-link ";
 const OPEN_CONVERSATION_COMMAND: &str = "open-conversation ";
+const OPEN_ACTIVITY_COMMAND: &str = "open-activity";
 const OPEN_CHAT_COMMAND: &str = "open-chat ";
 const OPEN_CHANNEL_COMMAND: &str = "open-channel ";
 /// How long a message link or a forwarded chat waits to sync before it is dropped.
 pub const LINK_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+const SHOW_ACCOUNT_COMMAND: &str = "show-account ";
 const DEFAULT_DEVICE: &str = "default";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,6 +56,8 @@ pub enum RemoteCommand {
     OpenLink(String),
     /// The chat or channel a second process was started with (`--open-conversation`).
     Open(OpenTarget),
+    /// The account a second process was started for (`--account`), which this one has loaded.
+    ShowAccount(String),
 }
 
 impl RemoteCommand {
@@ -75,9 +79,18 @@ impl RemoteCommand {
             RemoteCommand::Hold(true) => HOLD_COMMAND.to_owned(),
             RemoteCommand::Hold(false) => RESUME_COMMAND.to_owned(),
             RemoteCommand::OpenLink(link) => format!("{OPEN_LINK_COMMAND}{link}"),
-            RemoteCommand::Open(OpenTarget::Conversation(id)) => {
+            // The command line names no message.
+            RemoteCommand::Open(
+                OpenTarget::Conversation(id)
+                | OpenTarget::Message {
+                    conversation_id: id,
+                    ..
+                },
+            ) => {
                 format!("{OPEN_CONVERSATION_COMMAND}{id}")
             }
+            RemoteCommand::Open(OpenTarget::Activity) => OPEN_ACTIVITY_COMMAND.to_owned(),
+            RemoteCommand::ShowAccount(name) => format!("{SHOW_ACCOUNT_COMMAND}{name}"),
             RemoteCommand::Open(OpenTarget::Chat(index)) => format!("{OPEN_CHAT_COMMAND}{index}"),
             RemoteCommand::Open(OpenTarget::Channel(index)) => {
                 format!("{OPEN_CHANNEL_COMMAND}{index}")
@@ -99,6 +112,7 @@ impl RemoteCommand {
             ECHO_COMMAND => return Some(RemoteCommand::EchoCall),
             HOLD_COMMAND => return Some(RemoteCommand::Hold(true)),
             RESUME_COMMAND => return Some(RemoteCommand::Hold(false)),
+            OPEN_ACTIVITY_COMMAND => return Some(RemoteCommand::Open(OpenTarget::Activity)),
             _ => {}
         }
         if let Some(name) = text.strip_prefix(INPUT_COMMAND).map(str::trim) {
@@ -106,6 +120,9 @@ impl RemoteCommand {
         }
         if let Some(link) = text.strip_prefix(OPEN_LINK_COMMAND).map(str::trim) {
             return (!link.is_empty()).then(|| RemoteCommand::OpenLink(link.to_owned()));
+        }
+        if let Some(name) = text.strip_prefix(SHOW_ACCOUNT_COMMAND).map(str::trim) {
+            return (!name.is_empty()).then(|| RemoteCommand::ShowAccount(name.to_owned()));
         }
         if let Some(target) = decode_open_target(text) {
             return Some(RemoteCommand::Open(target));
@@ -193,6 +210,9 @@ impl AppState {
             }
             Some(RemoteCommand::Open(target)) => {
                 cx.emit(AppEvent::Org(OrgRequest::Open(target)));
+            }
+            Some(RemoteCommand::ShowAccount(name)) => {
+                cx.emit(AppEvent::Org(OrgRequest::Account(Some(name))));
             }
             Some(RemoteCommand::Stats(path)) => {
                 write_stats(std::path::Path::new(&path), &self.call_stats().to_string());
@@ -636,6 +656,7 @@ mod tests {
                     member: false,
                 },
             ],
+            ..Default::default()
         }
     }
 

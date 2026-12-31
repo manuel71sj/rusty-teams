@@ -1,5 +1,6 @@
 use crate::notify::pause::WeeklyPause;
 use app_base::format::{WeekdayWidth, clock_label, weekday_name};
+use app_ui_kit::spoken::SpokenControl as _;
 use chrono::NaiveTime;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -8,20 +9,20 @@ use gpui_kit::*;
 use teams_core::ChatSettingChange;
 
 use super::account::{
-    ACTIVITY_OR_OFF, CHAT_MESSAGES, MEETING_CHATS, MENTIONS, PRESETS, account_select,
-    meeting_chats_detail, preset_detail,
+    ACTIVITY_OR_OFF, CHAT_MESSAGES, MEETING_CHATS, MENTIONS, PRESETS, account_select, preset_detail,
 };
 use crate::app_state::AppState;
 use crate::i18n::tr;
 use crate::notify::NotificationCenter;
-use crate::notify::rules::{Corner, Settings};
+use crate::notify::rules::{Corner, Settings, Stay, ToastSize};
 use crate::notify::sounds::AlertSound;
 use crate::presence_follow::{
     manage_status_notifications, status_notifications_description, turn_off,
 };
 use crate::theme;
 use crate::views::settings_rows::{
-    Choice, caption, control_group, control_row, select, stacked_field, text_button, toggle_row,
+    Choice, caption, control_group, control_row, listed_row, select, stacked_field, text_button,
+    toggle_row,
 };
 use app_calendar_state::CalendarState;
 
@@ -121,7 +122,7 @@ pub fn render(
 ) -> Div {
     let account = app.read(cx).account_chat_settings().notifications;
     let mut current = center.read(cx).settings().clone();
-    let corner = current.corner;
+    let (corner, stay, size) = (current.corner, current.stay, current.size);
     let sounds = current.sounds.clone();
     let offer_system = cfg!(any(windows, target_os = "macos")) && !current.in_app_only;
     let desktop_sound = center.read(cx).desktop_sound_available();
@@ -153,7 +154,7 @@ pub fn render(
             Some(
                 h_flex().justify_end().px_4().child(
                     text_button("system-notification-settings", tr("common.settings"))
-                        .on_click(|_, _, cx| app_base::open_link::open_notification_settings(cx)),
+                        .on_press(|_, _, cx| app_base::open_link::open_notification_settings(cx)),
                 ),
             )
         } else {
@@ -173,13 +174,33 @@ pub fn render(
             ),
         ))
         .child(control_row(
+            tr("settings.notifications.stay"),
+            tr("settings.notifications.stay_detail"),
+            select(
+                "settings-notification-stay",
+                stay.label(),
+                false,
+                stay_choices(center, stay),
+            ),
+        ))
+        .child(control_row(
+            tr("settings.notifications.size"),
+            "",
+            select(
+                "settings-notification-size",
+                size.label(),
+                false,
+                size_choices(center, size),
+            ),
+        ))
+        .child(control_row(
             tr("settings.notifications.test"),
             center.read(cx).delivery_status(),
             text_button(
                 "settings-test-notification",
                 tr("settings.notifications.send_test"),
             )
-            .on_click(move |_, _, cx| {
+            .on_press(move |_, _, cx| {
                 test_center.update(cx, |center, cx| center.send_test_notification(cx))
             }),
         ))
@@ -191,7 +212,7 @@ pub fn render(
                 } else {
                     "notify.badge_detail"
                 }),
-                text_button("settings-test-badge", tr("notify.badge_button")).on_click(
+                text_button("settings-test-badge", tr("notify.badge_button")).on_press(
                     move |_, _, cx| badge_center.update(cx, |center, cx| center.test_badge(cx)),
                 ),
             ))
@@ -310,13 +331,46 @@ pub fn render(
         .child(account_select(
             app,
             (
-                "settings-meeting-chats",
-                tr("settings.notifications.meeting_chats"),
-                meeting_chats_detail(account.meeting_chats),
+                "settings-accepted-meeting-chats",
+                tr("settings.notifications.accepted_meetings"),
+                "",
             ),
             &MEETING_CHATS,
-            account.meeting_chats,
-            ChatSettingChange::MeetingChats,
+            account.accepted_meetings,
+            ChatSettingChange::AcceptedMeetings,
+        ))
+        .child(account_select(
+            app,
+            (
+                "settings-open-meeting-chats",
+                tr("settings.notifications.open_meetings"),
+                "",
+            ),
+            &MEETING_CHATS,
+            account.open_meetings,
+            ChatSettingChange::OpenMeetings,
+        ))
+        .child(account_select(
+            app,
+            (
+                "settings-event-invites",
+                tr("settings.notifications.event_invites"),
+                "",
+            ),
+            &ACTIVITY_OR_OFF,
+            account.event_invites,
+            ChatSettingChange::EventInvites,
+        ))
+        .child(account_select(
+            app,
+            (
+                "settings-event-forwards",
+                tr("settings.notifications.event_forwards"),
+                "",
+            ),
+            &ACTIVITY_OR_OFF,
+            account.event_forwards,
+            ChatSettingChange::EventForwards,
         ))
         .child(hide_in_calls)
         .child(caption(tr("settings.caption.people")))
@@ -340,7 +394,7 @@ fn weekly_pause(app: &Entity<AppState>, calendar: &Entity<CalendarState>, cx: &A
             theme::text_muted(),
             pause.enabled,
         )
-        .on_click(move |_, _, cx| {
+        .on_press(move |_, _, cx| {
             toggle.update(cx, |state, cx| {
                 state.set_weekly_pause(
                     WeeklyPause {
@@ -372,6 +426,8 @@ fn weekly_pause(app: &Entity<AppState>, calendar: &Entity<CalendarState>, cx: &A
             .rounded(px(6.))
             .text_size(theme::text_small())
             .font_weight(FontWeight::SEMIBOLD)
+            .button_named(weekday_name(day, WeekdayWidth::Full))
+            .aria_toggled(on.into())
             .child(weekday_name(day, WeekdayWidth::Short));
         let chip = if on {
             chip.bg(theme::accent()).text_color(theme::on_accent())
@@ -381,9 +437,9 @@ fn weekly_pause(app: &Entity<AppState>, calendar: &Entity<CalendarState>, cx: &A
                 .hover(|chip| chip.bg(theme::popup_hover()))
         };
         if next == 0 {
-            return chip;
+            return chip.on_press_nothing();
         }
-        chip.cursor_pointer().on_click(move |_, _, cx| {
+        chip.cursor_pointer().on_press(move |_, _, cx| {
             app.update(cx, |state, cx| {
                 state.set_weekly_pause(
                     WeeklyPause {
@@ -443,24 +499,22 @@ fn pause_time(app: &Entity<AppState>, pause: WeeklyPause, start: bool) -> impl I
     select(id, clock_label(&current), false, choices)
 }
 
-fn followed_rows(app: &Entity<AppState>, cx: &App) -> Vec<Div> {
+fn followed_rows(app: &Entity<AppState>, cx: &App) -> Vec<Stateful<Div>> {
     app.read(cx)
         .followed_presence
         .iter()
         .enumerate()
         .map(|(index, person)| {
             let (app, user_id, name) = (app.clone(), person.user_id.clone(), person.name.clone());
-            control_row(
-                person.name.clone(),
-                "",
-                text_button(("settings-unfollow-presence", index), turn_off()).on_click(
-                    move |_, _, cx| {
-                        app.update(cx, |state, cx| {
-                            state.set_presence_followed(&user_id, &name, false, cx)
-                        })
-                    },
-                ),
-            )
+            let button = text_button(("settings-unfollow-presence", index), turn_off()).on_press(
+                move |_, _, cx| {
+                    app.update(cx, |state, cx| {
+                        state.set_presence_followed(&user_id, &name, false, cx)
+                    })
+                },
+            );
+            let row = control_row(person.name.clone(), "", button);
+            listed_row(("settings-followed-person", index), row)
         })
         .collect()
 }
@@ -474,7 +528,7 @@ fn preview_toggle(app: &Entity<AppState>, on: bool) -> Stateful<Div> {
         theme::text_muted(),
         on,
     )
-    .on_click(move |_, _, cx| {
+    .on_press(move |_, _, cx| {
         app.update(cx, |state, cx| {
             state.save_chat_setting(ChatSettingChange::ShowPreview(!on), cx)
         })
@@ -492,7 +546,7 @@ fn toggle_element(center: &Entity<NotificationCenter>, toggle: &Toggle, on: bool
         theme::text_muted(),
         on,
     )
-    .on_click(move |_, _, cx| {
+    .on_press(move |_, _, cx| {
         center.update(cx, |center, cx| {
             center.update_settings(cx, |settings| {
                 let value = field(settings);
@@ -516,6 +570,34 @@ fn corner_choices(center: &Entity<NotificationCenter>, current: Corner) -> Vec<C
         .collect()
 }
 
+fn stay_choices(center: &Entity<NotificationCenter>, current: Stay) -> Vec<Choice> {
+    Stay::ALL
+        .into_iter()
+        .map(|stay| {
+            let center = center.clone();
+            Choice::new(stay.label(), stay == current, move |cx| {
+                center.update(cx, |center, cx| {
+                    center.update_settings(cx, |settings| settings.stay = stay)
+                })
+            })
+        })
+        .collect()
+}
+
+fn size_choices(center: &Entity<NotificationCenter>, current: ToastSize) -> Vec<Choice> {
+    ToastSize::ALL
+        .into_iter()
+        .map(|size| {
+            let center = center.clone();
+            Choice::new(size.label(), size == current, move |cx| {
+                center.update(cx, |center, cx| {
+                    center.update_settings(cx, |settings| settings.size = size)
+                })
+            })
+        })
+        .collect()
+}
+
 fn sound_row(
     center: &Entity<NotificationCenter>,
     (id, preview_id): (&'static str, &'static str),
@@ -525,7 +607,7 @@ fn sound_row(
     enabled: bool,
     field: SoundAccessor,
     cx: &App,
-) -> Div {
+) -> Stateful<Div> {
     let choices = options
         .iter()
         .map(|sound| {
@@ -561,7 +643,7 @@ pub(super) fn preview_button(
         tr("common.preview")
     };
     let center = center.clone();
-    text_button(id, label).on_click(move |_, _, cx| {
+    text_button(id, label).on_press(move |_, _, cx| {
         center.update(cx, |center, cx| {
             if playing {
                 center.stop_preview(cx)

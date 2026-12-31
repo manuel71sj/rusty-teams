@@ -5,18 +5,18 @@ use super::super::jump_highlight::{JUMP_HIGHLIGHT_PERIOD, JumpHighlight};
 use super::super::new_chat::{NewChatDraft, NewChatEvent, Pick, composer_placeholder};
 use crate::app_state::{Selection, selection_title};
 use crate::chat_settings_actions::shown_receipt;
-use crate::data::{existing_one_on_one, is_one_on_one, others};
+use crate::data::{existing_group, existing_one_on_one, is_one_on_one, others};
 use crate::notice::short_error;
 use crate::people::{local_names, stored_names};
-use crate::read_state::{ReadTrigger, late_divider, plan_read};
+use crate::read_state::{ReadTrigger, late_divider, plan_read, shown_unread};
 use crate::rows::{
     Delivery, MessageRow, Receipt, Row, RowContext, StartInfo, assign_series, changed_indices,
-    diff_keys, forward_sender_ids, latest_day, open_day, place_local_rows,
+    diff_keys, forward_sender_ids, last_sent_at, latest_day, open_day, place_local_rows,
 };
 use crate::runtime;
 use crate::scheduled_rows::SCHEDULED_KEY_PREFIX;
 use crate::sidebar_model::ChannelKind;
-use crate::sidebar_model::channel_unread;
+use crate::sidebar_model::{avatar_for, channel_unread};
 use crate::views::app_hooks::{UserActive, UserInputHandle};
 use app_ui_kit::copy_guard::{allow, block};
 use chrono::{DateTime, Local, Utc};
@@ -30,7 +30,7 @@ use teams_core::{AdaptiveCard, JumpPlan, LinkPreview, WindowDirection, is_notes_
 const SKELETON_AFTER: Duration = Duration::from_millis(150);
 
 /// Idle only when the last sample was idle too, so the next active sample retries the read.
-pub(super) fn user_active(cx: &App) -> bool {
+pub(crate) fn user_active(cx: &App) -> bool {
     cx.try_global::<UserInputHandle>()
         .is_none_or(|input| input.0.active_now())
         || cx
@@ -46,6 +46,7 @@ impl ConversationView {
         cx: &mut Context<Self>,
     ) {
         let started = Instant::now();
+        self.new_messages.forget_all();
         if self
             .find_panel
             .as_ref()
@@ -74,6 +75,7 @@ impl ConversationView {
         self.reset_copilot();
         crate::inline_video::stop(cx);
         self.toolbar_pinned = None;
+        self.keyed_picker = None;
         self.toolbar_suppressed = None;
         self.context_menu = None;
         self.right_press.clear();
@@ -92,7 +94,7 @@ impl ConversationView {
                 .map_or(ViewMode::ThreadList, ViewMode::Thread),
         };
         let first_unread = self.first_unread_id(&selection, cx);
-        let posts_new_after = self.channel_read_until(&selection, cx);
+        let new_after = self.read_until(&selection, cx);
         self.current = Some(Current {
             loaded_limit: open_limit(&selection),
             selection,
@@ -112,7 +114,8 @@ impl ConversationView {
             opened_at: Utc::now(),
             quiet_retries: 0,
             first_unread,
-            posts_new_after,
+            new_after,
+            threads_seen: HashMap::new(),
             sync: SyncProgress::default(),
             detached: None,
             window_request: None,
@@ -139,6 +142,7 @@ impl ConversationView {
         self.apply_rows(Vec::new(), true, cx);
         self.rebuild_in_background(cx);
         self.skeleton_if_slow(cx);
+        self.end_unread_mark(cx);
         // The badge clears on the click. A fetch that follows counts as `Incoming`, as it does in
         // `start_fetch`, so the divider goes once it has placed the scroll position.
         let trigger = if self.fetch_follows(cx) {
@@ -150,6 +154,7 @@ impl ConversationView {
         self.refresh_pin_previews(cx);
         self.pinned_posts_expanded = false;
         self.details_people_expanded = false;
+        self.details_updates_expanded = false;
         if let Some(conversation_id) = self.pin_conversation_id() {
             self.app
                 .update(cx, |state, cx| state.refresh_pins(&conversation_id, cx));
@@ -173,7 +178,21 @@ impl ConversationView {
         self.hovered_message = None;
         self.pointer_on = PointerOn::default();
         self.reopen_thread_pane(window, cx);
-        app_base::diagnostics::record_if_slow("conversation open", started.elapsed());
+        self.app
+            .read(cx)
+            .diagnostics
+            .record_if_slow("conversation open", started.elapsed());
+    }
+    /// A chat opened in a window of its own, in Saved or beside a call is read as usual, also when
+    /// it was marked as unread before. The main window does this when it selects the chat.
+    fn end_unread_mark(&self, cx: &mut Context<Self>) {
+        if !self.pinned || self.pinned_thread.is_some() || self.recap_only {
+            return;
+        }
+        if let Some(chat_id) = self.conversation_id() {
+            self.app
+                .update(cx, |state, _| state.stop_keeping_unread(&chat_id));
+        }
     }
     /// Teams can forbid copying out of a conversation. What is known holds at once; a chat is asked
     /// about each time it opens.
@@ -294,6 +313,8 @@ impl ConversationView {
             self.leave_composer_place("", None, window, cx);
             self.close_new_post(cx);
             self.restore_subject(None, window, cx);
+            self.pane = ChannelPane::Posts;
+            self.close_storyline();
             self.draft_active = true;
             self.current = None;
             self.clear_pending();
@@ -302,6 +323,7 @@ impl ConversationView {
             self.draft_error = None;
             self.toolbar_hovered = None;
             self.toolbar_pinned = None;
+            self.keyed_picker = None;
             self.toolbar_suppressed = None;
             self.hovered_message = None;
             self.right_press.clear();
@@ -316,9 +338,9 @@ impl ConversationView {
         let start = self
             .app
             .update(cx, |state, _| std::mem::take(&mut state.new_chat_start));
-        if !start.people.is_empty() || start.text.is_some() {
-            self.drop_link_text(window, cx);
-        }
+        let plain = start.people.is_empty() && start.text.is_none();
+        let earlier_link_text = self.link_text.take_if(|_| !plain);
+        self.drop_link_text(earlier_link_text.as_deref(), window, cx);
         if !start.people.is_empty() {
             let chips = start
                 .people
@@ -341,6 +363,7 @@ impl ConversationView {
         if let Some(text) = start.text {
             // Opens the chat with that person first: it has a compose text of its own.
             self.on_draft_changed(window, cx);
+            self.drop_link_text(earlier_link_text.as_deref(), window, cx);
             self.composer.update(cx, |composer, cx| {
                 if composer.is_empty(cx) {
                     composer.set_text(&text, window, cx);
@@ -351,22 +374,26 @@ impl ConversationView {
             cx.notify();
             return;
         }
+        if plain {
+            self.show_started_new_chat(window, cx);
+            self.show_unsent_new_chat(window, cx);
+        }
         self.draft
             .update(cx, |draft, cx| draft.focus_query(window, cx));
         cx.notify();
     }
-    fn drop_link_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(text) = self.link_text.take() else {
-            return;
-        };
+    /// Empties the box if it still holds the text of an earlier link.
+    fn drop_link_text(&self, text: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
         self.composer.update(cx, |composer, cx| {
             let unsent = composer.unsent(cx);
-            if unsent.is_some_and(|unsent| unsent.text() == text) {
+            if unsent.is_some_and(|unsent| Some(unsent.text().as_str()) == text) {
                 composer.set_text("", window, cx);
             }
         });
     }
     pub(super) fn leave_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.keep_unsent_new_chat(cx);
+        self.keep_started_new_chat(cx);
         self.draft_active = false;
         self.draft_created = None;
         self.draft_error = None;
@@ -389,11 +416,18 @@ impl ConversationView {
         }
     }
     pub(super) fn draft_target_chat(&self, cx: &App) -> Option<String> {
-        let chips = self.draft.read(cx).chips();
-        let [chip] = chips else {
-            return None;
-        };
+        let draft = self.draft.read(cx);
+        let chips = draft.chips();
         let state = self.app.read(cx);
+        let [chip] = chips else {
+            let user_ids: Vec<&str> = chips.iter().map(|chip| chip.user_id.as_str()).collect();
+            return (!chips.is_empty() && draft.group_name(cx).trim().is_empty())
+                .then(|| {
+                    existing_group(&state.sidebar.chats, state.directory.me.as_ref(), &user_ids)
+                })
+                .flatten()
+                .map(|chat| chat.id.clone());
+        };
         existing_one_on_one(
             &state.sidebar.chats,
             state.directory.me.as_ref(),
@@ -409,14 +443,13 @@ impl ConversationView {
         if target != self.conversation_id() {
             match target {
                 Some(chat_id) => {
-                    self.composer.update(cx, |composer, _| {
-                        composer.carry_images_into(chat_id.clone())
-                    });
+                    self.composer
+                        .update(cx, |composer, cx| composer.follow_recipients(&chat_id, cx));
                     self.open(Selection::Chat(chat_id), window, cx)
                 }
                 None => {
                     self.composer.update(cx, |composer, cx| {
-                        composer.carry_images_into(String::new());
+                        composer.follow_recipients("", cx);
                         composer.set_conversation("", window, cx);
                     });
                     self.shared.cancel_bulk_delete();
@@ -512,6 +545,9 @@ impl ConversationView {
             .current
             .as_ref()
             .is_none_or(|current| current.selection != selection);
+        if !switching {
+            self.read_kept_unread(cx);
+        }
         if message_id.is_empty() {
             self.saved_jump = None;
             if switching {
@@ -652,15 +688,25 @@ impl ConversationView {
         let messages_from_target = store
             .messages_back_to(conversation_id, message_id, JUMP_SCAN_LIMIT)
             .unwrap_or_default();
+        let shows = |key: &str| self.rows.borrow().iter().any(|row| row.key() == key);
+        // A reply that was sent to the chat as well stands there itself.
+        // It may be further up than the rows that are loaded now. A deleted one is in the thread only.
+        let stands_in_chat = self.in_chat()
+            && (shows(message_id)
+                || !record.deleted
+                    && store
+                        .shared_reply_ids(conversation_id)
+                        .is_ok_and(|shared| shared.contains(message_id)));
         let row_key = record
             .reply_to_id
             .clone()
+            .filter(|_| !stands_in_chat)
             .unwrap_or_else(|| message_id.to_owned());
         // A thread of a Threads channel shows in the pane, beside the posts.
         let in_chat_thread = self.in_chat()
             && self.pinned_thread.is_none()
-            && record.reply_to_id.is_some()
-            && self.rows.borrow().iter().any(|row| row.key() == row_key);
+            && row_key != message_id
+            && shows(&row_key);
         if in_chat_thread {
             self.jump_into_pane(row_key, message_id.to_owned(), refresh_replies, cx);
             return;
@@ -868,10 +914,10 @@ impl ConversationView {
             return;
         };
         let first_unread = self.first_unread_id(&selection, cx);
-        let posts_new_after = self.channel_read_until(&selection, cx);
+        let new_after = self.read_until(&selection, cx);
         if let Some(current) = self.current.as_mut() {
             current.first_unread = first_unread;
-            current.posts_new_after = posts_new_after;
+            current.new_after = new_after;
         }
         self.reset_recap(cx);
         let conversation_id = selection.conversation_id().to_owned();
@@ -885,19 +931,14 @@ impl ConversationView {
         }
         self.rebuild_in_background(cx);
     }
-    pub(super) fn channel_read_until(
-        &self,
-        selection: &Selection,
-        cx: &App,
-    ) -> Option<DateTime<Utc>> {
-        let Selection::Channel(channel_id) = selection else {
-            return None;
-        };
+    pub(super) fn read_until(&self, selection: &Selection, cx: &App) -> Option<DateTime<Utc>> {
         let state = self.app.read(cx);
-        if state.mode.demo {
-            return crate::demo::channel_read_until(channel_id);
+        match selection {
+            Selection::Channel(id) if state.mode.demo => crate::demo::channel_read_until(id),
+            Selection::Channel(id) => state.engine.as_ref()?.channel_read_until(id),
+            Selection::Chat(id) if state.mode.demo => crate::demo::chat_read_until(id),
+            Selection::Chat(id) => state.engine.as_ref()?.chat_read_until(id),
         }
-        state.engine.as_ref()?.channel_read_until(channel_id)
     }
     pub(super) fn first_unread_id(&self, selection: &Selection, cx: &App) -> Option<String> {
         let Selection::Chat(chat_id) = selection else {
@@ -949,6 +990,10 @@ impl ConversationView {
             translation,
             skin_tone: teams_core::skin_tone(&app.store),
             meeting: self.meeting_info(app),
+            retention_until: self.current.as_ref().and_then(|current| {
+                let conversation_id = current.selection.conversation_id();
+                app.store.retention_until(conversation_id).ok().flatten()
+            }),
         }
     }
     pub(super) fn start_info(&self, cx: &App) -> Option<StartInfo> {
@@ -975,8 +1020,15 @@ impl ConversationView {
             }
             Selection::Channel(_) => (None, None, false),
         };
+        let group_avatar = match &current.selection {
+            Selection::Chat(chat_id) => (app.sidebar.chats.iter())
+                .find(|chat| &chat.id == chat_id && !is_one_on_one(chat))
+                .map(|chat| avatar_for(chat, app.directory.me.as_ref())),
+            _ => None,
+        };
         Some(StartInfo {
             title: current.title.clone(),
+            group_avatar,
             user_id,
             avatar_name: member_name
                 .filter(|name| !name.is_empty())
@@ -1000,6 +1052,7 @@ impl ConversationView {
             return;
         }
         let subscription = cx.observe(&self.scroller, |this, _, cx| {
+            this.transcript_changed = true;
             if this.feed_newest_first(cx) {
                 cx.notify();
             }
@@ -1018,7 +1071,10 @@ impl ConversationView {
             }
             None => self.rebuild_without_conversation(cx),
         }
-        app_base::diagnostics::record_if_slow("conversation rebuild", started.elapsed());
+        self.app
+            .read(cx)
+            .diagnostics
+            .record_if_slow("conversation rebuild", started.elapsed());
     }
     /// Builds the rows again now. While the conversation opens, the build goes on and one more
     /// follows it.
@@ -1068,10 +1124,10 @@ impl ConversationView {
                 if view.rebuild_still_current(generation, &plan) {
                     let started = std::time::Instant::now();
                     view.finish_rebuild(plan, loaded, context, built, false, cx);
-                    app_base::diagnostics::record_if_slow(
-                        "conversation rebuild apply",
-                        started.elapsed(),
-                    );
+                    view.app
+                        .read(cx)
+                        .diagnostics
+                        .record_if_slow("conversation rebuild apply", started.elapsed());
                 }
             })
             .ok();
@@ -1179,7 +1235,8 @@ impl ConversationView {
         let reset = reset || opening;
         let syncing_messages = plan.syncing_messages || current.sync.messages;
         let first_unread = current.first_unread.clone();
-        let posts_new_after = current.posts_new_after;
+        let new_after = current.new_after;
+        let opened_at = current.opened_at;
         current.loaded_limit = plan.limit;
         if plan.thread_root.is_none() {
             current.loaded_count = records.len();
@@ -1233,17 +1290,41 @@ impl ConversationView {
                 }
             }
         }
-        if let Some(read_until) = posts_new_after.filter(|_| in_feed) {
+        if let Some(read_until) = new_after.filter(|_| in_feed) {
             for row in rows.iter_mut() {
                 if let Row::Post(post) = row {
                     post.mark_new_after(read_until);
                 }
             }
         }
+        if let Some(read_until) = new_after.filter(|_| plan.is_chat) {
+            // A message I sent on another device can arrive only after the chat was opened.
+            let sent_at = last_sent_at(&rows, opened_at);
+            self.mark_new_threads(
+                &mut rows,
+                sent_at.map_or(read_until, |at| at.max(read_until)),
+            );
+        }
         if let Some(unread_id) = &first_unread {
+            let shown: Vec<_> = rows
+                .iter()
+                .filter_map(|row| match row {
+                    // The first unread one is never one of these either.
+                    Row::Message(row) if row.call.is_some() || row.deleted => None,
+                    Row::Message(row) => Some((row.key.clone(), row.created_at, row.own)),
+                    _ => None,
+                })
+                .collect();
+            let hidden_at = records
+                .iter()
+                .find(|record| &record.message_id == unread_id && record.reply_to_id.is_some())
+                .filter(|_| rows.iter().all(|row| row.key() != unread_id))
+                .map(|record| record.created_at);
+            let shown = shown.iter().map(|(key, at, own)| (key.as_str(), *at, *own));
+            let unread_id = shown_unread(shown, unread_id, hidden_at, opened_at);
             for row in rows.iter_mut() {
                 if let Row::Message(message) = row
-                    && &message.key == unread_id
+                    && message.key == unread_id
                 {
                     message.new_marker = true;
                 }
@@ -1423,6 +1504,7 @@ impl ConversationView {
         match (engine, demo_sync) {
             (Some(engine), _) => {
                 let pinned_thread = self.pinned_thread.clone();
+                let log = self.app.read(cx).diagnostics.clone();
                 let receiver = runtime::spawn(async move {
                     if let Some(root) = pinned_thread {
                         engine.open_channel_thread(&conversation_id, &root).await
@@ -1431,7 +1513,7 @@ impl ConversationView {
                         // On its own, so the view does not count as loading meanwhile.
                         runtime::handle().spawn(async move {
                             if let Err(error) = engine.fill_channel(&conversation_id).await {
-                                app_base::diagnostics::record(&format!(
+                                log.record(format!(
                                     "channel: older posts not filled up: {}",
                                     short_error(&error)
                                 ));
@@ -1824,7 +1906,11 @@ impl ConversationView {
     }
     pub(super) fn mark_read(&mut self, trigger: ReadTrigger, cx: &mut Context<Self>) {
         // Viewing one meeting must not mark the whole channel read.
-        if self.draft_active || self.pinned_thread.is_some() {
+        if self.draft_active || self.pinned_thread.is_some() || self.recap_only {
+            return;
+        }
+        // Somebody new learns nothing before the account accepts the chat.
+        if self.chat_request(cx).is_some() {
             return;
         }
         let state = self.app.read(cx);
@@ -1958,7 +2044,10 @@ impl ConversationView {
                 if records.is_empty() {
                     current.older_empty_rounds += 1;
                     let rounds = current.older_empty_rounds;
-                    app_base::diagnostics::record("chat: no older messages");
+                    self.app
+                        .read(cx)
+                        .diagnostics
+                        .record("chat: no older messages");
                     // Only hidden events so far: go on while the loader row is in view, not in one
                     // burst and not for ever; a scroll resumes (`resume_older`).
                     if rounds < MAX_EMPTY_OLDER_ROUNDS && self.loader_in_view(cx) {
@@ -1966,10 +2055,10 @@ impl ConversationView {
                     }
                 } else {
                     current.older_empty_rounds = 0;
-                    app_base::diagnostics::record(&format!(
-                        "chat: older page, {} messages",
-                        records.len()
-                    ));
+                    self.app
+                        .read(cx)
+                        .diagnostics
+                        .record(format!("chat: older page, {} messages", records.len()));
                     let grown = current.loaded_count + records.len();
                     // While the chat opens again nothing is counted yet.
                     current.loaded_limit = if current.opening {
@@ -2029,7 +2118,10 @@ impl ConversationView {
         };
         let delay = older_retry_delay(current.older_failures);
         current.older_failures += 1;
-        app_base::diagnostics::record(&format!("chat: older page failed: {error}"));
+        self.app
+            .read(cx)
+            .diagnostics
+            .record(format!("chat: older page failed: {error}"));
         if current.older_failures == 1 {
             let notice = format!("{}: {error}", tr("conversation.older_failed"));
             self.older_failed_notice = Some(notice.clone());

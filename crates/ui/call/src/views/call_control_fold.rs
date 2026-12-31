@@ -4,6 +4,7 @@ use gpui_kit::component::Icon;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::*;
 
+use super::call_breakout::toggle_breakout_panel;
 use super::call_toolbar::{
     GROUP_DIVIDER_WIDTH, GROUP_GAP, SPLIT_CHEVRON_WIDTH, TOOL_GAP, TOOL_WIDTH, tool_width,
 };
@@ -18,11 +19,13 @@ const LEAVE_WIDTH: f32 = 96.;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Foldable {
+    Rooms,
     View,
     Reactions,
     RaiseHand,
     People,
     Chat,
+    PopOut,
     /// "Return to main meeting" in a breakout room whose toolbar has no
     /// room for it beside Leave.
     ReturnMain,
@@ -33,6 +36,7 @@ pub struct FoldedControls {
     pub items: Vec<Foldable>,
     pub fullscreen: bool,
     pub people_open: bool,
+    pub rooms_open: bool,
     pub chat_open: bool,
     pub chat_unread: u32,
 }
@@ -101,9 +105,11 @@ pub fn in_more_menu(folded: Vec<Foldable>) -> Vec<Foldable> {
 
 fn foldable_width(control: Foldable) -> f32 {
     match control {
+        Foldable::Rooms => tool_width(&tr("calls.breakout.tool")),
         Foldable::Reactions => tool_width(&tr("calls.chrome.reactions")),
         Foldable::People => tool_width(&tr("calls.people.title")),
         Foldable::Chat => tool_width(&tr("common.chat")),
+        Foldable::PopOut => tool_width(&tr("calls.stage.pop_out")),
         Foldable::View | Foldable::RaiseHand | Foldable::ReturnMain => TOOL_WIDTH,
     }
 }
@@ -138,8 +144,10 @@ pub fn folded_items(
             Foldable::View => view_submenu(popup, window, cx, app, folded.fullscreen),
             Foldable::Reactions => reactions_submenu(popup, window, cx, app, model),
             Foldable::RaiseHand => hand_item(popup, app, model),
+            Foldable::Rooms => rooms_item(popup, app, folded.rooms_open),
             Foldable::People => people_item(popup, app, folded.people_open),
             Foldable::Chat => chat_item(popup, app, folded),
+            Foldable::PopOut => pop_out_item(popup, app),
             Foldable::ReturnMain => return_main_item(popup, app),
         };
     }
@@ -230,6 +238,16 @@ fn hand_item(popup: PopupMenu, app: &Entity<AppState>, model: &CallModel) -> Pop
     )
 }
 
+fn rooms_item(popup: PopupMenu, app: &Entity<AppState>, open: bool) -> PopupMenu {
+    let app = app.clone();
+    popup.item(
+        PopupMenuItem::new(tr("calls.breakout.title"))
+            .icon(IconName::DoorOpen)
+            .checked(open)
+            .on_click(move |_, window, cx| toggle_breakout_panel(&app, window, cx)),
+    )
+}
+
 fn people_item(popup: PopupMenu, app: &Entity<AppState>, open: bool) -> PopupMenu {
     let app = app.clone();
     popup.item(
@@ -257,6 +275,15 @@ fn chat_item(popup: PopupMenu, app: &Entity<AppState>, folded: &FoldedControls) 
         PopupMenuItem::new(label)
             .icon(IconName::MessageCircle)
             .on_click(move |_, _, cx| app.update(cx, |state, cx| state.toggle_call_chat(cx))),
+    )
+}
+
+fn pop_out_item(popup: PopupMenu, app: &Entity<AppState>) -> PopupMenu {
+    let app = app.clone();
+    popup.item(
+        PopupMenuItem::new(tr("calls.stage.pop_out"))
+            .icon(IconName::ExternalLink)
+            .on_click(move |_, _, cx| app.update(cx, |state, cx| state.pop_out_stage(cx))),
     )
 }
 
@@ -314,6 +341,19 @@ mod tests {
             [Foldable::Reactions]
         );
         app_base::ui_locale::apply_locale("uk");
+        assert!(fixed_controls_width(false, false, false, false) > english);
+    }
+
+    #[test]
+    fn multi_word_labels_fold_the_others_earlier() {
+        let _lock = crate::i18n::locale_test_lock();
+        let english = fixed_controls_width(false, false, false, false);
+        app_base::ui_locale::apply_locale("pt-BR");
+        assert_eq!(
+            folded_for_width(width_for(3.), FIXED, &ALL),
+            [Foldable::Reactions]
+        );
+        app_base::ui_locale::apply_locale("el");
         assert!(fixed_controls_width(false, false, false, false) > english);
     }
 

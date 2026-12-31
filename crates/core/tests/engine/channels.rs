@@ -79,6 +79,31 @@ pub(crate) fn thread(id: u32, minute: i64, reply_count: u32) -> Message {
     serde_json::from_value(value).unwrap()
 }
 #[tokio::test]
+async fn an_older_page_gives_only_what_the_retention_policy_leaves() {
+    for (minutes, left) in [
+        (11, vec![]),
+        (10, vec![("m0010", true), ("r0010-0", false)]),
+    ] {
+        let fake = Arc::new(Fake::default());
+        *fake.teams.lock().unwrap() =
+            vec![serde_json::from_value(json!({"id": "team-1", "displayName": "Squad"})).unwrap()];
+        *fake.channel_pages.lock().unwrap() =
+            vec![vec![thread(30, 30, 0)], vec![thread(10, 10, 1)]];
+        let engine = engine_with(&fake, small_pages());
+        engine.refresh_sidebar().await.unwrap();
+        engine.fetch_newer(CHANNEL).await.unwrap();
+        let until = (base() + Duration::minutes(minutes)).timestamp_millis();
+        let policy = [(CHANNEL.to_owned(), until)];
+        engine.store().apply_retention(&policy, |_| {}).unwrap();
+        let older = engine.load_older(CHANNEL).await.unwrap();
+        let shown: Vec<(&str, bool)> = (older.iter())
+            .map(|record| (record.message_id.as_str(), record.deleted))
+            .collect();
+        assert_eq!(shown, left);
+    }
+}
+
+#[tokio::test]
 async fn channel_threads_are_flattened_and_paged_by_cursor() {
     let fake = Arc::new(Fake::default());
     *fake.teams.lock().unwrap() =
@@ -208,6 +233,127 @@ pub(crate) async fn channel_engine(fake: &Arc<Fake>) -> SyncEngine<Handle> {
     let engine = engine_with(fake, small_pages());
     engine.refresh_sidebar().await.unwrap();
     engine
+}
+#[tokio::test]
+async fn a_post_with_an_id_for_a_name_gets_the_name_of_its_author() {
+    let fake = Arc::new(Fake::default());
+    let engine = channel_engine(&fake).await;
+    let mut post = message(30, 30, "<p>root</p>");
+    let author = post.from.as_mut().unwrap().user.as_mut().unwrap();
+    author.display_name = Some("orgid:user-ada".into());
+    *fake.channel_pages.lock().unwrap() = vec![vec![post]];
+    let author = || {
+        engine.open_conversation(CHANNEL).unwrap()[0]
+            .sender_name
+            .clone()
+    };
+
+    engine.fetch_newer(CHANNEL).await.unwrap();
+    assert_eq!(author(), None);
+
+    let names = [("user-ada".to_owned(), "Ada Example".to_owned())];
+    *fake.user_names.lock().unwrap() = names.into();
+    let mut events = engine.subscribe();
+    engine.fetch_newer(CHANNEL).await.unwrap();
+    assert_eq!(author().as_deref(), Some("Ada Example"));
+    let changed = CoreEvent::MessagesChanged {
+        conversation_id: CHANNEL.to_owned(),
+    };
+    assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|event| event == changed));
+
+    engine.fetch_newer(CHANNEL).await.unwrap();
+    let asked = fake
+        .calls()
+        .iter()
+        .filter(|call| *call == "user names user-ada")
+        .count();
+    assert_eq!(asked, 2);
+    engine
+        .reply_to_with_mentions(CHANNEL, "m0030", "answer", &[])
+        .await
+        .unwrap();
+    let (_, html, ..) = fake.chatsvc_posts.lock().unwrap().last().cloned().unwrap();
+    assert!(
+        html.contains("<blockquote") && html.contains(">Ada Example<"),
+        "{html}"
+    );
+}
+#[tokio::test]
+async fn a_name_learned_elsewhere_reaches_an_open_channel_without_a_request() {
+    let fake = Arc::new(Fake::default());
+    let engine = channel_engine(&fake).await;
+    let mut post = message(30, 30, "<p>root</p>");
+    let author = post.from.as_mut().unwrap().user.as_mut().unwrap();
+    author.display_name = Some("orgid:user-ada".into());
+    *fake.channel_pages.lock().unwrap() = vec![vec![post]];
+    engine.fetch_newer(CHANNEL).await.unwrap();
+    let unnamed = engine.open_conversation(CHANNEL).unwrap().remove(0);
+    assert_eq!(unnamed.sender_name, None);
+    let requests = || {
+        let calls = fake.calls();
+        let names = calls.iter().filter(|call| call.starts_with("user names"));
+        names.count()
+    };
+    let asked = requests();
+
+    let elsewhere = store::MessageRecord {
+        conversation_id: "elsewhere".into(),
+        sender_name: Some("Ada Example".into()),
+        ..unnamed
+    };
+    engine.store().upsert_messages(&[elsewhere]).unwrap();
+    let mut events = engine.subscribe();
+    engine.fetch_newer(CHANNEL).await.unwrap();
+    let named = engine.open_conversation(CHANNEL).unwrap().remove(0);
+    assert_eq!(named.sender_name.as_deref(), Some("Ada Example"));
+    let changed = CoreEvent::MessagesChanged {
+        conversation_id: CHANNEL.to_owned(),
+    };
+    assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|event| event == changed));
+    assert_eq!(requests(), asked);
+}
+#[tokio::test]
+async fn the_chat_list_line_has_the_name_of_a_known_author() {
+    let fake = Arc::new(Fake::default());
+    let engine = chat_engine(&fake, small_pages()).await;
+    let mut newest = message(30, 30, "<p>hello</p>");
+    let author = newest.from.as_mut().unwrap().user.as_mut().unwrap();
+    author.display_name = Some("orgid:user-ada".into());
+    fake.set_chat_messages(vec![newest]);
+
+    engine.fetch_newer(CHAT).await.unwrap();
+    let chats = engine.sidebar().unwrap().chats;
+    let line = chats.iter().find(|chat| chat.id == CHAT).unwrap();
+    assert_eq!(line.last_message_preview.as_deref(), Some("hello"));
+    assert_eq!(
+        line.last_message_sender_name.as_deref(),
+        Some("Ada Example")
+    );
+}
+#[tokio::test]
+async fn an_opened_post_and_a_reply_to_it_have_the_name_at_once() {
+    let fake = Arc::new(Fake::default());
+    let engine = channel_engine(&fake).await;
+    let mut post = message(30, 30, "<p>root</p>");
+    let author = post.from.as_mut().unwrap().user.as_mut().unwrap();
+    author.display_name = Some("orgid:user-ada".into());
+    *fake.channel_pages.lock().unwrap() = vec![vec![post]];
+
+    let opened = engine.open_post(CHANNEL, "m0030").await.unwrap().unwrap();
+    assert_eq!(opened.record.sender_name, None);
+    let names = [("user-ada".to_owned(), "Ada Example".to_owned())];
+    *fake.user_names.lock().unwrap() = names.into();
+    engine
+        .reply_to_with_mentions(CHANNEL, "m0030", "answer", &[])
+        .await
+        .unwrap();
+    let (_, html, ..) = fake.chatsvc_posts.lock().unwrap().last().cloned().unwrap();
+    assert!(
+        html.contains("<blockquote") && html.contains(">Ada Example<"),
+        "{html}"
+    );
+    let opened = engine.open_post(CHANNEL, "m0030").await.unwrap().unwrap();
+    assert_eq!(opened.record.sender_name.as_deref(), Some("Ada Example"));
 }
 #[tokio::test]
 async fn refreshing_a_thread_stores_every_reply_of_that_root() {
@@ -689,7 +835,7 @@ async fn edit_channel_sends_the_trimmed_name_and_keeps_an_unloaded_description()
         .unwrap();
 
     engine
-        .edit_channel("19:secret@thread.tacv2", " Renamed ", None)
+        .edit_channel("19:secret@thread.tacv2", Some(" Renamed "), None)
         .await
         .unwrap();
     let calls = source.calls.lock().unwrap().clone();
@@ -703,11 +849,79 @@ async fn edit_channel_sends_the_trimmed_name_and_keeps_an_unloaded_description()
         .unwrap()
         .unwrap();
     assert_eq!(renamed.name, "Renamed");
+    // A second editor opened before the rename finished and only edited the description.
+    engine
+        .edit_channel("19:secret@thread.tacv2", None, Some("After"))
+        .await
+        .unwrap();
+    assert_eq!(
+        engine
+            .store()
+            .channel("19:secret@thread.tacv2")
+            .unwrap()
+            .unwrap()
+            .name,
+        "Renamed"
+    );
     assert!(
         engine
-            .edit_channel("19:secret@thread.tacv2", "  ", None)
+            .edit_channel("19:secret@thread.tacv2", Some("  "), None)
             .await
             .is_err()
+    );
+}
+#[tokio::test]
+async fn an_owner_renames_and_deletes_a_team_while_graph_still_has_the_old_state() {
+    let fake = Arc::new(Fake::default());
+    *fake.teams.lock().unwrap() =
+        vec![serde_json::from_value(json!({"id": "team-1", "displayName": "Squad"})).unwrap()];
+    let source = FakeFolders::new();
+    let engine = engine_with(&fake, SyncConfig::default()).with_folder_source(source.clone());
+    engine.refresh_sidebar_full().await.unwrap();
+    let names = || -> Vec<String> {
+        let teams = engine.store().sidebar().unwrap().teams;
+        teams.into_iter().map(|team| team.team.name).collect()
+    };
+    let rename = chatsvc::TeamChange::Edit {
+        privacy: Some(chatsvc::TeamPrivacy::Public),
+        name: Some("Crew".into()),
+        description: None,
+        check_name: false,
+    };
+    engine.change_team("team-1", rename).await.unwrap();
+    assert_eq!(names(), ["Crew"]);
+    let privacy = engine.team_privacy("team-1").await.unwrap();
+    assert_eq!(privacy, Some(chatsvc::TeamPrivacy::Public));
+
+    let delete = chatsvc::TeamChange::Delete;
+    engine.change_team("team-1", delete).await.unwrap();
+    assert_eq!(
+        source.calls.lock().unwrap().last().unwrap(),
+        &format!("change {CHANNEL} team-1 Delete")
+    );
+    engine.refresh_sidebar_full().await.unwrap();
+    assert!(names().is_empty());
+}
+#[tokio::test]
+async fn a_new_team_picture_is_sent_and_shown_without_a_download() {
+    let fake = Arc::new(Fake::default());
+    *fake.teams.lock().unwrap() =
+        vec![serde_json::from_value(json!({"id": "team-1", "displayName": "Squad"})).unwrap()];
+    let source = FakeFolders::new();
+    let engine = engine_with(&fake, SyncConfig::default()).with_folder_source(source.clone());
+    engine.refresh_sidebar_full().await.unwrap();
+    let mut chosen = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(200, 200)
+        .write_to(&mut chosen, image::ImageFormat::Png)
+        .unwrap();
+    let picture = teams_core::prepare_group_picture(&chosen.into_inner()).unwrap();
+    let sent = format!("picture {CHANNEL} team-1 {}", picture.jpeg.len());
+    engine.set_team_picture("team-1", picture).await.unwrap();
+    assert_eq!(source.calls.lock().unwrap().last(), Some(&sent));
+    assert!(
+        engine
+            .avatar(&teams_core::team_avatar_key("team-1"))
+            .is_some()
     );
 }
 #[tokio::test]
@@ -958,6 +1172,8 @@ fn make_threaded(engine: &SyncEngine<Handle>) {
         notifications: store::ChannelNotifications::default(),
         substrate_group_id: None,
         threaded,
+        external_members: false,
+        access: Default::default(),
     };
     engine
         .store()
@@ -1247,4 +1463,250 @@ async fn a_feed_that_fails_after_a_good_read_is_read_again_by_a_sync_without_a_r
         3,
         "once it worked, a sync without a reply leaves it"
     );
+}
+
+fn rc_calls(fake: &Fake) -> Vec<String> {
+    fake.calls()
+        .into_iter()
+        .filter(|call| call.starts_with("rc_list"))
+        .collect()
+}
+
+fn rc_list_of(
+    entries: &[(&str, Option<chatsvc::PostFollowState>, Option<i64>)],
+    max_lu: i64,
+    has_more: bool,
+) -> chatsvc::RcList {
+    chatsvc::RcList {
+        threads: entries
+            .iter()
+            .map(|(root, follow, unread_after)| chatsvc::ThreadState {
+                root_id: (*root).to_owned(),
+                follow: follow.map_or(chatsvc::FeedFollow::Unknown, chatsvc::FeedFollow::State),
+                seen_reply_id: Some(70),
+                unread_after: *unread_after,
+            })
+            .collect(),
+        max_lu: Some(max_lu),
+        has_more,
+    }
+}
+
+const MIN_AGE_NEVER: std::time::Duration = std::time::Duration::from_secs(3600);
+
+#[tokio::test]
+async fn the_list_of_a_channel_is_stored_from_zero_and_then_from_its_newest_change() {
+    use chatsvc::PostFollowState::{ExplicitFollow, ExplicitUnfollow, ImplicitFollow};
+    let fake = Arc::new(Fake::default());
+    let engine = channel_engine(&fake).await;
+    // A Posts channel: not threaded, the feed read does not apply to it.
+    fake.rc_lists.lock().unwrap().insert(
+        CHANNEL.to_owned(),
+        rc_list_of(
+            &[
+                ("1100", Some(ImplicitFollow), None),
+                ("1200", None, Some(60)),
+            ],
+            5000,
+            false,
+        ),
+    );
+    engine
+        .read_thread_states(CHANNEL, std::time::Duration::ZERO)
+        .await;
+    assert_eq!(rc_calls(&fake), vec![format!("rc_list {CHANNEL} 0")]);
+    let stored = engine.store().thread_states(CHANNEL).unwrap();
+    assert_eq!(
+        stored
+            .iter()
+            .map(|row| (row.root_id.as_str(), row.follow, row.unread_after))
+            .collect::<Vec<_>>(),
+        vec![("1100", Some(2), None), ("1200", None, Some(60))]
+    );
+    assert_eq!(engine.store().thread_state_since(CHANNEL).unwrap(), 5000);
+
+    // Another device unfollowed one and followed the other: only those come back.
+    fake.rc_lists.lock().unwrap().insert(
+        CHANNEL.to_owned(),
+        rc_list_of(
+            &[
+                ("1100", Some(ExplicitUnfollow), None),
+                ("1200", Some(ExplicitFollow), Some(60)),
+            ],
+            7000,
+            false,
+        ),
+    );
+    engine
+        .read_thread_states(CHANNEL, std::time::Duration::ZERO)
+        .await;
+    assert_eq!(
+        rc_calls(&fake).last().unwrap(),
+        &format!("rc_list {CHANNEL} 5000")
+    );
+    let follows: Vec<_> = engine
+        .store()
+        .thread_states(CHANNEL)
+        .unwrap()
+        .into_iter()
+        .map(|row| row.follow)
+        .collect();
+    assert_eq!(
+        follows,
+        vec![Some(3), Some(1)],
+        "changed elsewhere, changed here"
+    );
+    assert_eq!(engine.store().thread_state_since(CHANNEL).unwrap(), 7000);
+}
+
+#[tokio::test]
+async fn an_entry_that_says_nothing_about_following_keeps_what_is_stored() {
+    use chatsvc::PostFollowState::ExplicitFollow;
+    let fake = Arc::new(Fake::default());
+    let engine = channel_engine(&fake).await;
+    fake.rc_lists.lock().unwrap().insert(
+        CHANNEL.to_owned(),
+        rc_list_of(&[("1100", Some(ExplicitFollow), None)], 10, false),
+    );
+    engine
+        .read_thread_states(CHANNEL, std::time::Duration::ZERO)
+        .await;
+    fake.rc_lists.lock().unwrap().insert(
+        CHANNEL.to_owned(),
+        rc_list_of(&[("1100", None, Some(65))], 20, false),
+    );
+    engine
+        .read_thread_states(CHANNEL, std::time::Duration::ZERO)
+        .await;
+    let row = engine
+        .store()
+        .thread_state(CHANNEL, "1100")
+        .unwrap()
+        .unwrap();
+    assert_eq!((row.follow, row.unread_after), (Some(1), Some(65)));
+}
+
+#[tokio::test]
+async fn a_list_with_more_than_one_page_stores_what_it_has_and_keeps_the_cursor() {
+    let fake = Arc::new(Fake::default());
+    let engine = channel_engine(&fake).await;
+    fake.rc_lists.lock().unwrap().insert(
+        CHANNEL.to_owned(),
+        rc_list_of(&[("1100", None, Some(60))], 9000, true),
+    );
+    engine
+        .read_thread_states(CHANNEL, std::time::Duration::ZERO)
+        .await;
+    assert_eq!(engine.store().thread_states(CHANNEL).unwrap().len(), 1);
+    assert_eq!(
+        engine.store().thread_state_since(CHANNEL).unwrap(),
+        0,
+        "the older part after the page was not read: the next read starts again"
+    );
+}
+
+#[tokio::test]
+async fn a_list_that_failed_changes_nothing_and_is_asked_again_when_old_enough() {
+    let fake = Arc::new(Fake::default());
+    let engine = channel_engine(&fake).await;
+    engine.read_thread_states(CHANNEL, MIN_AGE_NEVER).await;
+    assert!(engine.store().thread_states(CHANNEL).unwrap().is_empty());
+    assert_eq!(engine.store().thread_state_since(CHANNEL).unwrap(), 0);
+    fake.rc_lists.lock().unwrap().insert(
+        CHANNEL.to_owned(),
+        rc_list_of(&[("1100", None, None)], 10, false),
+    );
+    // The failed try counts for the throttle, so a channel that always fails is not asked at
+    // every sync.
+    engine.read_thread_states(CHANNEL, MIN_AGE_NEVER).await;
+    assert!(engine.store().thread_states(CHANNEL).unwrap().is_empty());
+    engine
+        .read_thread_states(CHANNEL, std::time::Duration::ZERO)
+        .await;
+    assert_eq!(engine.store().thread_states(CHANNEL).unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_channel_read_a_moment_ago_is_not_read_again_until_it_is_old_enough() {
+    let fake = Arc::new(Fake::default());
+    let engine = channel_engine(&fake).await;
+    fake.rc_lists.lock().unwrap().insert(
+        CHANNEL.to_owned(),
+        rc_list_of(&[("1100", None, None)], 10, false),
+    );
+    engine
+        .read_thread_states(CHANNEL, std::time::Duration::ZERO)
+        .await;
+    engine.read_thread_states(CHANNEL, MIN_AGE_NEVER).await;
+    assert_eq!(rc_calls(&fake).len(), 1, "read a moment ago");
+    engine
+        .read_thread_states(CHANNEL, std::time::Duration::ZERO)
+        .await;
+    assert_eq!(rc_calls(&fake).len(), 2, "old enough for a minimum of zero");
+}
+
+#[tokio::test]
+async fn a_channel_is_not_read_again_while_its_list_is_on_its_way() {
+    let fake = Arc::new(Fake::default());
+    let engine = channel_engine(&fake).await;
+    fake.rc_lists.lock().unwrap().insert(
+        CHANNEL.to_owned(),
+        rc_list_of(&[("1100", None, None)], 10, false),
+    );
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *fake.rc_list_gate.lock().unwrap() = Some(gate.clone());
+    let zero = std::time::Duration::ZERO;
+    let first = engine.read_thread_states(CHANNEL, zero);
+    tokio::pin!(first);
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(std::future::Future::poll(first.as_mut(), &mut context).is_pending());
+    assert_eq!(rc_calls(&fake).len(), 1, "the first read is on its way");
+
+    // Even with no minimum age, a second read of the channel does not start.
+    engine.read_thread_states(CHANNEL, zero).await;
+    assert_eq!(rc_calls(&fake).len(), 1, "no second read in flight");
+
+    gate.notify_one();
+    first.await;
+    assert_eq!(engine.store().thread_states(CHANNEL).unwrap().len(), 1);
+    engine.read_thread_states(CHANNEL, zero).await;
+    assert_eq!(rc_calls(&fake).len(), 2, "free again once the read ended");
+}
+
+#[tokio::test]
+async fn a_sync_of_any_channel_reads_its_list_once_and_announces_what_changed() {
+    use chatsvc::PostFollowState::ImplicitFollow;
+    let fake = Arc::new(Fake::default());
+    let engine = channel_engine(&fake).await;
+    without_bootstrap_reply(&fake);
+    *fake.delta_items.lock().unwrap() = vec![thread(40, 40, 0)];
+    fake.rc_lists.lock().unwrap().insert(
+        CHANNEL.to_owned(),
+        rc_list_of(&[("1100", Some(ImplicitFollow), None)], 10, false),
+    );
+    let mut events = engine.subscribe();
+    engine.fetch_newer(CHANNEL).await.unwrap();
+    engine.fetch_newer(CHANNEL).await.unwrap();
+    assert_eq!(
+        rc_calls(&fake).len(),
+        1,
+        "the second sync a moment later does not ask again"
+    );
+    assert_eq!(
+        engine
+            .store()
+            .thread_state(CHANNEL, "1100")
+            .unwrap()
+            .unwrap()
+            .follow,
+        Some(2)
+    );
+    let mut announced = false;
+    while let Ok(event) = events.try_recv() {
+        announced |= event
+            == CoreEvent::MessagesChanged {
+                conversation_id: CHANNEL.to_owned(),
+            };
+    }
+    assert!(announced, "the view hears of the new state");
 }

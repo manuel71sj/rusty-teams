@@ -70,6 +70,23 @@ pub struct ForwardItem {
     pub text: String,
 }
 
+/// The recording of a meeting, sent as a link.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SharedRecap {
+    pub url: String,
+    pub title: String,
+    pub date_line: String,
+    /// Only the owner of the recording can let more people see it.
+    pub can_grant: bool,
+}
+
+/// What the dialog with the "To" field sends.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ForwardRequest {
+    Messages(ForwardSource),
+    Recap(SharedRecap),
+}
+
 impl ForwardSource {
     pub fn message_ids(&self) -> Vec<String> {
         self.messages
@@ -95,6 +112,9 @@ fn saved_entry(record: &MessageRecord, is_channel: bool) -> SavedMessage {
         topic: None,
     }
 }
+
+/// Teams web: `maxNumberOfMultiplePinnedMessages`, for the messages of a chat.
+const MAX_PINNED_MESSAGES: usize = 10;
 
 impl AppState {
     pub fn message_record(&self, conversation_id: &str, message_id: &str) -> Option<MessageRecord> {
@@ -262,6 +282,18 @@ impl AppState {
             return;
         };
         let channel = self.channel_name(chat_id).is_some();
+        if pinned
+            && !channel
+            && !self.is_pinned(chat_id, message_id)
+            && self.pinned_messages(chat_id).len() >= MAX_PINNED_MESSAGES
+        {
+            let text = app_base::ui_locale::tr_with(
+                "state.channel.max_pinned_messages",
+                &[("count", &MAX_PINNED_MESSAGES.to_string())],
+            );
+            self.raise_notice(text, None, cx);
+            return;
+        }
         let previous = self.pinned_messages(chat_id).to_vec();
         let parent_id = previous
             .iter()
@@ -399,9 +431,11 @@ impl AppState {
             self.raise_notice(app_base::ui_locale::tr("state.read_only.forward"), None, cx);
             return;
         }
+        let me = self.directory.me.as_ref().map(|me| me.user_id.as_str());
         let mut records: Vec<MessageRecord> = message_ids
             .iter()
             .filter_map(|message_id| self.message_record(conversation_id, message_id))
+            .filter(|record| !teams_core::hides_content(record, me))
             .collect();
         if records.is_empty() {
             return;
@@ -413,7 +447,7 @@ impl AppState {
             return;
         }
         let now = Local::now();
-        self.forward_request = Some(ForwardSource {
+        self.forward_request = Some(ForwardRequest::Messages(ForwardSource {
             conversation_id: records[0].conversation_id.clone(),
             messages: records
                 .iter()
@@ -427,7 +461,13 @@ impl AppState {
                     text: message_text(record),
                 })
                 .collect(),
-        });
+        }));
+        cx.emit(AppEvent::Forward);
+        cx.notify();
+    }
+
+    pub fn request_recap_share(&mut self, recap: SharedRecap, cx: &mut Context<Self>) {
+        self.forward_request = Some(ForwardRequest::Recap(recap));
         cx.emit(AppEvent::Forward);
         cx.notify();
     }
@@ -467,13 +507,13 @@ impl AppState {
         take_for_window(&mut self.media_viewer_request, window)
     }
 
-    pub fn take_forward_request(&mut self) -> Option<ForwardSource> {
+    pub fn take_forward_request(&mut self) -> Option<ForwardRequest> {
         self.forward_request.take()
     }
 
     pub fn forward_locally(
         &mut self,
-        source: &ForwardSource,
+        request: &ForwardRequest,
         target: &Selection,
         comment: &str,
         cx: &mut Context<Self>,
@@ -484,8 +524,15 @@ impl AppState {
         let Some(chat) = self.sidebar.chats.iter().find(|chat| &chat.id == chat_id) else {
             return;
         };
-        let (chat, record) =
-            crate::demo::forwarded_message(chat, source, comment, chrono::Utc::now());
+        let now = chrono::Utc::now();
+        let (chat, record) = match request {
+            ForwardRequest::Messages(source) => {
+                crate::demo::forwarded_message(chat, source, comment, now)
+            }
+            ForwardRequest::Recap(recap) => {
+                crate::demo::shared_recap_message(chat, recap, comment, now)
+            }
+        };
         let _ = self.store.upsert_chats(&[chat]);
         let _ = self.store.upsert_messages(&[record]);
         self.reload_sidebar(cx);
@@ -524,10 +571,11 @@ fn take_for_window<T>(slot: &mut Option<(WindowId, T)>, window: WindowId) -> Opt
 #[cfg(test)]
 mod tests {
     use chrono::{TimeZone, Utc};
-    use gpui_kit::WindowId;
+    use gpui_kit::{AppContext as _, WindowId};
     use teams_core::SavedMessage;
 
-    use super::{SavedSet, take_for_window};
+    use super::{MAX_PINNED_MESSAGES, SavedSet, take_for_window};
+    use crate::app_state::{AppState, Mode};
 
     #[test]
     fn viewer_request_goes_only_to_the_window_that_asked() {
@@ -590,5 +638,39 @@ mod tests {
             Some("m2".into())
         );
         assert_eq!(set.remove("chat", "m2"), None);
+    }
+
+    #[gpui_kit::test]
+    fn an_eleventh_pin_in_a_chat_only_says_so(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let store = std::sync::Arc::new(store::Store::open_in_memory().unwrap());
+        crate::demo::seed(&store);
+        let mode = Mode {
+            demo: true,
+            ..Default::default()
+        };
+        let app = cx.update(|cx| cx.new(|_| AppState::new(store, mode)));
+        app.update(cx, |state, cx| {
+            let [chat, channel] = ["demo-chat-jonas", "demo-channel-1-1"];
+            assert!(state.channel_name(channel).is_some());
+            for conversation in [chat, channel] {
+                state.pins.insert(conversation.to_owned(), Vec::new());
+                for number in 0..MAX_PINNED_MESSAGES {
+                    state.set_pinned(conversation, &format!("m{number}"), true, cx);
+                }
+            }
+            state.notice = None;
+            state.set_pinned(chat, "one-more", true, cx);
+            assert_eq!(state.pinned_messages(chat).len(), MAX_PINNED_MESSAGES);
+            let notice = state.notice.take().expect("a notice");
+            assert!(notice.text.starts_with("Max of 10 pinned messages"));
+            state.set_pinned(chat, "m0", true, cx);
+            assert!(state.is_pinned(chat, "m0"));
+            state.set_pinned(chat, "m0", false, cx);
+            state.set_pinned(chat, "one-more", true, cx);
+            assert!(state.is_pinned(chat, "one-more"));
+            state.set_pinned(channel, "one-more", true, cx);
+            assert!(state.is_pinned(channel, "one-more"));
+        });
     }
 }

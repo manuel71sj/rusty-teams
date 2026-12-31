@@ -1,4 +1,5 @@
-mod call_banner;
+pub mod call_banner;
+pub mod call_breakout;
 pub mod call_control_fold;
 pub mod call_end_view;
 pub mod call_extras;
@@ -22,16 +23,21 @@ pub mod call_view;
 pub mod call_view_menu;
 pub mod call_window;
 pub mod calls_page;
+mod confirm_meeting_action;
 pub mod hand_badge;
+pub mod interpretation;
+mod prejoin_nearby;
 pub mod prejoin_view;
 pub mod share_bar;
 pub mod share_panel;
+pub mod spoken_language;
+mod together_scenes;
 pub mod transfer_picker;
 
 pub(crate) use app_conversation::views::conversation;
-pub(crate) use app_people::views::{new_chat, switcher};
+pub(crate) use app_people::views::{new_chat, profile_card, switcher};
 pub(crate) use app_ui_kit::{scroll_edge, settings_rows, widgets};
 pub(crate) use app_viewers::views::image_viewer_host;
 pub(crate) use app_widgets::views::{
-    actions, avatar, camera_menu, meeting_options, shortcuts, title_bar,
+    actions, avatar, camera_menu, label_reason_dialog, meeting_options, shortcuts, title_bar,
 };

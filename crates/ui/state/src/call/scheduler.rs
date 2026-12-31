@@ -1,4 +1,4 @@
-//! The Scheduler of a new meeting: who is busy when on one day, and the times that suit everybody.
+//! The Scheduler of a new meeting: who is busy when, and the times that suit everybody.
 
 use chatsvc::BusyTime;
 use chrono::{DateTime, Duration, Utc};
@@ -27,7 +27,7 @@ pub struct LaneOwner {
     pub invitee: Invitee,
 }
 
-/// One person or room and the entries of their day.
+/// One person or room and the entries of the days that were asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Lane {
     pub owner: LaneOwner,
@@ -99,7 +99,7 @@ pub fn suggestions(
 }
 
 impl AppState {
-    /// The day of these people and rooms. A calendar that cannot be read has no entries.
+    /// What these people and rooms have between `start` and `end`. A calendar that cannot be read has no entries.
     pub fn day_lanes(
         &self,
         owners: Vec<LaneOwner>,
@@ -114,6 +114,7 @@ impl AppState {
         let Some(launcher) = self.call_launcher.clone() else {
             return receiver;
         };
+        let log = self.diagnostics.clone();
         runtime::spawn(async move {
             let addresses =
                 join_all(owners.iter().map(|owner| launcher.mail_of(&owner.invitee))).await;
@@ -128,9 +129,7 @@ impl AppState {
                 .into_iter()
                 .filter_map(|answer| {
                     answer
-                        .inspect_err(|_| {
-                            crate::diagnostics::record("scheduler: availability request failed")
-                        })
+                        .inspect_err(|_| log.record("scheduler: availability request failed"))
                         .ok()
                 })
                 .flatten()

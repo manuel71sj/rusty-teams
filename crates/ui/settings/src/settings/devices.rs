@@ -1,16 +1,21 @@
+use std::cell::Cell;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use app_ui_kit::spoken::{SpokenControl as _, read_text};
 use calling::camera::{CAMERA_SETTLE, CAMERA_WATCH_PERIOD, CameraHotplug, list_cameras};
 use calling::devices::{DeviceLists, list_devices, shared_factory};
+use calling::green_screen::ScreenColor;
 use calling::{CameraEffects, DeviceChoice, DeviceEntry, MicSettings, camera_entries};
-use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{ElementExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::app_state::AppState;
-use crate::call::CameraPreview;
 use crate::call::device_name::device_name;
 use crate::call::second_ringer::{SecondRinger, ringer_from_entry};
+use crate::call::{BackgroundPick, CameraPreview};
 use crate::i18n::{tr, tr_with};
 use crate::theme;
 use crate::views::camera_menu::{CameraMenu, background_items, demo_devices};
@@ -33,6 +38,9 @@ const SOFT_FOCUS_LEVELS: [(&str, &str, u8); 3] = [
     ("soft-focus-high", "settings.devices.soft_focus_high", 75),
 ];
 const DISABLED_OPACITY: f32 = 0.4;
+const SWATCH: f32 = 28.;
+pub const PREVIEW_TAG: &str = "settings/devices/preview";
+pub const SWATCH_TAG: &str = "settings/devices/screen-color";
 
 struct Effect {
     id: &'static str,
@@ -86,6 +94,11 @@ pub struct DevicesView {
     audio_devices: DeviceLists,
     camera: DeviceChoice,
     preview_blocked: bool,
+    /// The next click into the preview picks the colour of the green screen.
+    picking: bool,
+    /// The colour under the pointer meanwhile.
+    hovered: Option<ScreenColor>,
+    preview_area: Rc<Cell<Bounds<Pixels>>>,
     /// Counts device listings so only the newest one is applied.
     devices_load: u64,
     _app_subscription: Subscription,
@@ -138,6 +151,9 @@ impl DevicesView {
             },
             camera,
             preview_blocked,
+            picking: false,
+            hovered: None,
+            preview_area: Rc::default(),
             devices_load: 0,
             _app_subscription: app_subscription,
             _release: release,
@@ -224,7 +240,9 @@ impl DevicesView {
     }
 
     fn start_preview(&mut self, cx: &Context<Self>) {
-        if !self.preview_blocked {
+        // Tests never open the real camera of the machine.
+        let testing = cfg!(any(test, feature = "test-support"));
+        if !self.preview_blocked && !testing {
             let quality = self.app.read(cx).call_video_quality;
             self.preview.start(&self.camera, quality);
         }
@@ -236,6 +254,9 @@ impl DevicesView {
             return;
         }
         self.preview_blocked = blocked;
+        if blocked && self.picking {
+            self.set_picking(false, cx);
+        }
         if blocked {
             self.preview.stop(cx);
         } else {
@@ -255,10 +276,16 @@ impl DevicesView {
     /// The menu sets the app's background, as in a call; the preview follows it.
     fn sync_background(&mut self, cx: &mut Context<Self>) {
         let state = self.app.read(cx);
-        if self
-            .preview
-            .sync_background(&state.call_backgrounds, &state.call_background)
-        {
+        let (library, chosen) = (&state.call_backgrounds, &state.call_background);
+        let effects = state.call_effects;
+        let keyed = effects.green_screen && effects.screen_color.is_some();
+        // As in Teams the green screen shows with some picture when none is chosen.
+        let pick = match (self.picking, keyed && !chosen.is_picture()) {
+            (true, _) => BackgroundPick::None,
+            (false, true) => library.ready_picture().unwrap_or_else(|| chosen.clone()),
+            (false, false) => chosen.clone(),
+        };
+        if self.preview.sync_background(library, &pick) {
             cx.notify();
         }
     }
@@ -276,9 +303,106 @@ impl DevicesView {
         cx.notify();
     }
 
+    fn set_picking(&mut self, picking: bool, cx: &mut Context<Self>) {
+        self.picking = picking && !self.preview_blocked;
+        self.hovered = None;
+        self.preview.set_picking(self.picking);
+        self.sync_background(cx);
+        cx.notify();
+    }
+
+    fn set_green_screen(&mut self, on: bool, cx: &mut Context<Self>) {
+        let effects = CameraEffects {
+            green_screen: on,
+            ..self.app.read(cx).call_effects
+        };
+        self.set_effects(effects, cx);
+        self.set_picking(on && effects.screen_color.is_none(), cx);
+    }
+
+    fn color_under(&self, position: Point<Pixels>) -> Option<ScreenColor> {
+        let area = self.preview_area.get();
+        let inside = position - area.origin;
+        self.preview.color_at(
+            (inside.x / area.size.width, inside.y / area.size.height),
+            area.size.width / area.size.height,
+        )
+    }
+
+    fn pick_color(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(color) = self.color_under(position) else {
+            return;
+        };
+        let effects = CameraEffects {
+            screen_color: Some(color),
+            ..self.app.read(cx).call_effects
+        };
+        self.set_effects(effects, cx);
+        self.set_picking(false, cx);
+    }
+
+    fn green_screen_rows(&self, effects: CameraEffects, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let on = effects.green_screen;
+        let toggle = toggle_row(
+            "effect-green-screen",
+            tr("settings.devices.green_screen"),
+            tr("settings.devices.green_screen_detail"),
+            theme::text_muted(),
+            on,
+        )
+        .on_press(cx.listener(move |view, _, _, cx| view.set_green_screen(!on, cx)));
+        let color = (self.hovered.or(effects.screen_color))
+            .map(|color| rgb(u32::from_be_bytes([0, color.0[0], color.0[1], color.0[2]])));
+        let picking = self.picking;
+        let swatch = div()
+            .id("screen-color")
+            .debug_selector(|| SWATCH_TAG.into())
+            .size(px(SWATCH))
+            .rounded(px(6.))
+            .bg(color.map_or(theme::surface_raised(), Into::into))
+            .button_named(tr("settings.devices.pick_screen_color"))
+            .aria_toggled(picking.into())
+            .tooltip(|window, cx| {
+                Tooltip::new(tr("settings.devices.pick_screen_color")).build(window, cx)
+            })
+            .map(|swatch| match self.preview_blocked {
+                true => swatch.opacity(DISABLED_OPACITY).on_press_nothing(),
+                false => swatch
+                    .cursor_pointer()
+                    .on_press(cx.listener(move |view, _, _, cx| view.set_picking(!picking, cx))),
+            });
+        let color_row = on.then(|| {
+            control_row(tr("settings.devices.screen_color"), "", swatch).into_any_element()
+        });
+        [toggle.into_any_element()]
+            .into_iter()
+            .chain(color_row)
+            .collect()
+    }
+
+    /// Said when it changes, except the frames per second, which change all the time.
+    fn read_preview_status(&self) -> Stateful<Div> {
+        let status = read_text("camera-preview-status", self.preview_status());
+        match self.preview_fps() {
+            Some(_) => status,
+            None => status.aria_live_polite(),
+        }
+    }
+
+    fn preview_fps(&self) -> Option<f32> {
+        let is_shown = !self.preview_blocked
+            && !self.picking
+            && self.preview.failure().is_none()
+            && !self.preview.background_failed();
+        self.preview.fps().filter(|_| is_shown)
+    }
+
     fn preview_status(&self) -> String {
         if self.preview_blocked {
             return tr("settings.devices.camera_in_use");
+        }
+        if self.picking && self.preview.failure().is_none() {
+            return tr("settings.devices.pick_screen_color");
         }
         match self.preview.failure() {
             Some(reason) => tr_with(
@@ -361,6 +485,7 @@ impl DevicesView {
             ringer_row.into_any_element(),
             self.auto_gain_row(mic, cx).into_any_element(),
             self.noise_suppression_row(mic, cx).into_any_element(),
+            self.incoming_noise_row(cx).into_any_element(),
             toggle_row(
                 "music-mode-row",
                 tr("calls.chrome.music_mode"),
@@ -368,7 +493,7 @@ impl DevicesView {
                 theme::text_muted(),
                 mic.music_mode,
             )
-            .on_click(move |_, _, cx| {
+            .on_press(move |_, _, cx| {
                 music_view.update(cx, |view, cx| {
                     view.set_mic(
                         MicSettings {
@@ -383,7 +508,7 @@ impl DevicesView {
             control_row(
                 tr("status_menu.test_call"),
                 tr("settings.devices.test_call_detail"),
-                text_button("settings-test-call", tr("status_menu.test_call")).on_click(
+                text_button("settings-test-call", tr("status_menu.test_call")).on_press(
                     move |_, _, cx| call_app.update(cx, |state, cx| state.start_test_call(cx)),
                 ),
             )
@@ -409,10 +534,23 @@ impl DevicesView {
             theme::text_muted(),
             on,
         )
-        .on_click(move |_, _, cx| app.update(cx, |state, cx| state.set_headset_buttons(!on, cx)))
+        .on_press(move |_, _, cx| app.update(cx, |state, cx| state.set_headset_buttons(!on, cx)))
     }
 
-    fn second_ringer_row(&self, outputs: &[DeviceEntry], cx: &App) -> Div {
+    fn incoming_noise_row(&self, cx: &App) -> Stateful<Div> {
+        let app = self.app.clone();
+        let on = app.read(cx).incoming_noise;
+        toggle_row(
+            "settings-incoming-noise",
+            tr("settings.devices.incoming_noise"),
+            tr("settings.devices.incoming_noise_detail"),
+            theme::text_muted(),
+            on,
+        )
+        .on_press(move |_, _, cx| app.update(cx, |state, cx| state.set_incoming_noise(!on, cx)))
+    }
+
+    fn second_ringer_row(&self, outputs: &[DeviceEntry], cx: &App) -> Stateful<Div> {
         let chosen = self.app.read(cx).second_ringer.clone();
         let options = ringer_options(outputs, chosen);
         let current = options
@@ -493,7 +631,7 @@ impl DevicesView {
         }
         let view = cx.entity();
         toggle_row(id, title, detail, theme::text_muted(), on)
-            .on_click(move |_, _, cx| view.update(cx, |view, cx| view.set_mic(flip(mic), cx)))
+            .on_press(move |_, _, cx| view.update(cx, |view, cx| view.set_mic(flip(mic), cx)))
     }
 
     fn camera_block(&self, cx: &mut Context<Self>) -> Div {
@@ -515,7 +653,8 @@ impl DevicesView {
             .collect();
         let state = self.app.read(cx);
         // The app's choice, not the one the preview shows: a picture still downloading is chosen.
-        let background_menu = CameraMenu::of(state);
+        let mut background_menu = CameraMenu::of(state);
+        background_menu.links_green_screen = false;
         let background_label = background_menu.label();
         let background_app = self.app.clone();
         let image = self.preview.image(Instant::now());
@@ -527,6 +666,31 @@ impl DevicesView {
                     .flex_wrap()
                     .child(
                         div()
+                            .id("camera-preview")
+                            .debug_selector(|| PREVIEW_TAG.into())
+                            .on_prepaint({
+                                let area = self.preview_area.clone();
+                                move |bounds, _, _| area.set(bounds)
+                            })
+                            .when(self.picking, |preview| {
+                                preview
+                                    .cursor(CursorStyle::Crosshair)
+                                    .on_mouse_move(cx.listener(
+                                        |view, event: &MouseMoveEvent, _, cx| {
+                                            view.hovered = view.color_under(event.position);
+                                            cx.notify();
+                                        },
+                                    ))
+                                    .on_hover(cx.listener(|view, inside: &bool, _, cx| {
+                                        if !inside {
+                                            view.hovered = None;
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .on_click(cx.listener(|view, event: &ClickEvent, _, cx| {
+                                        view.pick_color(event.position(), cx)
+                                    }))
+                            })
                             .w(px(PREVIEW_WIDTH))
                             .h(px(PREVIEW_HEIGHT))
                             .flex_none()
@@ -546,17 +710,21 @@ impl DevicesView {
                     .child(
                         v_flex()
                             .gap(px(12.))
-                            .child(device_label(tr("calls.prejoin.camera")))
-                            .child(select("camera-select", camera_label, false, camera_choices))
-                            .child(device_label(tr("calls.prejoin.background")))
-                            .child(menu_select(
-                                "background-select",
-                                background_label,
-                                SELECT_WIDTH,
-                                false,
-                                move |menu| {
-                                    background_items(menu, &background_app, &background_menu)
-                                },
+                            .child(labelled(
+                                tr("calls.prejoin.camera"),
+                                select("camera-select", camera_label, false, camera_choices),
+                            ))
+                            .child(labelled(
+                                tr("calls.prejoin.background"),
+                                menu_select(
+                                    "background-select",
+                                    background_label,
+                                    SELECT_WIDTH,
+                                    false,
+                                    move |menu| {
+                                        background_items(menu, &background_app, &background_menu)
+                                    },
+                                ),
                             )),
                     ),
             )
@@ -565,7 +733,7 @@ impl DevicesView {
                     .px(px(crate::views::settings_rows::ROW_INSET))
                     .text_size(theme::text_small())
                     .text_color(theme::text_muted())
-                    .child(self.preview_status()),
+                    .child(self.read_preview_status()),
             )
     }
 
@@ -583,7 +751,7 @@ impl DevicesView {
                     theme::text_muted(),
                     (effect.read)(&effects),
                 )
-                .on_click(move |_, _, cx| {
+                .on_press(move |_, _, cx| {
                     view.update(cx, |view, cx| {
                         let mut changed = view.app.read(cx).call_effects;
                         flip(&mut changed);
@@ -596,17 +764,19 @@ impl DevicesView {
         if effects.soft_focus {
             rows.push(self.strength_row(effects, cx).into_any_element());
         }
+        rows.extend(self.green_screen_rows(effects, cx));
         rows
     }
 
-    fn strength_row(&self, effects: CameraEffects, cx: &mut Context<Self>) -> Div {
+    fn strength_row(&self, effects: CameraEffects, cx: &mut Context<Self>) -> Stateful<Div> {
         let levels = SOFT_FOCUS_LEVELS.map(|(id, label_key, level)| {
             let view = cx.entity();
             text_button(id, tr(label_key))
+                .aria_toggled((effects.soft_focus_strength == level).into())
                 .when(effects.soft_focus_strength == level, |button| {
                     button.bg(theme::accent()).text_color(theme::on_accent())
                 })
-                .on_click(move |_, _, cx| {
+                .on_press(move |_, _, cx| {
                     view.update(cx, |view, cx| {
                         let changed = CameraEffects {
                             soft_focus_strength: level,
@@ -666,11 +836,17 @@ fn ringer_options(outputs: &[DeviceEntry], chosen: Option<SecondRinger>) -> Vec<
     options
 }
 
-fn device_label(text: String) -> Div {
-    div()
+fn labelled(name: String, control: impl IntoElement) -> Stateful<Div> {
+    let label = div()
         .text_size(theme::text_small())
         .text_color(theme::text_muted())
-        .child(text)
+        .child(name.clone());
+    v_flex()
+        .id(SharedString::from(name.clone()))
+        .group_named(name)
+        .gap(px(12.))
+        .child(label)
+        .child(control)
 }
 
 impl Render for DevicesView {
@@ -693,7 +869,7 @@ impl Render for DevicesView {
                     theme::text_muted(),
                     report_on,
                 )
-                .on_click(move |_, _, cx| {
+                .on_press(move |_, _, cx| {
                     report_app.update(cx, |state, cx| {
                         state.set_call_report_enabled(!report_on, cx)
                     })

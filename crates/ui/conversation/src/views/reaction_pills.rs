@@ -1,6 +1,7 @@
 use crate::views::image_memory::bounded;
 use std::rc::Rc;
 
+use app_ui_kit::spoken::SpokenControl as _;
 use chrono::Local;
 use gpui_kit::base::GlobalState;
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -10,6 +11,7 @@ use gpui_kit::*;
 
 use super::avatar::{person_avatar, person_avatar_filling};
 use super::reaction_picker::PickHandler;
+use super::spoken;
 use crate::data::Directory;
 use crate::emoticons::{picture, reaction_label};
 use crate::reaction_model::{
@@ -88,6 +90,11 @@ fn reaction_emoji(glyph: &str, label: &str, size: f32, directory: &Directory) ->
             .size(px(size))
             .object_fit(ObjectFit::Contain)
             .flex_none()
+            // A file that is in and cannot be read.
+            .with_fallback({
+                let name = image.alt.clone().unwrap_or_default();
+                move || emoji_name(name.clone())
+            })
             .into_any_element(),
         None if directory.image_failed(&image.url) => div()
             .child(image.alt.unwrap_or_default())
@@ -96,16 +103,22 @@ fn reaction_emoji(glyph: &str, label: &str, size: f32, directory: &Directory) ->
     }
 }
 
+fn emoji_name(name: String) -> AnyElement {
+    div()
+        .w_full()
+        .truncate()
+        .text_size(theme::text_caption())
+        .child(name)
+        .into_any_element()
+}
+
 /// A reaction in the message bar or a customize slot: the picture of an org emoji, its name when
 /// that failed, or the emoji.
 pub(super) fn quick_reaction(glyph: &str, size: f32, directory: &Directory) -> AnyElement {
     match chatsvc::custom_emoji(glyph) {
-        Some(emoji) if directory.image_failed(&emoji.image_url()) => div()
-            .w_full()
-            .truncate()
-            .text_size(theme::text_caption())
-            .child(emoji.name.to_owned())
-            .into_any_element(),
+        Some(emoji) if directory.image_failed(&emoji.image_url()) => {
+            emoji_name(emoji.name.to_owned())
+        }
         Some(_) => reaction_emoji(glyph, glyph, size, directory),
         None => picture(glyph, size).into_any_element(),
     }
@@ -140,7 +153,6 @@ fn pill_content(chip: &ReactionChip, background: Hsla, directory: &Directory) ->
 
 fn pill(
     chip: &ReactionChip,
-    index: usize,
     own: bool,
     directory: &Directory,
     react: Option<PickHandler>,
@@ -163,6 +175,7 @@ fn pill(
     };
     let glyph = chip.click_glyph.clone();
     let tooltip_text = chip_tooltip(chip);
+    let (spoken, pressed) = (spoken::reaction_label(chip), chip.mine);
     let toggle = controls.map(|controls| {
         let is_open = controls
             .popover
@@ -177,7 +190,7 @@ fn pill(
     });
     h_flex()
         .id(ElementId::Name(
-            format!("reaction-{index}-{}", chip.reaction_type).into(),
+            format!("reaction-{}", chip.reaction_type).into(),
         ))
         .h(px(PILL_HEIGHT))
         .flex_none()
@@ -207,10 +220,12 @@ fn pill(
         })
         .when_some(react, |pill, react| {
             pill.cursor_pointer()
+                .button_named(spoken)
+                .aria_toggled(pressed.into())
                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                     GlobalState::suppress_text_selection(cx)
                 })
-                .on_click(move |_, window, cx| {
+                .on_press(move |_, window, cx| {
                     cx.stop_propagation();
                     react(&glyph, window, cx);
                 })
@@ -353,7 +368,6 @@ fn popover(
 
 pub fn reaction_pills(
     chips: &[ReactionChip],
-    index: usize,
     own: bool,
     directory: &Directory,
     react: Option<PickHandler>,
@@ -369,7 +383,7 @@ pub fn reaction_pills(
             div()
                 .relative()
                 .flex_none()
-                .child(pill(chip, index, own, directory, react.clone(), controls))
+                .child(pill(chip, own, directory, react.clone(), controls))
                 .when_some(open_here, |wrapper, (controls, state)| {
                     wrapper.child(popover(chips, state.tab.as_deref(), directory, controls))
                 })

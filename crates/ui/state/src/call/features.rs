@@ -1,6 +1,6 @@
 use std::time::Instant;
 
-use calling::{CallCommand, CallSpec, Callee, EndKind, EndReason, HoldState};
+use calling::{CallCommand, CallSpec, Callee, EndKind, EndReason, HoldState, RecordingKind};
 use gpui_kit::*;
 
 use super::alone::AloneStep;
@@ -14,6 +14,10 @@ use crate::app_state::{AppEvent, AppState};
 use crate::data::is_one_on_one;
 
 const DEMO_ROOM_GUESTS: usize = 3;
+const SPOKEN_LANGUAGE_META_KEY: &str = "call_spoken_language";
+const PICKED_LANGUAGES_META_KEY: &str = "call_spoken_languages_picked";
+/// Teams keeps as many in `savedSpokenLanguages`.
+const PICKED_LANGUAGES_KEPT: usize = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransferCandidate {
@@ -54,6 +58,7 @@ impl AppState {
             RecordAction::Start(kind) => CallCommand::StartRecording {
                 kind,
                 title: call.model.title.clone(),
+                language: self.call_spoken_language().to_owned(),
             },
             RecordAction::Stop(scope) => CallCommand::StopRecording { scope },
         };
@@ -62,6 +67,7 @@ impl AppState {
 
     pub fn open_call_transcript(&mut self, panel: AnyView, cx: &mut Context<Self>) {
         self.transcript_panel = Some(panel);
+        self.breakout_panel = None;
         self.show_call_transcript(cx);
     }
 
@@ -103,12 +109,112 @@ impl AppState {
             return;
         };
         call.model.choose_caption_language(tag);
-        let captions_off = !call.model.captions_on();
-        if captions_off {
+        let unused = !call.model.captions_on() && !call.model.transcribing;
+        self.keep_spoken_language(tag);
+        if unused {
             self.send_call_command(CallCommand::SetCaptions(true));
         }
         self.send_ready_caption_language();
         cx.notify();
+    }
+
+    fn picked_spoken_languages(&self) -> Vec<String> {
+        let picked = |key| self.store.meta(key).ok().flatten();
+        picked(PICKED_LANGUAGES_META_KEY)
+            .or_else(|| picked(SPOKEN_LANGUAGE_META_KEY))
+            .iter()
+            .flat_map(|tags| tags.split(','))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn keep_spoken_language(&self, tag: &str) {
+        let mut picked = self.picked_spoken_languages();
+        picked.retain(|earlier| earlier != tag);
+        picked.insert(0, tag.to_owned());
+        picked.truncate(PICKED_LANGUAGES_KEPT);
+        let _ = self.store.set_meta(SPOKEN_LANGUAGE_META_KEY, tag);
+        let _ = self
+            .store
+            .set_meta(PICKED_LANGUAGES_META_KEY, &picked.join(","));
+    }
+
+    /// Like Teams, tells the organizer and whoever started the transcript.
+    pub(super) fn note_heard_language(
+        &mut self,
+        detection: &calling::LanguageDetection,
+        transcript_is_mine: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let app = app_base::ui_locale::active_language();
+        // The system knows the region, "de" of the app does not.
+        let system = Some(app_base::ui_locale::os_language_tag())
+            .filter(|tag| tag.split(['-', '_']).next() == Some(app.as_str()))
+            .map(|tag| tag.replace('_', "-"));
+        let mut known = self.picked_spoken_languages();
+        known.extend(system);
+        known.push(app);
+        let Some(call) = self.call.as_mut() else {
+            return;
+        };
+        let model = &mut call.model;
+        if !detection.differs() {
+            model.heard_language = None;
+        } else if model.transcribing && (transcript_is_mine || model.organizes_meeting()) {
+            // A detection can be older than the change of the language.
+            model.heard_language = detection
+                .offered(&known)
+                .filter(|offered| model.caption_language.as_deref() != Some(*offered))
+                .or(model.heard_language);
+        }
+        cx.notify();
+    }
+
+    pub fn close_call_language_alert(&mut self, cx: &mut Context<Self>) {
+        if let Some(call) = self.call.as_mut() {
+            call.model.heard_language = None;
+            cx.notify();
+        }
+    }
+
+    /// What Teams preselects: the language of this meeting, else the last one picked, else the
+    /// language of the app.
+    pub fn call_spoken_language(&self) -> &'static str {
+        let meeting = self
+            .call
+            .as_ref()
+            .and_then(|call| call.model.caption_language.clone());
+        let picked = || self.store.meta(SPOKEN_LANGUAGE_META_KEY).ok().flatten();
+        let app = app_base::ui_locale::active_language();
+        // The system knows the region, "de" of the app does not.
+        let system = Some(app_base::ui_locale::os_language_tag())
+            .filter(|tag| tag.split(['-', '_']).next() == Some(app.as_str()));
+        meeting
+            .or_else(picked)
+            .or(system)
+            .and_then(|tag| calling::spoken_language(&tag))
+            .or_else(|| calling::spoken_language(&app))
+            .unwrap_or(calling::SPOKEN_LANGUAGES[0].0)
+    }
+
+    /// Starts a recording or transcription in the language picked for it.
+    pub fn start_call_recording(
+        &mut self,
+        kind: RecordingKind,
+        language: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(call) = self.call.as_mut() else {
+            return;
+        };
+        let running = call.model.captions_on() || call.model.transcribing;
+        if running && call.model.caption_language.as_deref() != Some(language) {
+            self.choose_call_caption_language(language, cx);
+        } else {
+            call.model.caption_language = Some(language.to_owned());
+            self.keep_spoken_language(language);
+        }
+        self.run_call_record_action(RecordAction::Start(kind), cx);
     }
 
     fn send_ready_caption_language(&mut self) {
@@ -292,6 +398,95 @@ impl AppState {
             cx.emit(AppEvent::CallTone(
                 chatsvc::sounds::CallTone::MeetingReminder,
             ));
+        }
+    }
+
+    pub fn check_meeting_alerts(&mut self, now: Instant, cx: &mut Context<Self>) {
+        let Some(call) = self.call.as_mut() else {
+            return;
+        };
+        let model = &mut call.model;
+        let shown = |model: &CallModel| {
+            (
+                model.end_alert.is_shown(),
+                model.hand_alert.is_shown(),
+                model.spotlight_alert.shown(),
+                model.role_alert.shown(),
+                model.lobby_mute.is_shown(),
+            )
+        };
+        let before = shown(model);
+        let end = call
+            .meeting_info
+            .end
+            .filter(|_| call.meeting_info.all_day.is_none() && model.is_live() && !model.lobby);
+        model.end_alert.step(end, chrono::Utc::now());
+        let raised = model.own_hand.is_some();
+        let lower = model.hand_alert.step(raised, model.local_speaking, now);
+        let spotlit = model.own_spotlight.is_some();
+        model.spotlight_alert.step(spotlit, now);
+        let role = model.own_role.filter(|_| model.is_live() && !model.lobby);
+        model.role_alert.step(role, now);
+        model.lobby_mute.step(now);
+        if shown(model) != before {
+            cx.notify();
+        }
+        if lower {
+            self.toggle_call_hand(cx);
+        }
+    }
+
+    /// Whether new messages show no notification during this call: the choice in the menu of the
+    /// meeting, or else the setting for all calls.
+    pub fn call_notifications_muted(&self) -> bool {
+        (self.call.as_ref())
+            .and_then(|call| call.notifications_muted)
+            .unwrap_or_else(|| crate::notify::settings::load(&self.store).mute_in_calls)
+    }
+
+    /// Only for as long as this meeting runs.
+    pub fn toggle_call_notifications(&mut self, cx: &mut Context<Self>) {
+        let muted = !self.call_notifications_muted();
+        if let Some(call) = self.call.as_mut() {
+            call.notifications_muted = Some(muted);
+            cx.notify();
+        }
+    }
+
+    pub fn close_meeting_end_alert(&mut self, cx: &mut Context<Self>) {
+        if let Some(call) = self.call.as_mut() {
+            call.model.end_alert.close();
+            cx.notify();
+        }
+    }
+
+    /// Teams: the lobby notice can be turned off for the rest of the meeting. Who waits still
+    /// shows in the list of people.
+    pub fn mute_call_lobby(&mut self, muted: bool, cx: &mut Context<Self>) {
+        if let Some(call) = self.call.as_mut() {
+            call.model.lobby_mute.set(muted, Instant::now());
+            call.lobby_list_open = false;
+            cx.notify();
+        }
+    }
+
+    /// The language group to hear, None for the original sound.
+    pub fn listen_to_call_language(&mut self, group: Option<String>, cx: &mut Context<Self>) {
+        self.send_call_command(CallCommand::ListenTo(group));
+        self.close_interpretation_notice(cx);
+    }
+
+    pub fn close_interpretation_notice(&mut self, cx: &mut Context<Self>) {
+        if let Some(call) = self.call.as_mut() {
+            call.model.interpretation_told = true;
+            cx.notify();
+        }
+    }
+
+    pub fn keep_call_hand_raised(&mut self, cx: &mut Context<Self>) {
+        if let Some(call) = self.call.as_mut() {
+            call.model.hand_alert.keep_raised();
+            cx.notify();
         }
     }
 
@@ -584,6 +779,46 @@ mod tests {
                 main_title: "Main".into(),
             });
             assert!(super::room_closed_move(call, &ROOM_CLOSED).is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn what_is_muted_stays_muted_across_breakout_rooms(cx: &mut TestAppContext) {
+        let app = connected_meeting_app(cx);
+        app.update(cx, |state, cx| {
+            state.call.as_mut().unwrap().meeting_target = Some(target("19:main@thread.v2"));
+            state.mute_call_lobby(true, cx);
+            state.toggle_call_notifications(cx);
+            for returning in [false, true] {
+                let moved = calling::BreakoutMove {
+                    returning,
+                    ..to_room()
+                };
+                state.begin_breakout_move(moved, cx);
+                state.next_demo_call = Some(calling::call_channel().0);
+                let call = state.call.as_ref().unwrap();
+                let (before, reason) = (call.id, calling::EndReason::LocalHangup);
+                let ended = CallUpdate::State(CallState::Ended { reason });
+                state.apply_call_update(before, ended, cx);
+                let call = state.call.as_ref().unwrap();
+                assert_ne!(call.id, before);
+                assert!(call.model.lobby_mute.is_muted());
+                assert!(state.call_notifications_muted());
+            }
+        });
+    }
+
+    #[gpui_kit::test]
+    fn notifications_are_muted_for_one_meeting_only(cx: &mut TestAppContext) {
+        let app = connected_meeting_app(cx);
+        app.update(cx, |state, cx| {
+            assert!(!state.call_notifications_muted());
+            state.toggle_call_notifications(cx);
+            assert!(state.call_notifications_muted());
+            assert!(!crate::notify::settings::load(&state.store).mute_in_calls);
+            let (handle, _control) = calling::call_channel();
+            state.begin_call(handle, CallModel::meeting("Next", true), None, cx);
+            assert!(!state.call_notifications_muted());
         });
     }
 

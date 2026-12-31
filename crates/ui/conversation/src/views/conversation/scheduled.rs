@@ -2,17 +2,14 @@ use std::rc::Rc;
 
 use chrono::{DateTime, Utc};
 use gpui_kit::*;
-use store::OutboxTarget;
 use teams_core::ScheduledDraft;
 use uuid::Uuid;
 
 use super::{ConversationView, HoverSlot, ViewMode};
 use crate::backend::Engine;
 use crate::notice::{short_error, truncated};
-use crate::outbox::{deliver, new_outbox_id, outbox_record};
-use crate::rows::MessageRow;
+use crate::rows::{Delivery, MessageRow, ScheduledState};
 use crate::runtime;
-use crate::scheduled::{conversation_of, thread_root_of};
 use crate::scheduled_rows::{
     draft_id_of, draft_key, scheduled_feed_rows, scheduled_outgoing, scheduled_rows,
 };
@@ -28,7 +25,6 @@ const EXCERPT_CHARS: usize = 140;
 
 enum Changed {
     Updated(ScheduledDraft),
-    SendNow(Outgoing),
     Deleted,
 }
 
@@ -251,8 +247,15 @@ impl ConversationView {
             cx.notify();
             return;
         }
+        if outgoing.exceeds_message_size_limit() {
+            self.notice = Some(crate::i18n::tr("conversation.notice.message_too_large"));
+            composer.update(cx, |composer, cx| composer.fail_schedule(cx));
+            cx.notify();
+            return;
+        }
         let html = scheduled_html(&outgoing);
         let images = outgoing.extras().images;
+        let to_edit = outgoing.files_to_edit();
         let mentions = outgoing.mentions;
         let replies = outgoing.replies;
         let files: Vec<teams_core::FileReference> = (outgoing.files.into_iter())
@@ -294,8 +297,16 @@ impl ConversationView {
                 )
                 .await
         });
+        let app = self.app.clone();
         cx.spawn_in(window, async move |this, cx| {
             let result = receiver.await;
+            if let Ok(Ok((_, recovered))) = &result {
+                let chat = recovered
+                    .as_ref()
+                    .map_or(&conversation_id, |chat| &chat.conversation_id)
+                    .clone();
+                app.update(cx, |state, cx| state.give_edit_access(chat, to_edit, cx));
+            }
             this.update_in(cx, |this, window, cx| match result {
                 Ok(Ok((draft, recovered))) => {
                     this.app
@@ -412,6 +423,16 @@ impl ConversationView {
             );
             return;
         }
+        if outgoing.exceeds_message_size_limit() {
+            self.restore_unsent(
+                &crate::i18n::tr("conversation.notice.message_too_large"),
+                &outgoing,
+                None,
+                window,
+                cx,
+            );
+            return;
+        }
         self.change_scheduled(
             &edit.message_id.clone(),
             ScheduledAction::Update {
@@ -489,36 +510,10 @@ impl ConversationView {
                         .await
                         .map(Changed::Updated)
                 }
-                // The compose box cannot hold its pictures, so it goes out as Teams stored it.
-                ScheduledAction::SendNow
-                    if !teams_core::scheduled_pictures(&call_draft.html).is_empty() =>
-                {
-                    engine
-                        .send_scheduled_as_stored(&call_draft)
-                        .await
-                        .map(|()| Changed::Deleted)
-                }
-                ScheduledAction::SendNow => {
-                    let mut outgoing = scheduled_outgoing(&call_draft);
-                    outgoing.mentions = engine
-                        .with_graph_ids(
-                            conversation_of(&call_draft.inner_thread_id),
-                            &outgoing.mentions,
-                        )
-                        .await?;
-                    // Without them the message could no longer go out as it was written.
-                    let quoted_ids: Vec<String> = (outgoing.replies.iter())
-                        .map(|reply| reply.message_id.clone())
-                        .collect();
-                    engine
-                        .load_missing_messages(
-                            conversation_of(&call_draft.inner_thread_id),
-                            &quoted_ids,
-                        )
-                        .await?;
-                    engine.cancel_scheduled(&call_draft.id).await?;
-                    Ok(Changed::SendNow(outgoing))
-                }
+                ScheduledAction::SendNow => engine
+                    .send_scheduled_as_stored(&call_draft)
+                    .await
+                    .map(|()| Changed::Deleted),
                 ScheduledAction::Delete => engine
                     .cancel_scheduled(&call_draft.id)
                     .await
@@ -536,22 +531,30 @@ impl ConversationView {
                         this.rebuild(false, cx);
                     }
                     Ok(Ok(Changed::Deleted)) => this.apply_scheduled_change(&draft, &action, cx),
-                    Ok(Ok(Changed::SendNow(outgoing))) => {
-                        this.apply_scheduled_change(&draft, &action, cx);
-                        this.deliver_now(&draft, outgoing, cx);
-                    }
                     _ => {
-                        this.scheduled_failure = Some(ScheduledFailure {
-                            draft_id: draft.id.clone(),
-                            action,
-                        });
-                        this.rebuild(false, cx);
+                        this.fail_scheduled_change(draft.id.clone(), action, cx);
                     }
                 }
             })
             .ok();
         })
         .detach();
+    }
+
+    /// Said unless another chat was opened since then.
+    pub(super) fn fail_scheduled_change(
+        &mut self,
+        draft_id: String,
+        action: ScheduledAction,
+        cx: &mut Context<Self>,
+    ) {
+        self.scheduled_failure = Some(ScheduledFailure { draft_id, action });
+        self.rebuild(false, cx);
+        let failed = Delivery::Scheduled(ScheduledState::ChangeFailed);
+        let rows = self.scheduled_rows(None, cx);
+        if rows.iter().any(|row| row.delivery == failed) {
+            self.say(crate::i18n::tr("message_row.scheduled_change_failed"), cx);
+        }
     }
 
     fn apply_scheduled_change(
@@ -584,69 +587,6 @@ impl ConversationView {
                 .update(cx, |state, cx| state.scheduled_removed(&draft.id, cx)),
         }
         self.rebuild(false, cx);
-    }
-
-    fn deliver_now(&mut self, draft: &ScheduledDraft, outgoing: Outgoing, cx: &mut Context<Self>) {
-        let state = self.app.read(cx);
-        let (Some(engine), store) = (state.engine.clone(), state.store.clone()) else {
-            return;
-        };
-        let conversation_id = conversation_of(&draft.inner_thread_id).to_owned();
-        let thread_root_id = thread_root_of(&draft.inner_thread_id).map(str::to_owned);
-        let target = match (&thread_root_id, store.channel(&conversation_id)) {
-            (Some(_), _) => OutboxTarget::Thread,
-            (None, Ok(Some(_))) => OutboxTarget::Post,
-            (None, _) => OutboxTarget::Flat,
-        };
-        let outbox_id = new_outbox_id();
-        self.app
-            .update(cx, |state, _| state.begin_outbox_compose(outbox_id.clone()));
-        if let Some(record) = outbox_record(
-            &outbox_id,
-            &conversation_id,
-            target,
-            thread_root_id.as_deref(),
-            &outgoing,
-            Utc::now(),
-        ) {
-            store.put_outbox(&record).ok();
-        }
-        let app = self.app.clone();
-        app.update(cx, |state, cx| {
-            state.outbox_changed(conversation_id.clone(), cx)
-        });
-        let delivery_target = conversation_id.clone();
-        let receiver = runtime::spawn(async move {
-            deliver(
-                &engine,
-                &delivery_target,
-                target,
-                thread_root_id.as_deref(),
-                &outgoing,
-            )
-            .await
-        });
-        cx.spawn(async move |_, cx| {
-            let failure = match receiver.await {
-                Ok(Ok(_)) => None,
-                Ok(Err(error)) => Some(short_error(&error)),
-                Err(error) => Some(short_error(&error)),
-            };
-            let conversation_id = store
-                .outbox_conversation(&outbox_id)
-                .ok()
-                .flatten()
-                .unwrap_or(conversation_id);
-            match failure {
-                None => store.delete_outbox(&outbox_id).ok(),
-                Some(error) => store.mark_outbox_failed(&outbox_id, &error).ok(),
-            };
-            app.update(cx, |state, cx| {
-                state.outbox_changed(conversation_id, cx);
-                state.end_outbox_compose(&outbox_id, false, cx);
-            });
-        })
-        .detach();
     }
 
     pub(super) fn scheduled_row_actions(

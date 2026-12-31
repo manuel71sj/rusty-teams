@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::error::{Error, Result};
+use crate::keyring_entry::{KeyringEntry, KeyringError, keyring_entry};
 use crate::store::Store;
 
 pub const CALENDAR_ACCOUNTS_KEY: &str = "calendar.accounts";
@@ -318,7 +319,7 @@ const GOOGLE_KEYRING_READ_BACKOFF: std::time::Duration = std::time::Duration::fr
 // caller's Tokio runtime. This also keeps all platform keyring access off that runtime.
 fn with_google_entry<T: Send>(
     account_id: &str,
-    operation: impl FnOnce(keyring::Entry) -> std::result::Result<T, keyring::Error> + Send,
+    operation: impl FnOnce(KeyringEntry) -> std::result::Result<T, KeyringError> + Send,
 ) -> std::result::Result<T, ()> {
     std::thread::scope(|scope| {
         scope
@@ -326,7 +327,7 @@ fn with_google_entry<T: Send>(
                 // Never wait: sync and UI-thread callers land here, and a merge that already
                 // holds the turn calls in from this other thread. Take the turn only if free.
                 let _turn = crate::try_keyring_lock();
-                keyring::Entry::new(GOOGLE_SERVICE, account_id)
+                keyring_entry(GOOGLE_SERVICE, account_id)
                     .and_then(operation)
                     .map_err(|_| ())
             })
@@ -337,7 +338,7 @@ fn with_google_entry<T: Send>(
 
 pub fn delete_google_refresh_token(account_id: &str) -> Result<()> {
     with_google_entry(account_id, |entry| match entry.delete_credential() {
-        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Ok(()) | Err(KeyringError::NoEntry) => Ok(()),
         Err(error) => Err(error),
     })
     .map_err(|_| Error::GoogleCredentials)
@@ -349,7 +350,7 @@ pub fn load_calendar_accounts(store: &Store) -> CalendarAccounts {
         |id| {
             with_google_entry(id, |entry| match entry.get_password() {
                 Ok(token) => Ok(Some(token)),
-                Err(keyring::Error::NoEntry) => Ok(None),
+                Err(KeyringError::NoEntry) => Ok(None),
                 Err(error) => Err(error),
             })
         },
@@ -503,7 +504,20 @@ fn write_accounts_metadata(
     migrating: bool,
 ) -> Result<()> {
     if migrating {
-        let mut connection = store.lock()?;
+        store.replace_secret_meta(CALENDAR_ACCOUNTS_KEY, &metadata.to_string())
+    } else {
+        store.set_meta(CALENDAR_ACCOUNTS_KEY, &metadata.to_string())
+    }
+}
+
+impl Store {
+    /// Writes over a value that held a secret. The next calendar fetch clears the older copies
+    /// in the file, see [`finish_google_token_cleanup`].
+    pub fn replace_secret_meta(&self, key: &str, value: &str) -> Result<()> {
+        if let Some(home) = self.app_settings_store(key) {
+            return home.replace_secret_meta(key, value);
+        }
+        let mut connection = self.lock()?;
         let previous: i64 =
             connection.pragma_query_value(None, "secure_delete", |row| row.get(0))?;
         connection.pragma_update(None, "secure_delete", "ON")?;
@@ -511,7 +525,7 @@ fn write_accounts_metadata(
             let transaction = connection.transaction()?;
             transaction.execute(
                 "INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-                rusqlite::params![CALENDAR_ACCOUNTS_KEY, metadata.to_string()],
+                rusqlite::params![key, value],
             )?;
             transaction.execute(
                 "INSERT INTO meta (key, value) VALUES (?1, 'vacuum') ON CONFLICT (key) DO UPDATE SET value = excluded.value",
@@ -521,11 +535,8 @@ fn write_accounts_metadata(
             Ok(())
         })();
         connection.pragma_update(None, "secure_delete", previous)?;
-        result?;
-    } else {
-        store.set_meta(CALENDAR_ACCOUNTS_KEY, &metadata.to_string())?;
+        result
     }
-    Ok(())
 }
 
 /// Complete migration maintenance from a background fetch, never a UI metadata getter.

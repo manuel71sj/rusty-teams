@@ -199,7 +199,9 @@ impl CallRecorder {
                 self.confirm("mute");
             }
             CallUpdate::Camera(_) => self.confirm("camera"),
-            CallUpdate::LocalShare(_) | CallUpdate::ShareSound(_) => self.confirm("share"),
+            CallUpdate::LocalShare(_) | CallUpdate::ShareSound(_) | CallUpdate::SharePaused(_) => {
+                self.confirm("share")
+            }
             CallUpdate::Hold(state) => {
                 self.states
                     .push((at_ms, format!("hold {}", hold_name(*state))));
@@ -323,6 +325,7 @@ fn describe(command: &CallCommand) -> Option<(&'static str, String)> {
             format!("start {}", format!("{:?}", source.kind).to_lowercase()),
         ),
         StopShare => ("share", "stop".to_owned()),
+        PauseShare(on) => ("share", (if *on { "pause" } else { "resume" }).to_owned()),
         SetShareSound(on) => ("share", format!("sound {}", on_off(*on))),
         SetShareMotion(on) => ("share", format!("motion {}", on_off(*on))),
         SetShareStandout(on) => ("share", format!("standout {}", on_off(*on))),
@@ -339,28 +342,38 @@ fn describe(command: &CallCommand) -> Option<(&'static str, String)> {
         Invite {
             callees,
             group_thread,
+            room_code,
         } => {
-            let group = if group_thread.is_some() {
-                ", into a group chat"
-            } else {
-                ""
+            let how = match (group_thread, room_code) {
+                (Some(_), _) => ", into a group chat",
+                (None, Some(_)) => ", a room close by",
+                (None, None) => "",
             };
-            ("add people", format!("{} invited{group}", callees.len()))
+            ("add people", format!("{} invited{how}", callees.len()))
         }
-        StartRecording { kind, .. } => ("recording", format!("start {kind:?}")),
+        Merge { callee, .. } => ("merge calls", format!("take over {}", callee.mri)),
+        StartRecording { kind, language, .. } => {
+            ("recording", format!("start {kind:?} {language}"))
+        }
         StopRecording { scope } => ("recording", format!("stop {scope:?}")),
         ConsentToRecording => ("recording", "consent".to_owned()),
         SetCaptions(on) => ("captions", on_off(*on).to_owned()),
         SetCaptionLanguage(tag) => ("captions", format!("language {tag}")),
-        SetHand(on) => ("hand", on_off(*on).to_owned()),
+        RaiseHand(_) => ("hand", on_off(true).to_owned()),
+        LowerOwnHand => ("hand", on_off(false).to_owned()),
         LowerHand { mri } => ("hand", format!("lower {mri}")),
         LowerAllHands => ("hand", "lower all".to_owned()),
-        SendReaction(reaction) => ("reaction", format!("{reaction:?}")),
+        SendReaction(reaction, _) => ("reaction", format!("{reaction:?}")),
         Admit { mri } => ("people action", format!("admit {mri}")),
         AdmitAll => ("people action", "admit all".to_owned()),
         Deny { mri } => ("people action", format!("deny {mri}")),
         MuteParticipant { mri } => ("people action", format!("mute {mri}")),
         MuteAll => ("people action", "mute all".to_owned()),
+        ChooseTogetherScene(_) => ("layout", "together mode scene".to_owned()),
+        TogetherForAll(on) => (
+            "layout",
+            format!("together mode for everyone {}", on_off(*on)),
+        ),
         Spotlight { mri } => ("people action", format!("spotlight {mri}")),
         StopSpotlight { mri } => ("people action", format!("stop spotlight {mri}")),
         RemoveParticipant { mri } => ("people action", format!("remove {mri}")),
@@ -498,7 +511,7 @@ mod tests {
         ));
         recorder.command(&CallCommand::Mute(MuteCommand::Toggle));
         recorder.observe(&CallUpdate::Muted(true));
-        recorder.command(&CallCommand::SetHand(true));
+        recorder.command(&CallCommand::RaiseHand(None));
         recorder.command(&CallCommand::Transfer {
             target: Callee {
                 mri: PEER_MRI.to_owned(),

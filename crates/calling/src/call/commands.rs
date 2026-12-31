@@ -119,6 +119,7 @@ pub(super) fn set_meeting_media_hold(
         s.software_audio.as_ref(),
         s.audio_receivers(),
     );
+    mic_start::silence_sent_audio(s, live, control);
     if hold {
         s.share_pending = None;
         s.portal_pending = None;
@@ -183,6 +184,11 @@ pub(super) fn settle_share_pause(
     control: &mut CallControl,
     timeline: &Timeline,
 ) {
+    let frozen = s.local_video.share_frozen();
+    if frozen != s.shown_share_paused {
+        s.shown_share_paused = frozen;
+        control.send(CallUpdate::SharePaused(frozen));
+    }
     let paused = s.direct_hold(control);
     pause_share(s, paused, timeline);
     if paused && let Some(next) = &s.next {
@@ -470,12 +476,7 @@ pub(super) async fn on_command(
                     &s.remote,
                     control,
                 );
-                silence_for_hold(
-                    s.local_hold || s.switch_held || s.hold_asked(),
-                    s.muted,
-                    live.audio.as_ref(),
-                    s.software_audio.as_ref(),
-                );
+                mic_start::silence_sent_audio(s, live, control);
             }
         }
         Some(CallCommand::DisableAudio) => {
@@ -668,19 +669,21 @@ pub(super) async fn on_command(
                 control.send(CallUpdate::Camera(false));
             } else if on && !video_possible(s.remote_set, s.layout, s.negotiator.path()) {
                 if s.next.is_none() && s.negotiator.begin_conference_upgrade() {
-                    let pending = escalate(
-                        &s.factory,
-                        &s.grant,
-                        options,
-                        outgoing_track(s.software_audio.as_ref(), &s.track),
-                        &s.remote,
-                        &s.links,
-                        &s.media_leg_id,
-                        &s.media_links,
-                        &mut s.negotiator,
-                        live,
-                        timeline,
-                    )
+                    let pending = on_heap(|| {
+                        escalate(
+                            &s.factory,
+                            &s.grant,
+                            options,
+                            outgoing_track(s.software_audio.as_ref(), &s.track),
+                            &s.remote,
+                            &s.links,
+                            &s.media_leg_id,
+                            &s.media_links,
+                            &mut s.negotiator,
+                            live,
+                            timeline,
+                        )
+                    })
                     .await;
                     s.next = pending.or(s.next.take());
                 }
@@ -719,22 +722,24 @@ pub(super) async fn on_command(
                 );
                 match started {
                     Ok(()) if direct => {
-                        match offer_same_peer(
-                            &s.current,
-                            s.local_video.share_mid(),
-                            &s.layout_plan,
-                            s.layout,
-                            s.direct_video_mid.as_deref().unwrap_or(CAMERA_MID),
-                            false,
-                            true,
-                            s.local_video.share_live(),
-                            &s.remote,
-                            &s.links,
-                            &s.media_leg_id,
-                            &s.media_links,
-                            &mut s.negotiator,
-                            None,
-                        )
+                        match on_heap(|| {
+                            offer_same_peer(
+                                &s.current,
+                                s.local_video.share_mid(),
+                                &s.layout_plan,
+                                s.layout,
+                                s.direct_video_mid.as_deref().unwrap_or(CAMERA_MID),
+                                false,
+                                true,
+                                s.local_video.share_live(),
+                                &s.remote,
+                                &s.links,
+                                &s.media_leg_id,
+                                &s.media_links,
+                                &mut s.negotiator,
+                                None,
+                            )
+                        })
                         .await
                         {
                             Ok((browser_offer, signaled, reply_tags)) => {
@@ -785,22 +790,24 @@ pub(super) async fn on_command(
                 control.send(CallUpdate::Camera(false));
             } else if direct {
                 s.local_video.stop_camera();
-                match offer_same_peer(
-                    &s.current,
-                    s.local_video.share_mid(),
-                    &s.layout_plan,
-                    s.layout,
-                    s.direct_video_mid.as_deref().unwrap_or(CAMERA_MID),
-                    false,
-                    false,
-                    s.local_video.share_live(),
-                    &s.remote,
-                    &s.links,
-                    &s.media_leg_id,
-                    &s.media_links,
-                    &mut s.negotiator,
-                    None,
-                )
+                match on_heap(|| {
+                    offer_same_peer(
+                        &s.current,
+                        s.local_video.share_mid(),
+                        &s.layout_plan,
+                        s.layout,
+                        s.direct_video_mid.as_deref().unwrap_or(CAMERA_MID),
+                        false,
+                        false,
+                        s.local_video.share_live(),
+                        &s.remote,
+                        &s.links,
+                        &s.media_leg_id,
+                        &s.media_links,
+                        &mut s.negotiator,
+                        None,
+                    )
+                })
                 .await
                 {
                     Ok((browser_offer, signaled, reply_tags)) => {
@@ -884,19 +891,21 @@ pub(super) async fn on_command(
                 s.local_video.share_sending(),
             ) {
                 if s.next.is_none() && s.negotiator.begin_conference_upgrade() {
-                    let pending = escalate(
-                        &s.factory,
-                        &s.grant,
-                        options,
-                        outgoing_track(s.software_audio.as_ref(), &s.track),
-                        &s.remote,
-                        &s.links,
-                        &s.media_leg_id,
-                        &s.media_links,
-                        &mut s.negotiator,
-                        live,
-                        timeline,
-                    )
+                    let pending = on_heap(|| {
+                        escalate(
+                            &s.factory,
+                            &s.grant,
+                            options,
+                            outgoing_track(s.software_audio.as_ref(), &s.track),
+                            &s.remote,
+                            &s.links,
+                            &s.media_leg_id,
+                            &s.media_links,
+                            &mut s.negotiator,
+                            live,
+                            timeline,
+                        )
+                    })
                     .await;
                     s.next = pending.or(s.next.take());
                 }
@@ -979,22 +988,24 @@ pub(super) async fn on_command(
                     Ok(()) => {
                         announce_share(control, &source);
                         sync_share_software_audio(s, options, live, control, timeline);
-                        match offer_same_peer(
-                            &s.current,
-                            s.local_video.share_mid(),
-                            &s.layout_plan,
-                            s.layout,
-                            s.direct_video_mid.as_deref().unwrap_or(CAMERA_MID),
-                            false,
-                            s.local_video.camera_on(),
-                            true,
-                            &s.remote,
-                            &s.links,
-                            &s.media_leg_id,
-                            &s.media_links,
-                            &mut s.negotiator,
-                            None,
-                        )
+                        match on_heap(|| {
+                            offer_same_peer(
+                                &s.current,
+                                s.local_video.share_mid(),
+                                &s.layout_plan,
+                                s.layout,
+                                s.direct_video_mid.as_deref().unwrap_or(CAMERA_MID),
+                                false,
+                                s.local_video.camera_on(),
+                                true,
+                                &s.remote,
+                                &s.links,
+                                &s.media_leg_id,
+                                &s.media_links,
+                                &mut s.negotiator,
+                                None,
+                            )
+                        })
                         .await
                         {
                             Ok((browser_offer, signaled, reply_tags)) => {
@@ -1034,19 +1045,21 @@ pub(super) async fn on_command(
                 || !s.local_video.share_sending()
             {
                 if s.next.is_none() && s.negotiator.begin_conference_upgrade() {
-                    let pending = escalate(
-                        &s.factory,
-                        &s.grant,
-                        options,
-                        outgoing_track(s.software_audio.as_ref(), &s.track),
-                        &s.remote,
-                        &s.links,
-                        &s.media_leg_id,
-                        &s.media_links,
-                        &mut s.negotiator,
-                        live,
-                        timeline,
-                    )
+                    let pending = on_heap(|| {
+                        escalate(
+                            &s.factory,
+                            &s.grant,
+                            options,
+                            outgoing_track(s.software_audio.as_ref(), &s.track),
+                            &s.remote,
+                            &s.links,
+                            &s.media_leg_id,
+                            &s.media_links,
+                            &mut s.negotiator,
+                            live,
+                            timeline,
+                        )
+                    })
                     .await;
                     s.next = pending.or(s.next.take());
                 }
@@ -1138,17 +1151,25 @@ pub(super) async fn on_command(
             s.share_sound_wanted = on;
             sync_share_software_audio(s, options, live, control, timeline);
         }
+        Some(CallCommand::PauseShare(paused)) => {
+            if s.local_video.freeze_share(paused) {
+                let detail = if paused { "paused" } else { "resumed" };
+                timeline.record("screen share", detail);
+                sync_share_software_audio(s, options, live, control, timeline);
+            }
+        }
         Some(CallCommand::RefreshShareSources) => {
             refresh_share_sources(control.updates(), options.video, true)
         }
         Some(CallCommand::ListShareSources) => {
             refresh_share_sources(control.updates(), options.video, false)
         }
-        Some(CallCommand::SetHand(true)) => match s
-            .remote
-            .signaling
-            .raise_hand(&s.remote.conversation, &s.remote.participant)
-            .await
+        Some(CallCommand::RaiseHand(skin_tone)) => match on_heap(|| {
+            s.remote
+                .signaling
+                .raise_hand(&s.remote.conversation, &s.remote.participant, skin_tone)
+        })
+        .await
         {
             Ok(receipt) => {
                 s.own_hand = receipt.state_id;
@@ -1160,7 +1181,7 @@ pub(super) async fn on_command(
                 control.send(CallUpdate::Notice(RAISE_HAND_FAILED_NOTICE.into()));
             }
         },
-        Some(CallCommand::SetHand(false)) => {
+        Some(CallCommand::LowerOwnHand) => {
             let state_ids: Vec<String> = s
                 .roster
                 .hand_of(&s.own_mri)
@@ -1171,11 +1192,14 @@ pub(super) async fn on_command(
             s.own_hand = None;
             control.send(CallUpdate::OwnHand(None));
             if !state_ids.is_empty()
-                && let Err(error) = s
-                    .remote
-                    .signaling
-                    .lower_hands(&s.remote.conversation, &s.remote.participant, &state_ids)
-                    .await
+                && let Err(error) = on_heap(|| {
+                    s.remote.signaling.lower_hands(
+                        &s.remote.conversation,
+                        &s.remote.participant,
+                        &state_ids,
+                    )
+                })
+                .await
             {
                 timeline.record("lower hand failed", error.to_string());
                 control.send(CallUpdate::Notice(LOWER_HAND_FAILED_NOTICE.into()));
@@ -1189,38 +1213,41 @@ pub(super) async fn on_command(
                 .into_iter()
                 .collect();
             if !state_ids.is_empty()
-                && let Err(error) = s
-                    .remote
-                    .signaling
-                    .lower_hands(&s.remote.conversation, &s.remote.participant, &state_ids)
-                    .await
+                && let Err(error) = on_heap(|| {
+                    s.remote.signaling.lower_hands(
+                        &s.remote.conversation,
+                        &s.remote.participant,
+                        &state_ids,
+                    )
+                })
+                .await
             {
                 timeline.record("lower hand failed", error.to_string());
                 control.send(CallUpdate::Notice(LOWER_THAT_HAND_FAILED_NOTICE.into()));
             }
         }
         Some(CallCommand::LowerAllHands) => {
-            if let Err(error) = s
-                .remote
-                .signaling
-                .lower_all_hands(&s.remote.conversation, &s.remote.participant)
-                .await
+            if let Err(error) = on_heap(|| {
+                s.remote
+                    .signaling
+                    .lower_all_hands(&s.remote.conversation, &s.remote.participant)
+            })
+            .await
             {
                 timeline.record("lower all hands failed", error.to_string());
                 control.send(CallUpdate::Notice(LOWER_ALL_HANDS_FAILED_NOTICE.into()));
             }
         }
         Some(CallCommand::Admit { mri }) => {
-            let result = s
-                .remote
-                .signaling
-                .admit(
+            let result = on_heap(|| {
+                s.remote.signaling.admit(
                     &s.remote.conversation,
                     &s.remote.participant,
                     target_of(&s.roster, &mri),
                     &s.links,
                 )
-                .await;
+            })
+            .await;
             s.admit_notices.clicked(AdmitAsk::One);
             if result.is_err() {
                 s.admit_notices.shown(Instant::now());
@@ -1230,16 +1257,15 @@ pub(super) async fn on_command(
         Some(CallCommand::AdmitAll) => {
             let mut result = Ok(202);
             for mri in s.roster.lobby_mris() {
-                result = s
-                    .remote
-                    .signaling
-                    .admit(
+                result = on_heap(|| {
+                    s.remote.signaling.admit(
                         &s.remote.conversation,
                         &s.remote.participant,
                         target_of(&s.roster, &mri),
                         &s.links,
                     )
-                    .await;
+                })
+                .await;
                 if result.is_err() {
                     break;
                 }
@@ -1257,29 +1283,27 @@ pub(super) async fn on_command(
             );
         }
         Some(CallCommand::Deny { mri }) => {
-            let result = s
-                .remote
-                .signaling
-                .remove_participant(
+            let result = on_heap(|| {
+                s.remote.signaling.remove_participant(
                     &s.remote.conversation,
                     &s.remote.participant,
                     target_of(&s.roster, &mri),
                     &s.links,
                 )
-                .await;
+            })
+            .await;
             report_organizer_result(result, "deny", DENY_FAILED_NOTICE, control, timeline);
         }
         Some(CallCommand::RemoveParticipant { mri }) => {
-            let result = s
-                .remote
-                .signaling
-                .remove_participant(
+            let result = on_heap(|| {
+                s.remote.signaling.remove_participant(
                     &s.remote.conversation,
                     &s.remote.participant,
                     target_of(&s.roster, &mri),
                     &s.links,
                 )
-                .await;
+            })
+            .await;
             report_organizer_result(
                 result,
                 "remove participant",
@@ -1289,11 +1313,14 @@ pub(super) async fn on_command(
             );
         }
         Some(CallCommand::MuteParticipant { mri }) => {
-            let result = s
-                .remote
-                .signaling
-                .mute_participant(&s.remote.conversation, &s.remote.participant, &mri)
-                .await;
+            let result = on_heap(|| {
+                s.remote.signaling.mute_participant(
+                    &s.remote.conversation,
+                    &s.remote.participant,
+                    &mri,
+                )
+            })
+            .await;
             report_organizer_result(
                 result,
                 "mute participant",
@@ -1314,11 +1341,14 @@ pub(super) async fn on_command(
                 })
                 .map(|member| member.mri.clone())
                 .collect();
-            let result = s
-                .remote
-                .signaling
-                .mute_everyone(&s.remote.conversation, &s.remote.participant, &others)
-                .await;
+            let result = on_heap(|| {
+                s.remote.signaling.mute_everyone(
+                    &s.remote.conversation,
+                    &s.remote.participant,
+                    &others,
+                )
+            })
+            .await;
             report_organizer_result(
                 result,
                 "mute all",
@@ -1328,11 +1358,12 @@ pub(super) async fn on_command(
             );
         }
         Some(CallCommand::SetLock(locked)) => {
-            let result = s
-                .remote
-                .signaling
-                .set_lock(&s.remote.conversation, &s.remote.participant, locked)
-                .await;
+            let result = on_heap(|| {
+                s.remote
+                    .signaling
+                    .set_lock(&s.remote.conversation, &s.remote.participant, locked)
+            })
+            .await;
             if result.is_ok() {
                 s.capability.locked = locked;
                 control.send(CallUpdate::Capability(s.capability));
@@ -1346,11 +1377,15 @@ pub(super) async fn on_command(
             );
         }
         Some(CallCommand::SetRole { mri, role }) => {
-            let result = s
-                .remote
-                .signaling
-                .change_role(&s.remote.conversation, &s.remote.participant, &mri, role)
-                .await;
+            let result = on_heap(|| {
+                s.remote.signaling.change_role(
+                    &s.remote.conversation,
+                    &s.remote.participant,
+                    &mri,
+                    role,
+                )
+            })
+            .await;
             report_organizer_result(
                 result,
                 "change role",
@@ -1375,15 +1410,15 @@ pub(super) async fn on_command(
             for step in modality_steps(modality, allowed, s.capability, &limits) {
                 result = match step {
                     StateStep::Publish(state_type) => {
-                        s.remote
-                            .signaling
-                            .publish_attendee_state(
+                        on_heap(|| {
+                            s.remote.signaling.publish_attendee_state(
                                 &s.remote.conversation,
                                 &s.remote.participant,
                                 state_type,
                                 &mri,
                             )
-                            .await
+                        })
+                        .await
                     }
                     StateStep::Remove(state_id) => s
                         .remote
@@ -1435,23 +1470,29 @@ pub(super) async fn on_command(
         Some(CallCommand::Invite {
             callees,
             group_thread,
+            room_code,
         }) => {
+            let only_bot = callees.iter().all(|callee| callee.mri == TOGETHER_BOT_MRI);
             let thread = group_thread.or_else(|| s.meeting_chat.clone());
-            let result = s
-                .remote
-                .signaling
-                .add_participants(
+            let result = on_heap(|| {
+                s.remote.signaling.add_participants(
                     &s.remote.conversation,
                     &s.remote.participant,
                     &callees,
                     thread.as_deref(),
                     s.meeting_target.as_ref(),
+                    room_code,
                     &s.links,
                 )
-                .await;
+            })
+            .await;
             if result.is_err() {
                 let mris = callees.into_iter().map(|callee| callee.mri).collect();
                 control.send(CallUpdate::InviteFailed(mris));
+            }
+            if only_bot && let Err(error) = &result {
+                timeline.record("together mode bot", error.to_string());
+                return Ok(DriveStep::Next);
             }
             report_organizer_result(
                 result,
@@ -1461,9 +1502,59 @@ pub(super) async fn on_command(
                 timeline,
             );
         }
+        Some(CallCommand::Merge {
+            callee,
+            replaces,
+            group_thread,
+        }) => {
+            let thread = group_thread.or_else(|| s.meeting_chat.clone());
+            let invitee = Invitee {
+                callee,
+                participant_id: uuid::Uuid::new_v4().to_string(),
+                replaces: Some(replaces),
+            };
+            let result = s
+                .remote
+                .signaling
+                .add_invitees(
+                    &s.remote.conversation,
+                    &s.remote.participant,
+                    &[invitee],
+                    thread.as_deref(),
+                    s.meeting_target.as_ref(),
+                    None,
+                    &s.links,
+                )
+                .await;
+            match result {
+                Ok(status) => {
+                    timeline.record("merge calls", format!("status {status}"));
+                    s.merge_pending = true;
+                }
+                Err(error) => {
+                    timeline.record("merge calls failed", error.to_string());
+                    control.send(CallUpdate::MergeResult { succeeded: false });
+                }
+            }
+        }
+        Some(CallCommand::BreakoutRooms(request)) => {
+            let Some(target) = s.meeting_target.clone() else {
+                control.send(CallUpdate::BreakoutRooms(Err(
+                    "Only a meeting has breakout rooms".to_owned(),
+                )));
+                return Ok(DriveStep::Next);
+            };
+            let session = inner.session.clone();
+            let updates = control.updates();
+            tokio::spawn(async move {
+                let rooms = breakout_rooms::run(&session, &target, &request).await;
+                let rooms = rooms.map_err(|error| error.to_string());
+                let _ = updates.send(CallUpdate::BreakoutRooms(rooms));
+            });
+        }
         Some(CallCommand::LoadMeetingOptions) => {
             let update = match &s.meeting_target {
-                Some(target) => meeting_options::fetch(&inner.session, target)
+                Some(target) => on_heap(|| meeting_options::fetch(&inner.session, target))
                     .await
                     .map_err(|error| error.to_string()),
                 None => Err("This meeting has no options page".to_owned()),
@@ -1483,12 +1574,53 @@ pub(super) async fn on_command(
             }
             control.send(CallUpdate::MeetingOptionsSaved(update));
         }
+        Some(CallCommand::ChooseTogetherScene(url)) => {
+            let bot = (s.roster.together_bot()).and_then(|bot| bot.data_source);
+            let sent = match (bot, &s.current.data_channel) {
+                (Some(bot), Some(channel)) => {
+                    s.together_messages += 1;
+                    let message = select_scene_message(&url, s.together_messages).to_string();
+                    let sequence = (s.together_messages - 1) as u16;
+                    let bytes = packetize(TOGETHER_DATA_ID, sequence, bot, message.as_bytes());
+                    channel.send(&bytes, true).is_ok()
+                }
+                _ => false,
+            };
+            timeline.record("together mode scene", format!("sent {sent}"));
+            if !sent {
+                control.send(CallUpdate::TogetherScene(TogetherNews::SceneRefused));
+            }
+        }
+        Some(CallCommand::TogetherForAll(on)) => {
+            let (signaling, conversation, own) = (
+                &s.remote.signaling,
+                &s.remote.conversation,
+                &s.remote.participant,
+            );
+            let (result, notice) = if on {
+                (
+                    on_heap(|| signaling.together_for_all(conversation, own)).await,
+                    TOGETHER_FOR_ALL_FAILED_NOTICE,
+                )
+            } else {
+                let stopped = on_heap(|| signaling.stop_together_for_all(conversation, own)).await;
+                (stopped.map(|()| 200), STOP_TOGETHER_FOR_ALL_FAILED_NOTICE)
+            };
+            report_organizer_result(
+                result,
+                "together mode for everyone",
+                notice,
+                control,
+                timeline,
+            );
+        }
         Some(CallCommand::Spotlight { mri }) => {
-            let result = s
-                .remote
-                .signaling
-                .spotlight(&s.remote.conversation, &s.remote.participant, &mri)
-                .await;
+            let result = on_heap(|| {
+                s.remote
+                    .signaling
+                    .spotlight(&s.remote.conversation, &s.remote.participant, &mri)
+            })
+            .await;
             report_organizer_result(
                 result,
                 "spotlight",
@@ -1505,12 +1637,15 @@ pub(super) async fn on_command(
                 .into_iter()
                 .collect();
             if !state_ids.is_empty() {
-                let result = s
-                    .remote
-                    .signaling
-                    .lower_hands(&s.remote.conversation, &s.remote.participant, &state_ids)
-                    .await
-                    .map(|()| 200);
+                let result = on_heap(|| {
+                    s.remote.signaling.lower_hands(
+                        &s.remote.conversation,
+                        &s.remote.participant,
+                        &state_ids,
+                    )
+                })
+                .await
+                .map(|()| 200);
                 report_organizer_result(
                     result,
                     "stop spotlight",
@@ -1546,28 +1681,35 @@ pub(super) async fn on_command(
                 s.caption_deadline = None;
             }
         }
-        Some(CallCommand::StartRecording { kind, title }) => {
+        Some(CallCommand::StartRecording {
+            kind,
+            title,
+            language,
+        }) => {
             if !s.is_echo {
                 s.recording_plan = RecordingPlan {
                     title,
                     kind,
+                    language,
                     ..RecordingPlan::default()
                 };
-                s.recording_flow.want(true);
+                s.recording_flow.start_anew();
                 s.recording_deadline = Some(Instant::now() + RECORDING_START_LIMIT);
                 control.send(CallUpdate::RecordingPending(true));
-                run_bot_steps(
-                    BotJob::Recording,
-                    &mut s.recording_flow,
-                    &s.roster,
-                    &s.remote,
-                    &s.links,
-                    s.meeting_chat.as_deref(),
-                    &s.recording_plan,
-                    &mut s.bot_pending,
-                    control,
-                    timeline,
-                )
+                on_heap(|| {
+                    run_bot_steps(
+                        BotJob::Recording,
+                        &mut s.recording_flow,
+                        &s.roster,
+                        &s.remote,
+                        &s.links,
+                        s.meeting_chat.as_deref(),
+                        &s.recording_plan,
+                        &mut s.bot_pending,
+                        control,
+                        timeline,
+                    )
+                })
                 .await;
             }
         }
@@ -1576,18 +1718,20 @@ pub(super) async fn on_command(
                 s.recording_plan.scope = scope;
                 s.recording_flow.stop();
                 s.recording_deadline = None;
-                run_bot_steps(
-                    BotJob::Recording,
-                    &mut s.recording_flow,
-                    &s.roster,
-                    &s.remote,
-                    &s.links,
-                    s.meeting_chat.as_deref(),
-                    &s.recording_plan,
-                    &mut s.bot_pending,
-                    control,
-                    timeline,
-                )
+                on_heap(|| {
+                    run_bot_steps(
+                        BotJob::Recording,
+                        &mut s.recording_flow,
+                        &s.roster,
+                        &s.remote,
+                        &s.links,
+                        s.meeting_chat.as_deref(),
+                        &s.recording_plan,
+                        &mut s.bot_pending,
+                        control,
+                        timeline,
+                    )
+                })
                 .await;
             }
         }
@@ -1596,11 +1740,14 @@ pub(super) async fn on_command(
                 .roster
                 .caption_bot()
                 .and_then(|bot| bot.command_url.clone())
-                && let Err(error) = s
-                    .remote
-                    .signaling
-                    .caption_language_command(&url, &s.remote.participant, &language)
-                    .await
+                && let Err(error) = on_heap(|| {
+                    s.remote.signaling.caption_language_command(
+                        &url,
+                        &s.remote.participant,
+                        &language,
+                    )
+                })
+                .await
             {
                 timeline.record("caption language failed", error.to_string());
                 control.send(CallUpdate::Notice(CAPTION_LANGUAGE_FAILED_NOTICE.into()));
@@ -1610,11 +1757,14 @@ pub(super) async fn on_command(
         // consent sent now would cover the next recording without a question.
         Some(CallCommand::ConsentToRecording) if !s.consent.is_pending() => {}
         Some(CallCommand::ConsentToRecording) => {
-            match s
-                .remote
-                .signaling
-                .consent_to_recording(&s.remote.conversation, &s.remote.participant, Consent::Give)
-                .await
+            match on_heap(|| {
+                s.remote.signaling.consent_to_recording(
+                    &s.remote.conversation,
+                    &s.remote.participant,
+                    Consent::Give,
+                )
+            })
+            .await
             {
                 Ok(_) => {
                     s.recording_status.give_consent();
@@ -1687,11 +1837,12 @@ pub(super) async fn on_command(
                 mri: &target.mri,
                 replaces: replaces.as_ref(),
             };
-            match s
-                .remote
-                .signaling
-                .transfer(&url, &s.remote.participant, transfer_target, &s.links)
-                .await
+            match on_heap(|| {
+                s.remote
+                    .signaling
+                    .transfer(&url, &s.remote.participant, transfer_target, &s.links)
+            })
+            .await
             {
                 Ok(()) => control.send(CallUpdate::Notice(notice_with_detail(
                     TRANSFERRING_NOTICE,
@@ -1740,12 +1891,16 @@ pub(super) async fn on_command(
         Some(CallCommand::SetShareMotion(on)) => s.local_video.set_motion(on),
         Some(CallCommand::SetShareStandout(on)) => s.local_video.set_standout(on),
         Some(CallCommand::SetCameraEffects(effects)) => s.local_video.set_effects(effects),
-        Some(CallCommand::SendReaction(reaction)) => {
-            if let Err(error) = s
-                .remote
-                .signaling
-                .send_reaction(&s.remote.conversation, &s.remote.participant, reaction)
-                .await
+        Some(CallCommand::SendReaction(reaction, skin_tone)) => {
+            if let Err(error) = on_heap(|| {
+                s.remote.signaling.send_reaction(
+                    &s.remote.conversation,
+                    &s.remote.participant,
+                    reaction,
+                    skin_tone,
+                )
+            })
+            .await
             {
                 timeline.record("reaction failed", error.to_string());
                 control.send(CallUpdate::Notice(REACTION_FAILED_NOTICE.into()));
@@ -1763,16 +1918,15 @@ pub(super) async fn on_command(
             ) else {
                 return Ok(DriveStep::Stay);
             };
-            match s
-                .remote
-                .signaling
-                .update_meeting_timer(
+            match on_heap(|| {
+                s.remote.signaling.update_meeting_timer(
                     &s.remote.conversation,
                     &s.remote.participant,
                     &next,
                     &s.links,
                 )
-                .await
+            })
+            .await
             {
                 Ok(operation_id) => {
                     s.meeting_timer.record_local(operation_id, next.clone());
@@ -1784,24 +1938,61 @@ pub(super) async fn on_command(
                 }
             }
         }
+        Some(CallCommand::ListenTo(group)) => {
+            let before = s.interpretation.chosen().map(|group| group.id.clone());
+            let Some(target) = group.as_ref().or(before.as_ref()).cloned() else {
+                return Ok(DriveStep::Stay);
+            };
+            if group == before {
+                return Ok(DriveStep::Stay);
+            }
+            match on_heap(|| {
+                s.remote.signaling.change_language_group(
+                    &s.remote.conversation,
+                    &s.remote.participant,
+                    &target,
+                    group.is_none(),
+                    &s.links,
+                )
+            })
+            .await
+            {
+                Ok(operation) => {
+                    s.group_request = Some(GroupRequest {
+                        operation,
+                        before,
+                        sent: std::time::Instant::now(),
+                    });
+                    s.interpretation.choose(group);
+                    control.send(CallUpdate::Interpretation(s.interpretation.clone()));
+                }
+                Err(error) => {
+                    timeline.record("language group failed", error.to_string());
+                    control.send(CallUpdate::Notice(LISTEN_TO_FAILED_NOTICE.into()));
+                }
+            }
+        }
         Some(CallCommand::EndMeeting) => {
             silence_for_hold(true, true, live.audio.as_ref(), s.software_audio.as_ref());
             control.command_done();
-            stop_local_publish(
-                &mut s.local_video,
-                &s.remote,
-                &s.media_links,
-                &mut s.media_description_request,
-                control,
-                timeline,
-            )
+            on_heap(|| {
+                stop_local_publish(
+                    &mut s.local_video,
+                    &s.remote,
+                    &s.media_links,
+                    &mut s.media_description_request,
+                    control,
+                    timeline,
+                )
+            })
             .await;
             if s.is_meeting {
-                match s
-                    .remote
-                    .signaling
-                    .end_for_all(&s.remote.conversation, &s.remote.participant)
-                    .await
+                match on_heap(|| {
+                    s.remote
+                        .signaling
+                        .end_for_all(&s.remote.conversation, &s.remote.participant)
+                })
+                .await
                 {
                     Ok(()) => {
                         live.skip_leave = true;

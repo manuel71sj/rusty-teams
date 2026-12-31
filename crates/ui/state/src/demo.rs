@@ -15,16 +15,18 @@ use teams_core::substrate_search::{
 };
 use teams_core::{
     ANNOUNCEMENT_BANNER_TYPE, Activity, ActivityHorizons, ActivityItem, ActivitySnapshot,
-    CallEvent, CallPhase, CallType, CardActionOutcome, ChatApp, FolderSort, Gif, Language,
-    LanguageSettings, LinkPreview, MentionCandidate, NOTES_CHAT_ID, PersonCandidate, PersonSource,
-    PinnedMessage, SavedMessage, TaskDialog, TaskDialogKind, Translation, TranslationBehavior,
+    BOT_NOTES_TYPE, BotNotes, BotSensitivity, CITATION_LINK_PREFIX, CallEvent, CallPhase, CallType,
+    CardActionOutcome, ChatApp, Citation, FeedbackForm, FolderSort, Gif, Language,
+    LanguageSettings, LinkPreview, MentionCandidate, NOTES_CHAT_ID, POLICY_MARK_TYPE,
+    PersonCandidate, PersonSource, PinnedMessage, PolicyMark, PolicyRule, SavedMessage,
+    SuggestedReply, TaskDialog, TaskDialogKind, Translation, TranslationBehavior,
     TranslationStatus,
 };
 
 use crate::app_state::{AppState, Selection};
 use crate::card_actions::{CardAnswer, CardTask};
 use crate::data::{AvatarState, FolderInfo, FolderKind, Person, PresenceKind};
-use crate::message_actions::ForwardSource;
+use crate::message_actions::{ForwardSource, SharedRecap};
 use crate::{demo_clip, demo_gifs};
 
 static SEARCHABLE_GIFS: OnceLock<Vec<Gif>> = OnceLock::new();
@@ -36,6 +38,10 @@ pub const DEMO_HOME_ORG: &str = "00000000-0000-4000-8000-00000000c050";
 pub const DEMO_FABRIKAM_ORG: &str = "00000000-0000-4000-8000-00000000fab1";
 pub const DEMO_NORTHWIND_ORG: &str = "00000000-0000-4000-8000-0000000000aa";
 pub const DEMO_USER_NAME: &str = "Dana Demo";
+/// The id of the demo chat that is shown as a request of somebody new.
+const CHAT_REQUEST_VARIABLE: &str = "TEAMS_DEMO_CHAT_REQUEST";
+/// The id of the demo channel that is shown as archived.
+const ARCHIVED_CHANNEL_VARIABLE: &str = "TEAMS_DEMO_ARCHIVED_CHANNEL";
 const DEMO_USER_EMAIL: &str = "dana.demo@example.com";
 const DEMO_TIME_ZONE: &str = "W. Europe Standard Time";
 pub const PHOTO_SIZE: usize = 48;
@@ -162,6 +168,8 @@ const DEMO_TEAMS: [(&str, &str, [&str; 3]); 4] = [
 ];
 const DEMO_TEAM_ORDER: [&str; 4] = ["demo-team-2", "demo-team-1", "demo-team-3", "demo-team-4"];
 const DEMO_HIDDEN_TEAM: &str = "demo-team-4";
+/// A channel of Product that is shared with Platform.
+const DEMO_SHARED_CHANNEL: &str = "demo-channel-shared";
 const DEMO_HIDDEN_CHANNEL: &str = "demo-channel-3-3";
 const DEMO_CHANNEL_MENTIONS: [(&str, ChannelMentions); 4] = [
     ("demo-channel-1-2", mentions(2, 0, 0)),
@@ -623,7 +631,7 @@ pub fn mention_candidates(
             app_id: app.app_id,
             name: app.name,
             description: app.short_description,
-            icon_url: app.small_image_url,
+            icon_url: app.icon_url,
         })
         .filter(|candidate| matches(candidate.display_name()));
     bot.into_iter()
@@ -879,6 +887,10 @@ pub fn translations(message_ids: &[String]) -> Vec<Translation> {
 
 pub fn channel_read_until(channel_id: &str) -> Option<DateTime<Utc>> {
     (channel_id == PINNED_CHANNEL).then(|| at(0, 11, 0))
+}
+
+pub fn chat_read_until(chat_id: &str) -> Option<DateTime<Utc>> {
+    (chat_id == UNREAD_CHAT).then(|| at(0, 8, 0))
 }
 
 pub fn first_unread(conversation_id: &str) -> Option<String> {
@@ -1179,6 +1191,18 @@ pub fn activity_snapshot() -> ActivitySnapshot {
                 true,
             )
         },
+        item(
+            "demo-activity-9",
+            "dLP",
+            "notifySender",
+            RELEASE_CHAT,
+            "chat",
+            "",
+            ("", ""),
+            "The account number of the supplier",
+            at(1, 15, 20),
+            true,
+        ),
         // A Calendar app item for "Design review" in the demo calendar: clicking it opens the
         // event in the app calendar.
         ActivityItem {
@@ -1214,6 +1238,7 @@ pub fn activity_snapshot() -> ActivitySnapshot {
 }
 
 fn seed_chats(store: &Store) {
+    let chat_request = std::env::var(CHAT_REQUEST_VARIABLE).ok();
     let chats: Vec<ChatRecord> = demo_chats()
         .into_iter()
         .map(|demo| ChatRecord {
@@ -1251,6 +1276,7 @@ fn seed_chats(store: &Store) {
             last_message_sender_name: demo.preview.map(|(_, name, _)| name.to_owned()),
             last_message_deleted: demo.deleted,
             threaded: Some(demo.id == UNREAD_CHAT),
+            request: Some(chat_request.as_deref() == Some(demo.id)),
             picture_url: (demo.id == RELEASE_CHAT).then(|| RELEASE_PICTURE_URL.to_owned()),
             picture_known: true,
             ..Default::default()
@@ -1292,13 +1318,28 @@ pub fn seed(store: &Store) {
                 id: format!("demo-channel-{}-{}", team_index + 1, channel_index + 1),
                 team_id: (*team_id).to_owned(),
                 name: (*name).to_owned(),
-                membership_type: (*name == DEMO_PRIVATE_CHANNEL).then(|| "private".to_owned()),
+                membership_type: Some(
+                    if *name == DEMO_PRIVATE_CHANNEL {
+                        "private"
+                    } else {
+                        "standard"
+                    }
+                    .to_owned(),
+                ),
                 last_message_at: Some(at(channel_index as i64, 12, 10)),
                 unread: (team_index == 0 && channel_index == 1)
                     || (team_index == 1 && channel_index == 0),
             });
         }
     }
+    channels.push(ChannelRecord {
+        id: DEMO_SHARED_CHANNEL.to_owned(),
+        team_id: "demo-team-2".to_owned(),
+        name: "Partner projects".to_owned(),
+        membership_type: Some("shared".to_owned()),
+        last_message_at: Some(at(0, 11, 20)),
+        unread: false,
+    });
     for channel in channels.iter_mut().filter(|channel| {
         DEMO_CHANNEL_MENTIONS
             .iter()
@@ -1307,6 +1348,7 @@ pub fn seed(store: &Store) {
         channel.unread = true;
     }
     let _ = store.upsert_channels(&channels);
+    let _ = store.set_channel_shares("demo-team-1", &[DEMO_SHARED_CHANNEL.to_owned()]);
     let _ = store.replace_team_layout(&demo_team_layout(&channels));
     let _ = store.replace_channel_mentions(
         &DEMO_CHANNEL_MENTIONS
@@ -1321,9 +1363,11 @@ pub fn seed(store: &Store) {
     let _ = store.upsert_messages(&unread_messages());
     let _ = store.upsert_messages(&allhands_messages());
     let _ = store.upsert_messages(&channel_messages());
+    let _ = store.upsert_messages(&partner_channel_messages());
     let _ = store.upsert_messages(&threads_channel_messages());
     // Jonas sent this reply to the channel as well, so it is a post of the channel too.
     let _ = store.mark_shared_replies(DEMO_THREADS_CHANNEL, &["i3r2".to_owned()]);
+    let _ = store.mark_shared_replies(UNREAD_CHAT, &["u2-r2".to_owned()]);
     let _ = store.upsert_messages(&priority_messages());
     let _ = store.upsert_messages(&notes_messages());
     let _ = store.upsert_messages(&meeting_link_messages());
@@ -1541,7 +1585,7 @@ pub fn seed_directory(state: &mut AppState) {
         (JONAS_ID, PresenceKind::Busy),
         (PRIYA_ID, PresenceKind::Away),
         (TOBIAS_ID, PresenceKind::Offline),
-        (LEA_ID, PresenceKind::Busy),
+        (LEA_ID, PresenceKind::BusyOutOfOffice),
         (DEMO_USER_ID, PresenceKind::Available),
     ] {
         directory.set_presence(user_id, kind);
@@ -1631,6 +1675,11 @@ fn seed_message_actions(state: &mut AppState) {
         tabs.map(|name| demo_tab(RELEASE_CHAT, name, "app", Some("https://apps.example.com/")))
             .into(),
     );
+    state.storyline_policy = teams_core::StorylinePolicy {
+        yammer_enabled: true,
+        storyline_enabled: true,
+        allow_storyline_post: true,
+    };
     let ids: Vec<String> = SAVED_MESSAGES.iter().map(|id| (*id).to_owned()).collect();
     let records = state
         .store
@@ -1710,6 +1759,21 @@ pub fn forwarded_message(
     send_in_chat(chat, preview, &format!("{comment_html}{quotes}"), now)
 }
 
+pub fn shared_recap_message(
+    chat: &ChatRecord,
+    recap: &SharedRecap,
+    comment: &str,
+    now: DateTime<Utc>,
+) -> (ChatRecord, MessageRecord) {
+    let title = teams_core::escape_html(&recap.title);
+    let body = format!(
+        "<p>{}</p><p><a href=\"{}\">{title}</a></p>",
+        teams_core::escape_html(comment),
+        teams_core::escape_html(&recap.url),
+    );
+    send_in_chat(chat, &recap.title, &body, now)
+}
+
 /// A 38 line config with one very long line, to try a code block that scrolls both ways.
 fn tall_code() -> String {
     let mut lines = vec!["# release freeze settings".to_owned()];
@@ -1752,6 +1816,7 @@ fn message(
         subject: None,
         call_event_json: None,
         importance: Default::default(),
+        shared_in_main: false,
     }
 }
 
@@ -1896,7 +1961,7 @@ pub const LOOP_HTML: &str = r#"<html><body>
 <h1>Actions from the standup</h1>
 <ul><li><input type="checkbox" checked="true"><label>Ask the network team about the proxy</label></li><li><input type="checkbox"><label>Move the demo to Thursday</label></li></ul>
 <table><thead><tr><td>Task</td><td>Who</td><td>Until</td></tr></thead><tbody>
-<tr><td>Update the runbook</td><td>Priya Nair</td><td>Friday</td></tr>
+<tr><td>Update the runbook</td><td><a href="mailto:priya.nair@example.com">Priya Nair</a></td><td>Friday</td></tr>
 <tr><td>Check the alerts</td><td>Jonas Ortega</td><td>Monday</td></tr>
 </tbody></table>
 </body></html>"#;
@@ -1953,6 +2018,7 @@ fn bot_messages() -> Vec<MessageRecord> {
                 {"type": "Action.Submit", "title": "Watch page", "data": {"action": "watch"}},
                 {"type": "Action.Submit", "title": "Stop watching", "data": {"action": "unwatch"}},
                 {"type": "Action.Submit", "title": "Settings", "data": {"msteams": {"type": "task/fetch"}}},
+                {"type": "Action.Submit", "title": "Open page", "data": {"msteams": {"type": "task/fetch"}, "dialog": "page"}},
                 {"type": "Action.ToggleVisibility", "title": "Owner notes", "targetElements": ["owner-note"]},
                 {"type": "Action.ShowCard", "title": "Details", "card": {"body": [
                     {"type": "TextBlock", "wrap": true, "text": "Last edited by **Mara Lindqvist** on Tuesday."}
@@ -2022,6 +2088,10 @@ fn bot_messages() -> Vec<MessageRecord> {
         at(0, 16, 7),
         &full_width_card(),
     ));
+    messages.push(bot_answer());
+    if std::env::var_os("TEAMS_DEMO_POLICY_MARKS").is_some() {
+        messages.extend(marked_messages());
+    }
     messages
 }
 
@@ -2100,6 +2170,119 @@ fn connector_card() -> serde_json::Value {
     })
 }
 
+/// Messages that a rule of the organization blocked or warns about, for a look at them.
+fn marked_messages() -> Vec<MessageRecord> {
+    let all = [
+        (PolicyRule::Organization, true),
+        (PolicyRule::FileType, true),
+        (PolicyRule::HarmfulLink, false),
+        (PolicyRule::Phishing, false),
+    ];
+    let senders = [(PRIYA_ID, "Priya Nair"), (DEMO_USER_ID, DEMO_USER_NAME)];
+    let mut minute = 30;
+    let mut messages = Vec::new();
+    for sender in senders {
+        for (rule, blocked) in all {
+            let mark = PolicyMark {
+                rule,
+                blocked,
+                reported: false,
+                has_case: rule == PolicyRule::Organization,
+            };
+            let attachments = serde_json::json!([{
+                "content_type": POLICY_MARK_TYPE,
+                "name": null,
+                "url": null,
+                "text": null,
+                "content": serde_json::to_string(&mark).unwrap(),
+            }]);
+            messages.push(with_attachments(
+                message(
+                    BOT_CHAT,
+                    &format!("marked-{minute}"),
+                    None,
+                    sender,
+                    at(0, 16, minute),
+                    "<p>Please look at the list before Friday.</p>",
+                    "[]",
+                    false,
+                ),
+                &attachments.to_string(),
+            ));
+            minute += 1;
+        }
+    }
+    messages
+}
+
+/// An answer with the label, the sensitivity and the sources that Teams shows for AI.
+fn bot_answer() -> MessageRecord {
+    const ID: &str = "answer";
+    let source = |number: u32| {
+        format!("<a href=\"{CITATION_LINK_PREFIX}{BOT_CHAT}|{ID}|{number}\">[{number}]</a>")
+    };
+    let notes = BotNotes {
+        ai: true,
+        only_me: true,
+        sensitivity: Some(BotSensitivity {
+            title: "Confidential".to_owned(),
+            description: Some("Only for people at Contoso".to_owned()),
+        }),
+        citations: vec![
+            Citation {
+                number: 1,
+                title: "Release handbook".to_owned(),
+                excerpt: Some(
+                    "The code freeze starts two weeks before a release. Only fixes for blockers go in after that."
+                        .to_owned(),
+                ),
+                link: Some("https://contoso.sharepoint.com/release-handbook".to_owned()),
+            },
+            Citation {
+                number: 2,
+                title: "Notes of the release meeting".to_owned(),
+                excerpt: None,
+                link: None,
+            },
+        ],
+        replies: ["Remind me on Wednesday", "Show the open changes"]
+            .map(|text| SuggestedReply {
+                title: text.to_owned(),
+                text: text.to_owned(),
+            })
+            .into(),
+        replies_for: None,
+        feedback: Some(FeedbackForm::Teams),
+    };
+    let attachments = serde_json::json!([{
+        "content_type": BOT_NOTES_TYPE,
+        "name": null,
+        "url": null,
+        "text": null,
+        "content": serde_json::to_string(&notes).unwrap(),
+    }]);
+    let mut record = with_attachments(
+        message(
+            BOT_CHAT,
+            ID,
+            None,
+            ("", BOT_NAME),
+            at(0, 16, 20),
+            &format!(
+                "<p>The code freeze starts two weeks before the release {}. The next one is on Thursday {}.</p>",
+                source(1),
+                source(2)
+            ),
+            "[]",
+            false,
+        ),
+        &attachments.to_string(),
+    );
+    record.sender_id = None;
+    record.sender_application_id = Some(BOT_ID.to_owned());
+    record
+}
+
 fn bot_card_message(id: &str, time: DateTime<Utc>, card: &serde_json::Value) -> MessageRecord {
     let attachments = serde_json::json!([{
         "content_type": "application/vnd.microsoft.card.adaptive",
@@ -2163,22 +2346,49 @@ fn input_card() -> serde_json::Value {
     })
 }
 
+pub fn workflow_templates() -> teams_core::WorkflowTemplates {
+    let named = |titles: &[&str]| -> Vec<teams_core::WorkflowTemplate> {
+        let template = |title: &&str| teams_core::WorkflowTemplate {
+            id: (*title).to_owned(),
+            title: (*title).to_owned(),
+            icons: Vec::new(),
+            page_url: "https://example.com/workflow".to_owned(),
+        };
+        titles.iter().map(template).collect()
+    };
+    let notify = [
+        "Notify when a new file is added",
+        "Notify when a task is completed",
+        "Post a message when a form is answered",
+    ];
+    let digest = ["Post a list of open tasks every morning"];
+    let more = ["Send a reminder for this meeting", "Start an approval"];
+    teams_core::WorkflowTemplates {
+        notify: named(&notify),
+        digest: named(&digest),
+        all: named(&[&more[..], &notify, &digest].concat()),
+    }
+}
+
 fn bot_app() -> ChatApp {
     ChatApp {
         app_id: "demo-app-wiki".to_owned(),
         name: BOT_APP_NAME.to_owned(),
         short_description: Some("Finds and updates wiki pages from the chat.".to_owned()),
         bot_ids: vec![BOT_ID.to_owned()],
-        small_image_url: None,
+        icon_url: None,
         accent_color: None,
         web_application_resource: None,
-        valid_domains: Vec::new(),
+        // The demo page dialog shows example.com.
+        valid_domains: vec!["example.com".to_owned()],
     }
 }
 
 pub async fn card_answer(task: CardTask) -> CardAnswer {
     tokio::time::sleep(CARD_ANSWER_DELAY).await;
     let data = match task {
+        CardTask::Feedback(..) => return Ok((CardActionOutcome::Sent, None)),
+        CardTask::FeedbackForm(_) => return Err("Not supported".to_owned()),
         CardTask::Submit(_) => {
             return Ok((
                 CardActionOutcome::Message("Settings saved".into()),
@@ -2190,12 +2400,13 @@ pub async fn card_answer(task: CardTask) -> CardAnswer {
             None => return Err("Not supported".to_owned()),
         },
     };
-    let outcome = if data.pointer("/data/type").and_then(|kind| kind.as_str()) == Some("task/fetch")
-    {
+    let outcome = if data.pointer("/data/dialog").and_then(|kind| kind.as_str()) == Some("page") {
+        CardActionOutcome::Dialog(page_dialog())
+    } else if data.pointer("/data/type").and_then(|kind| kind.as_str()) == Some("task/fetch") {
         CardActionOutcome::Dialog(TaskDialog {
             title: None,
-            width: 520,
-            height: 300,
+            width: chatsvc::DialogLength::Pixels(520),
+            height: chatsvc::DialogLength::Pixels(300),
             kind: TaskDialogKind::Card(settings_card().to_string()),
         })
     } else if data.get("action").and_then(|action| action.as_str()) == Some("unwatch") {
@@ -2212,6 +2423,19 @@ pub async fn refresh_answer() -> CardAnswer {
         CardActionOutcome::ReplaceCard(crate::demo_cards::refreshed_card().to_string()),
         Some((bot_app(), BOT_ID.to_owned())),
     ))
+}
+
+/// A dialog with the app's web page, drawn in the main window on Windows.
+fn page_dialog() -> TaskDialog {
+    TaskDialog {
+        title: Some("Release checklist".to_owned()),
+        width: chatsvc::DialogLength::Large,
+        height: chatsvc::DialogLength::Large,
+        kind: TaskDialogKind::Url {
+            url: "https://example.com/".to_owned(),
+            fallback_url: "https://example.com/".to_owned(),
+        },
+    }
 }
 
 fn settings_card() -> serde_json::Value {
@@ -2808,6 +3032,12 @@ fn unread_messages() -> Vec<MessageRecord> {
             at(1, 17, 26),
             "<p>I sent the list this morning.</p>",
         ),
+        (
+            "u2-r3",
+            mara,
+            at(0, 12, 20),
+            "<p>IT has the list. They start with the first ten today.</p>",
+        ),
     ]
     .map(|(id, sender, time, html)| {
         message(UNREAD_CHAT, id, Some("u2"), sender, time, html, "[]", false)
@@ -2882,15 +3112,30 @@ fn demo_channel_tabs(channel_id: &str) -> Vec<ChannelTabRecord> {
     tabs
 }
 
+fn demo_access(channel: &ChannelRecord) -> store::ChannelAccess {
+    let archived = std::env::var(ARCHIVED_CHANNEL_VARIABLE).is_ok_and(|id| id == channel.id);
+    let lock = archived.then_some(store::ChannelLock::ChannelArchived);
+    store::ChannelAccess {
+        can_leave: channel.name == DEMO_PRIVATE_CHANNEL,
+        post_lock: lock,
+        reply_lock: lock,
+    }
+}
+
 fn demo_team_layout(channels: &[ChannelRecord]) -> Vec<TeamLayoutRecord> {
     DEMO_TEAM_ORDER
         .iter()
         .map(|team_id| TeamLayoutRecord {
             copy_blocked: false,
             rights: store::TeamRights {
+                owner: *team_id == "demo-team-1",
+                edit_channel: *team_id == "demo-team-1",
+                delete_channel: *team_id == "demo-team-1",
                 add_channel: true,
                 add_private_channel: true,
+                add_shared_channel: true,
                 leave: true,
+                add_workflow: true,
                 ..Default::default()
             },
             team_id: (*team_id).to_owned(),
@@ -2904,6 +3149,8 @@ fn demo_team_layout(channels: &[ChannelRecord]) -> Vec<TeamLayoutRecord> {
                     general: channel.name == "General",
                     hidden: channel.id == DEMO_HIDDEN_CHANNEL,
                     threaded: channel.id == DEMO_THREADS_CHANNEL,
+                    external_members: channel.id == DEMO_SHARED_CHANNEL,
+                    access: demo_access(channel),
                     tabs: demo_channel_tabs(&channel.id),
                     notifications: DEMO_CHANNEL_NOTIFICATIONS
                         .iter()
@@ -2933,6 +3180,36 @@ const ROLLOUT_REPLIES: [(&str, &str); 12] = [
     (PRIYA_ID, "Rollback steps are in the runbook."),
     (LEA_ID, "All green from QA. Go for Friday."),
 ];
+
+fn partner_channel_messages() -> Vec<MessageRecord> {
+    let post = |id: &str, sender, minute, html: &str| {
+        let time = at(0, 11, minute);
+        message(
+            DEMO_SHARED_CHANNEL,
+            id,
+            None,
+            sender,
+            time,
+            html,
+            "[]",
+            false,
+        )
+    };
+    vec![
+        post(
+            "p1",
+            (MARA_ID, "Mara Lindqvist"),
+            5,
+            "<p>The shared plan for the pilot is in the Files tab.</p>",
+        ),
+        post(
+            "p2",
+            (TOBIAS_ID, "Tobias Klein"),
+            20,
+            "<p>Thanks, we will add our dates this week.</p>",
+        ),
+    ]
+}
 
 fn channel_messages() -> Vec<MessageRecord> {
     let channel = "demo-channel-1-1";
@@ -3141,6 +3418,26 @@ fn threads_channel_messages() -> Vec<MessageRecord> {
             mara,
             at(1, 15, 10),
             "Latency is back under 300 ms.",
+        ),
+        post(
+            "i6",
+            lea,
+            at(1, 13, 40),
+            "The nightly backup failed again. Does anyone know why?",
+        ),
+        reply(
+            "i6r1",
+            "i6",
+            mara,
+            at(1, 13, 55),
+            "The disk was full, I cleared the old snapshots.",
+        ),
+        reply(
+            "i6r2",
+            "i6",
+            jonas,
+            at(1, 14, 1),
+            "I will add an alert for it.",
         ),
         post(
             "i3",
@@ -3684,6 +3981,67 @@ pub fn joinable_teams(query: &str) -> Vec<teams_core::JoinableTeam> {
     .collect()
 }
 
+pub fn team_tags() -> Vec<teams_core::TeamTag> {
+    [("Design", 3), ("On call", 2), ("Release", 4)]
+        .into_iter()
+        .map(|(name, count)| teams_core::TeamTag {
+            tag_id: name.to_lowercase(),
+            tag_name: name.to_owned(),
+            member_count: Some(count),
+            version: Some(1),
+        })
+        .collect()
+}
+
+pub fn tag_people(tag_id: &str) -> Vec<String> {
+    let (skipped, count) = match tag_id {
+        "design" => (1, 3),
+        "on call" => (3, 2),
+        "release" => (0, 4),
+        _ => (0, 0),
+    };
+    team_members()
+        .into_iter()
+        .filter_map(|member| member.user_id)
+        .skip(skipped)
+        .take(count)
+        .collect()
+}
+
+pub fn join_candidates() -> Vec<teams_core::JoinCandidate> {
+    [
+        (
+            "Nora Feldmann",
+            "Data Analyst",
+            "Hamburg",
+            Some(DEMO_USER_NAME),
+        ),
+        ("Paul Winter", "Field Engineer", "Leipzig", None),
+        ("Lea Brandt", "UX Researcher", "Vienna", None),
+    ]
+    .into_iter()
+    .map(
+        |(name, job_title, location, sponsor)| teams_core::JoinCandidate {
+            user_mri: format!("8:orgid:demo-{name}"),
+            user_id: format!("demo-{name}"),
+            name: name.into(),
+            job_title: Some(job_title.into()),
+            location: Some(location.into()),
+            sponsors: sponsor.map(Into::into).into_iter().collect(),
+        },
+    )
+    .collect()
+}
+
+pub fn channel_description(channel_id: &str) -> String {
+    match channel_id {
+        "demo-channel-1-1" => {
+            "News for everyone who works on the product: releases, plans and dates.".to_owned()
+        }
+        _ => String::new(),
+    }
+}
+
 pub fn team_members() -> Vec<crate::manage_team::TeamMember> {
     std::iter::once((DEMO_USER_ID, DEMO_USER_NAME, DEMO_USER_EMAIL))
         .chain(
@@ -3706,6 +4064,14 @@ pub fn team_members() -> Vec<crate::manage_team::TeamMember> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_demo_page_dialog_is_on_the_bot_apps_domains() {
+        let TaskDialogKind::Url { url, .. } = super::page_dialog().kind else {
+            panic!("the page dialog shows a url");
+        };
+        assert!(super::bot_app().allows_task_url(&url));
+    }
+
     use super::*;
 
     #[test]

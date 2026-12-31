@@ -1,6 +1,8 @@
 use super::*;
+use app_ui_kit::spoken::{SpokenControl as _, joined, read_news};
 
 use app_ui_kit::render::elements::emoji_text;
+use app_ui_kit::render::hooks::open_link;
 
 use super::BUTTON_ICON_SCALE;
 use super::COMPOSER_ACTIONS_TAG;
@@ -17,22 +19,28 @@ use super::SEND_DIVIDER_HEIGHT;
 use super::STACKED_ACTIONS_WIDTH;
 
 use super::super::actions::{
-    COMPOSER_KEY_CONTEXT, DeleteTable, DeleteTableColumn, DeleteTableRow, EditLastMessage,
-    EditLink, InsertTableColumnLeft, InsertTableColumnRight, InsertTableLine, InsertTableRowAbove,
-    InsertTableRowBelow, PastePlainText, RemoveTableLine, ScheduleSend, SetHeading1, SetHeading2,
-    SetHeading3, SetParagraph, ToggleBold, ToggleCode, ToggleCodeBlock, ToggleFormatBar,
-    ToggleItalic, ToggleQuote, ToggleStrike, ToggleSubscript, ToggleSuperscript, ToggleUnderline,
+    AttachFile, COMPOSER_KEY_CONTEXT, DeleteTable, DeleteTableColumn, DeleteTableRow,
+    EditLastMessage, EditLink, InsertTableColumnLeft, InsertTableColumnRight, InsertTableLine,
+    InsertTableRowAbove, InsertTableRowBelow, PastePlainText, RemoveTableLine, ScheduleSend,
+    SetHeading1, SetHeading2, SetHeading3, SetParagraph, ToggleBold, ToggleBulletedList,
+    ToggleCode, ToggleCodeBlock, ToggleFormatBar, ToggleImportant, ToggleItalic,
+    ToggleNumberedList, ToggleQuote, ToggleStrike, ToggleSubscript, ToggleSuperscript,
+    ToggleUnderline,
 };
-use super::super::attachment_tray::{inline_preview, render_tray};
+use super::super::attachment_tray::{
+    AccessAction, AltButton, Destination, PreviewImage, inline_preview, render_tray,
+};
 use super::super::format_toolbar::{self};
 use super::super::link_preview::{draft_link, link_preview_card, meeting_join_chip};
 use super::super::shortcuts::{
     ScrollMessagesPageDown, ScrollMessagesPageUp, ScrollMessagesToBottom, ScrollMessagesToTop,
 };
 use super::super::widgets::{icon, symbol};
+use super::alt_text;
 use super::code_language::is_code_header_token;
 use super::rule::{is_rule_token, render_rule_token};
 use super::table::{SelectTableLine, TableKey, TableLineMenu, is_table_token};
+use super::toolbar;
 use crate::i18n::{platform_keys, tr, tr_with};
 use crate::runtime;
 use crate::scheduled_rows::scheduled_label;
@@ -133,6 +141,7 @@ impl Composer {
             self.fetch_link_preview(url, cx);
         }
         self.link.meeting = meeting;
+        self.check_link_access(cx);
         cx.notify();
     }
     pub(super) fn fetch_link_preview(&mut self, url: String, cx: &mut Context<Self>) {
@@ -278,6 +287,7 @@ impl Composer {
                 .child(
                     div()
                         .id("edit-close")
+                        .button_named(tr("common.cancel"))
                         .size(px(28.))
                         .flex_none()
                         .flex()
@@ -334,6 +344,7 @@ impl Composer {
                 .child(
                     div()
                         .id(("reply-close", index))
+                        .button_named(joined([tr("common.remove"), reply.author.clone()]))
                         .size(px(28.))
                         .flex_none()
                         .flex()
@@ -343,7 +354,7 @@ impl Composer {
                         .cursor_pointer()
                         .hover(|button| button.bg(theme::row_hover()))
                         .child(icon(IconName::Close, 14., theme::text_muted()))
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_press(cx.listener(move |this, _, _, cx| {
                             this.retain_replies(|id| id != message_id, cx)
                         })),
                 )
@@ -365,9 +376,11 @@ impl Render for Composer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.input.focus_handle(cx).contains_focused(window, cx);
         let can_send = self.can_send(cx);
-        let can_attach = self.editing.is_none();
+        let can_attach = self.can_add_attachments(cx);
         let send = div()
             .id("composer-send")
+            .button_named(tr("common.send"))
+            .aria_disabled(!can_send)
             .debug_selector(|| COMPOSER_SEND_TAG.into())
             .size(px(COMPOSER_BUTTON_SIZE))
             .ml(px(COMPOSER_BUTTON_INSET))
@@ -391,6 +404,11 @@ impl Render for Composer {
         let fun = can_attach.then(|| {
             let picker = self.fun_picker.clone();
             let reset_picker = self.fun_picker.clone();
+            let gif_wanted = self.gif_wanted.clone();
+            let fun_open = self.fun_open.clone();
+            if gif_wanted.get() {
+                fun_open.set(true);
+            }
             Popover::new("composer-fun-popover")
                 .anchor(Anchor::BottomRight)
                 .offset(px(10.))
@@ -408,14 +426,22 @@ impl Render for Composer {
                         .tooltip(tr("composer.emoji_gifs_stickers"))
                         .icon(symbol("mood", COMPOSER_ICON_SIZE, theme::text_muted())),
                 )
+                .open(self.fun_open.get())
                 .on_open_change(move |open, window, cx| {
+                    fun_open.set(*open);
                     if *open {
                         reset_picker.update(cx, |picker, cx| picker.reset(window, cx));
                     }
                 })
-                .content(move |_, _, cx| {
+                .content(move |_, window, cx| {
                     let popover = cx.entity().downgrade();
                     picker.update(cx, |picker, _| picker.set_popover(popover));
+                    if gif_wanted.take() {
+                        let picker = picker.clone();
+                        window.defer(cx, move |window, cx| {
+                            picker.update(cx, |picker, cx| picker.open_gifs(window, cx));
+                        });
+                    }
                     picker.clone()
                 })
         });
@@ -426,6 +452,7 @@ impl Render for Composer {
         let format_toggle = (!markdown_mode && !post_layout).then(|| {
             div()
                 .id("composer-format")
+                .button_named(format_toolbar::toggle_tooltip(format_open))
                 .debug_selector(|| COMPOSER_FORMAT_TAG.into())
                 .size(px(COMPOSER_BUTTON_SIZE))
                 .flex_none()
@@ -455,6 +482,8 @@ impl Render for Composer {
                 .on_click(cx.listener(|this, _, window, cx| this.toggle_format_bar(window, cx)))
         });
         let format_bar = format_open.then(|| self.render_format_bar(window, cx));
+        let rewrite_row = self.render_rewrite_panel(cx);
+        let rewriting = rewrite_row.is_some() && !post_layout;
         let table_remove = (!format_open && self.in_table(window, cx))
             .then(|| self.compact_table_remove_button(cx));
         let actions = h_flex()
@@ -463,7 +492,12 @@ impl Render for Composer {
             .gap(px(COMPOSER_BUTTON_INSET))
             .children(format_toggle)
             .children(table_remove)
-            .children(fun)
+            .children(fun.map(|fun| {
+                div()
+                    .flex_none()
+                    .debug_selector(|| "composer/fun".into())
+                    .child(fun)
+            }))
             .children(attach)
             .children(self.render_voice_button(cx))
             .children(self.render_rewrite_button(cx))
@@ -489,7 +523,9 @@ impl Render for Composer {
         let stacked = !post_layout && (right_footer || narrow);
         let extra_input_width = self.extra_input_width.clone();
         let mut send = Some(send);
-        let (row_actions, stacked_actions, post_footer) = if post_layout {
+        let (row_actions, stacked_actions, post_footer) = if rewriting {
+            (None, None, None)
+        } else if post_layout {
             (
                 None,
                 None,
@@ -500,7 +536,7 @@ impl Render for Composer {
         } else {
             (Some(actions.ml(px(COMPOSER_BUTTON_INSET))), None, None)
         };
-        if !stacked || !right_footer {
+        if rewriting || !stacked || !right_footer {
             extra_input_width.set(px(0.));
         }
         let post_header = self.render_post_header(cx);
@@ -584,12 +620,23 @@ impl Render for Composer {
                         .read_with(cx, |this, _| this.tray.image(id))
                         .ok()
                         .flatten();
+                    let alt = matches!(preview, Some(PreviewImage::Inline { .. })).then(|| {
+                        let composer = tokens_composer.clone();
+                        let written = composer.read_with(cx, |this, _| this.tray.alt(id).is_some());
+                        AltButton {
+                            written: written.unwrap_or(false),
+                            open: Rc::new(move |window, cx| {
+                                alt_text::open_alt_text(&composer, id, window, cx)
+                            }),
+                        }
+                    });
                     let remove_composer = tokens_composer.clone();
                     return inline_preview(
                         id,
                         preview,
                         context.available_width(),
                         context.is_selected(),
+                        alt,
                         Rc::new(move |window, cx| {
                             remove_composer
                                 .update(cx, |this, cx| this.remove_image_token(id, window, cx))
@@ -611,23 +658,25 @@ impl Render for Composer {
                     .child(context.token().label().clone())
                     .into_any_element()
             });
+        let in_chat = self.destination(cx) == Destination::Chat;
+        let choose_access: Option<AccessAction<Self>> = in_chat.then_some(Self::choose_file_access);
         let tray = can_attach
             .then(|| {
                 render_tray(
                     &self.tray,
                     Self::remove_attachment,
                     Self::retry_attachment,
+                    choose_access,
                     cx,
                 )
             })
             .flatten();
         let notice = self.tray.notice().filter(|_| can_attach).map(|notice| {
-            div()
+            read_news("composer-notice", notice.to_owned())
                 .w_full()
                 .mb(px(6.))
                 .text_size(theme::text_small())
                 .text_color(theme::amber())
-                .child(notice.to_owned())
         });
         let composer_bounds = self.composer_bounds.clone();
         let bounds_composer = cx.weak_entity();
@@ -643,6 +692,9 @@ impl Render for Composer {
         } else {
             (20., 0., 16.)
         };
+        let enter_hint = self.render_enter_hint(cx);
+        // The hint takes the place of the space below the box.
+        let bottom = if enter_hint.is_some() { 0. } else { bottom };
         v_flex()
             .w_full()
             .flex_none()
@@ -701,6 +753,15 @@ impl Render for Composer {
             .on_action(
                 cx.listener(|this, action: &spelling::AddToDictionary, _, cx| {
                     this.add_to_dictionary(action, cx)
+                }),
+            )
+            .on_action(|action: &toolbar::OpenDraftLink, _, cx| open_link(&action.url, cx))
+            .on_action(cx.listener(|this, _: &toolbar::EditDraftLink, window, cx| {
+                this.open_link_editor(window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &toolbar::RemoveDraftLink, window, cx| {
+                    this.remove_link(window, cx)
                 }),
             )
             .on_action(cx.listener(|this, _: &InsertTableRowAbove, window, cx| {
@@ -762,6 +823,24 @@ impl Render for Composer {
                     this.toggle_lines(LineKind::Quote, window, cx)
                 }
             }))
+            .on_action(cx.listener(|this, _: &ToggleNumberedList, window, cx| {
+                if !this.cell_has_focus(window, cx) {
+                    this.toggle_lines(LineKind::Numbered(0), window, cx)
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ToggleBulletedList, window, cx| {
+                if !this.cell_has_focus(window, cx) {
+                    this.toggle_lines(LineKind::Bullet(0), window, cx)
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ToggleImportant, window, cx| {
+                this.toggle_important(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &AttachFile, window, cx| {
+                if !this.files_refused(cx) {
+                    this.open_picker(window, cx)
+                }
+            }))
             .capture_action(cx.listener(|this, _: &Undo, window, cx| {
                 if this.side_input_focused(window, cx) {
                     return;
@@ -800,7 +879,7 @@ impl Render for Composer {
                     }
                 } else if this.link_editor.is_some() {
                 } else if this.schedule.is_some() {
-                    this.move_schedule_highlight(-1, window, cx);
+                    this.move_schedule_highlight(-1, cx);
                     cx.stop_propagation();
                 } else if this.popup_takes_up(cx) {
                     this.move_highlight(-1, cx);
@@ -840,7 +919,7 @@ impl Render for Composer {
                     }
                 } else if this.link_editor.is_some() {
                 } else if this.schedule.is_some() {
-                    this.move_schedule_highlight(1, window, cx);
+                    this.move_schedule_highlight(1, cx);
                     cx.stop_propagation();
                 } else if this.popup_is_open() {
                     this.move_highlight(1, cx);
@@ -877,10 +956,7 @@ impl Render for Composer {
                 } else if !action.secondary && this.break_line(action.shift, window, cx) {
                     cx.stop_propagation();
                 } else if enter_starts_line(
-                    enter_behavior(
-                        this.app.read(cx).account_chat_settings().enter_key,
-                        this.format_bar_open() && !this.app.read(cx).markdown_mode,
-                    ),
+                    this.current_enter_behavior(cx),
                     action.shift,
                     action.secondary,
                 ) {
@@ -904,6 +980,9 @@ impl Render for Composer {
                 if this.table_key(TableKey::Next, window, cx) {
                     cx.stop_propagation();
                 } else if this.link_editor.is_some() {
+                    if this.step_link_field(false, window, cx) {
+                        cx.stop_propagation();
+                    }
                 } else if this.popup_row_is_highlighted() {
                     this.accept_popup(window, cx);
                     cx.stop_propagation();
@@ -916,6 +995,7 @@ impl Render for Composer {
                     return;
                 }
                 if this.table_key(TableKey::Previous, window, cx)
+                    || this.step_link_field(true, window, cx)
                     || (this.link_editor.is_none() && this.indent(true, window, cx))
                 {
                     cx.stop_propagation();
@@ -977,6 +1057,14 @@ impl Render for Composer {
                 }
             }))
             .capture_action(cx.listener(|this, _: &Escape, window, cx| {
+                if this.fun_picker.read(cx).is_open(cx) {
+                    let picker = this.fun_picker.clone();
+                    if picker.update(cx, |picker, cx| picker.escape(window, cx)) {
+                        this.focus(window, cx);
+                        cx.stop_propagation();
+                    }
+                    return;
+                }
                 if this.table_picker.take().is_some()
                     || this.table_menu.take().is_some()
                     || this.close_format_menu(cx)
@@ -1002,7 +1090,10 @@ impl Render for Composer {
                     cx.stop_propagation();
                     return;
                 }
-                if this.close_rewrite() {
+                if this.rewrite.open {
+                    if !std::mem::take(&mut this.rewrite.adjust_menu) {
+                        this.leave_rewrite(window, cx);
+                    }
                     cx.notify();
                     cx.stop_propagation();
                     return;
@@ -1034,9 +1125,10 @@ impl Render for Composer {
             .children(self.render_reply_strips(cx))
             .children(self.render_edit_strip(cx))
             .children(self.render_urgent_banner(cx))
-            .children(self.render_audience_hint())
+            .children(self.render_audience_hint(cx))
             .children(self.render_meeting_chip())
             .children(self.render_link_preview(cx))
+            .children(self.render_link_access(cx))
             .child(
                 div()
                     .relative()
@@ -1052,7 +1144,6 @@ impl Render for Composer {
                     .children(self.render_plus_menu(cx))
                     .children(self.render_attach_menu(cx))
                     .children(self.cloud_picker.as_ref().map(|(picker, _)| picker.clone()))
-                    .children(self.render_rewrite_panel(cx))
                     .child(
                         v_flex()
                             .debug_selector(|| COMPOSER_BOX_TAG.into())
@@ -1063,6 +1154,8 @@ impl Render for Composer {
                             .border_1()
                             .border_color(if focused {
                                 theme::accent()
+                            } else if theme::shade() == theme::Shade::HighContrast {
+                                theme::border_strong()
                             } else {
                                 transparent_black()
                             })
@@ -1101,6 +1194,18 @@ impl Render for Composer {
                                     })
                                     .py(px(COMPOSER_BUTTON_INSET))
                                     .px(px(COMPOSER_BUTTON_INSET))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, window, cx| {
+                                            if window.default_prevented() {
+                                                return;
+                                            }
+                                            window.prevent_default();
+                                            if !this.has_focus(window, cx) {
+                                                this.focus(window, cx);
+                                            }
+                                        }),
+                                    )
                                     .child(
                                         div()
                                             .debug_selector(|| COMPOSER_INPUT_TAG.into())
@@ -1129,10 +1234,21 @@ impl Render for Composer {
                                             .child(input),
                                     )
                                     .children(row_actions)
-                                    .when_some(send.filter(|_| !post_layout), |row, send| {
-                                        row.child(send_divider()).child(send)
-                                    }),
+                                    .when_some(
+                                        send.take_if(|_| !post_layout && !rewriting),
+                                        |row, send| row.child(send_divider()).child(send),
+                                    ),
                             )
+                            .children(rewrite_row.map(|row| {
+                                h_flex()
+                                    .w_full()
+                                    .items_end()
+                                    .gap(px(COMPOSER_BUTTON_INSET))
+                                    .px(px(COMPOSER_BUTTON_INSET))
+                                    .pb(px(COMPOSER_BUTTON_INSET))
+                                    .child(row)
+                                    .children(send.filter(|_| !post_layout))
+                            }))
                             .children(stacked_actions.map(|(actions, send)| {
                                 h_flex()
                                     .debug_selector(|| COMPOSER_STACKED_ACTIONS_TAG.into())
@@ -1150,7 +1266,7 @@ impl Render for Composer {
                                     .when(right_footer, |row| {
                                         row.on_children_prepainted(move |children, window, cx| {
                                             if let [_, actions, .., send] = children.as_slice() {
-                                                let reserved = send.right() - actions.left()
+                                                let reserved = send.union(actions).size.width
                                                     + px(COMPOSER_BUTTON_INSET);
                                                 if extra_input_width.replace(reserved) != reserved {
                                                     let composer = footer_composer.clone();
@@ -1167,5 +1283,6 @@ impl Render for Composer {
                     ),
             )
             .children(self.render_paste_hint())
+            .children(enter_hint)
     }
 }

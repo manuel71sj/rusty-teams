@@ -1,5 +1,5 @@
 use app_ui_kit::settings_rows::switch;
-use calling::SPOKEN_LANGUAGES;
+use app_ui_kit::spoken::{SpokenControl as _, read_heading, read_text};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::{Dialog, DialogFooter};
@@ -10,11 +10,12 @@ use gpui_kit::*;
 
 use super::call_extras::confirm_record_action;
 use super::call_transcript::TranscriptPanel;
+use super::spoken_language::{language_section, language_select, on_language};
 use super::widgets::icon;
 use crate::app_state::AppState;
 use crate::call::{
-    CallModel, CaptionAttribution, CaptionPosition, CaptionSize, RecordBlock, RecordFeature,
-    record_actions,
+    CallModel, CaptionAttribution, CaptionColor, CaptionHeight, CaptionPosition, CaptionSize,
+    RecordBlock, RecordFeature, record_actions,
 };
 use crate::i18n::tr;
 use crate::theme;
@@ -90,6 +91,7 @@ fn blocked_items(
 ) -> PopupMenu {
     let label: SharedString = label.into();
     let reason = block.reason(feature);
+    let spoken_label = label.clone();
     let title = PopupMenuItem::element(move |_, _| {
         h_flex()
             .w(px(BLOCKED_WIDTH))
@@ -100,6 +102,7 @@ fn blocked_items(
                 row.child(icon(IconName::Lock, LOCK_SIZE, theme::text_muted()))
             })
     })
+    .aria_label(spoken_label)
     .disabled(true);
     let detail = PopupMenuItem::element(move |_, _| {
         div()
@@ -109,6 +112,7 @@ fn blocked_items(
             .text_color(theme::text_faint())
             .child(reason)
     })
+    .aria_label(reason)
     .disabled(true);
     popup = match icon_name {
         Some(icon_name) => popup
@@ -151,8 +155,10 @@ fn choice_chip(
     } else {
         (theme::surface_raised(), theme::text())
     };
+    let tag = id.clone();
     div()
         .id(ElementId::Name(id.into()))
+        .debug_selector(move || tag)
         .h(px(CHIP_HEIGHT))
         .px(px(12.))
         .flex()
@@ -165,12 +171,19 @@ fn choice_chip(
             chip.hover(|chip| chip.bg(theme::row_hover()))
         })
         .cursor_pointer()
+        .role(Role::RadioButton)
+        .aria_label(label.to_owned())
+        .aria_toggled(Toggled::from(selected))
+        .aria_selected(selected)
         .child(label.to_owned())
-        .on_click(move |_, _, cx| on_click(cx))
+        .on_press(move |_, _, cx| on_click(cx))
 }
 
-fn section(title: String, chips: Vec<Stateful<Div>>) -> Div {
+fn section(title: String, chips: Vec<Stateful<Div>>) -> Stateful<Div> {
     v_flex()
+        .id(title.clone())
+        .role(Role::RadioGroup)
+        .aria_label(title.clone())
         .gap(px(8.))
         .child(
             div()
@@ -180,6 +193,89 @@ fn section(title: String, chips: Vec<Stateful<Div>>) -> Div {
                 .child(title),
         )
         .child(h_flex().flex_wrap().gap(px(8.)).children(chips))
+}
+
+fn color_chips(
+    part: &str,
+    selected: CaptionColor,
+    app: &Entity<AppState>,
+    choose: fn(&mut AppState, CaptionColor, &mut Context<AppState>),
+) -> Vec<Stateful<Div>> {
+    CaptionColor::ALL
+        .into_iter()
+        .map(|color| {
+            let app = app.clone();
+            choice_chip(
+                format!("captions-{part}-{}", color.meta()),
+                color.label(),
+                selected == color,
+                move |cx| app.update(cx, |state, cx| choose(state, color, cx)),
+            )
+        })
+        .collect()
+}
+
+fn attribution_title(text: String) -> Stateful<Div> {
+    read_text("title", text)
+        .text_size(theme::text_label())
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(theme::text())
+}
+
+fn attribution_state(text: String) -> Stateful<Div> {
+    read_text("state", text)
+        .text_size(theme::text_small())
+        .text_color(theme::text_muted())
+}
+
+fn switch_row(
+    id: &'static str,
+    title: String,
+    detail: Option<String>,
+    on: bool,
+    interactive: bool,
+    toggle: impl Fn(&mut App) + 'static,
+) -> Stateful<Div> {
+    h_flex()
+        .id(id)
+        .debug_selector(move || id.into())
+        .role(Role::Switch)
+        .aria_label(title.clone())
+        .when_some(detail.clone(), |row, detail| row.aria_description(detail))
+        .aria_toggled(Toggled::from(on))
+        .aria_disabled(!interactive)
+        .w_full()
+        .px(px(12.))
+        .py(px(10.))
+        .gap(px(12.))
+        .items_center()
+        .rounded(px(8.))
+        .bg(theme::surface_raised())
+        .when(interactive, |row| {
+            row.cursor_pointer()
+                .hover(|row| row.bg(theme::row_hover()))
+                .on_press(move |_, _, cx| toggle(cx))
+        })
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .text_size(theme::text_label())
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::text())
+                        .child(title),
+                )
+                .children(detail.map(|detail| {
+                    div()
+                        .text_size(theme::text_small())
+                        .text_color(theme::text_muted())
+                        .child(detail)
+                })),
+        )
+        .child(switch(on).when(!interactive, |toggle| toggle.opacity(0.5)))
 }
 
 fn attribution_section(
@@ -196,46 +292,20 @@ fn attribution_section(
         } => {
             let detail = tr("settings.calls.identify_me_in_captions_detail");
             let interactive = !saving && !read_only;
-            let row = h_flex()
-                .id("captions-settings-attribution")
-                .w_full()
-                .px(px(12.))
-                .py(px(10.))
-                .gap(px(12.))
-                .items_center()
-                .rounded(px(8.))
-                .bg(theme::surface_raised())
-                .when(interactive, |row| {
-                    let app = app.clone();
-                    row.cursor_pointer()
-                        .hover(|row| row.bg(theme::row_hover()))
-                        .on_click(move |_, _, cx| {
-                            app.update(cx, |state, cx| {
-                                state.set_caption_attribution(!identify_me, cx)
-                            })
-                        })
-                })
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap(px(2.))
-                        .child(
-                            div()
-                                .text_size(theme::text_label())
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme::text())
-                                .child(title),
-                        )
-                        .child(
-                            div()
-                                .text_size(theme::text_small())
-                                .text_color(theme::text_muted())
-                                .child(detail),
-                        ),
-                )
-                .child(switch(identify_me).when(!interactive, |toggle| toggle.opacity(0.5)));
-            row.into_any_element()
+            let app = app.clone();
+            switch_row(
+                "captions-settings-attribution",
+                title,
+                Some(detail),
+                identify_me,
+                interactive,
+                move |cx| {
+                    app.update(cx, |state, cx| {
+                        state.set_caption_attribution(!identify_me, cx)
+                    })
+                },
+            )
+            .into_any_element()
         }
         CaptionAttribution::Loading => v_flex()
             .w_full()
@@ -244,19 +314,8 @@ fn attribution_section(
             .gap(px(2.))
             .rounded(px(8.))
             .bg(theme::surface_raised())
-            .child(
-                div()
-                    .text_size(theme::text_label())
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme::text())
-                    .child(title),
-            )
-            .child(
-                div()
-                    .text_size(theme::text_small())
-                    .text_color(theme::text_muted())
-                    .child(tr("settings.calls.identify_me_loading")),
-            )
+            .child(attribution_title(title))
+            .child(attribution_state(tr("settings.calls.identify_me_loading")))
             .into_any_element(),
         CaptionAttribution::Unknown if connected => v_flex()
             .w_full()
@@ -265,19 +324,8 @@ fn attribution_section(
             .gap(px(2.))
             .rounded(px(8.))
             .bg(theme::surface_raised())
-            .child(
-                div()
-                    .text_size(theme::text_label())
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme::text())
-                    .child(title),
-            )
-            .child(
-                div()
-                    .text_size(theme::text_small())
-                    .text_color(theme::text_muted())
-                    .child(tr("settings.calls.identify_me_loading")),
-            )
+            .child(attribution_title(title))
+            .child(attribution_state(tr("settings.calls.identify_me_loading")))
             .into_any_element(),
         CaptionAttribution::Unknown
         | CaptionAttribution::Unavailable
@@ -296,19 +344,10 @@ fn attribution_section(
                         .flex_1()
                         .min_w_0()
                         .gap(px(2.))
-                        .child(
-                            div()
-                                .text_size(theme::text_label())
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme::text())
-                                .child(title),
-                        )
-                        .child(
-                            div()
-                                .text_size(theme::text_small())
-                                .text_color(theme::text_muted())
-                                .child(tr("settings.calls.identify_me_unavailable")),
-                        ),
+                        .child(attribution_title(title))
+                        .child(attribution_state(tr(
+                            "settings.calls.identify_me_unavailable",
+                        ))),
                 )
                 .child(
                     Button::new("captions-settings-attribution-retry")
@@ -325,49 +364,38 @@ fn attribution_section(
     v_flex()
         .gap(px(8.))
         .child(
-            div()
+            read_heading("speaker-name", tr("calls.record.speaker_name"))
                 .text_size(theme::text_small())
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme::text_muted())
-                .child(tr("calls.record.speaker_name")),
+                .text_color(theme::text_muted()),
         )
         .child(body)
 }
 
 pub fn open_captions_settings(app: &Entity<AppState>, window: &mut Window, cx: &mut App) {
     app.update(cx, |state, cx| state.refresh_caption_attribution(cx));
+    let language = app
+        .read(cx)
+        .call
+        .as_ref()
+        .and_then(|call| call.model.caption_language.clone());
+    let languages = language_select(language.as_deref(), window, cx);
+    let language_app = app.clone();
+    on_language(&languages, cx, move |tag, cx| {
+        language_app.update(cx, |state, cx| state.choose_call_caption_language(tag, cx))
+    });
     let app = app.clone();
     window.open_dialog(cx, move |dialog: Dialog, _, cx| {
         let state = app.read(cx);
-        let language = state
-            .call
-            .as_ref()
-            .and_then(|call| call.model.caption_language.clone());
         let (size, position) = (
             state.call_view.caption_size,
             state.call_view.caption_position,
         );
+        let colors = state.call_view.caption_colors;
         let show_attribution = state.can_configure_caption_attribution();
         let attribution = state.caption_attribution;
         let read_only = state.mode.read_only;
         let connected = state.call_launcher.is_some() || state.mode.demo;
-        let languages = SPOKEN_LANGUAGES
-            .iter()
-            .map(|(tag, label)| {
-                let app = app.clone();
-                let chosen = *tag;
-                choice_chip(
-                    format!("captions-language-{tag}"),
-                    label,
-                    language.as_deref() == Some(tag),
-                    move |cx| {
-                        app.update(cx, |state, cx| {
-                            state.choose_call_caption_language(chosen, cx)
-                        })
-                    },
-                )
-            })
-            .collect();
         let sizes = CaptionSize::ALL
             .iter()
             .map(|choice| {
@@ -378,6 +406,21 @@ pub fn open_captions_settings(app: &Entity<AppState>, window: &mut Window, cx: &
                     choice.label(),
                     size == choice,
                     move |cx| app.update(cx, |state, cx| state.set_call_caption_size(choice, cx)),
+                )
+            })
+            .collect();
+        let height = state.call_view.caption_height;
+        let filter_profanity = state.filters_profanity();
+        let filter_app = app.clone();
+        let heights = CaptionHeight::ALL
+            .into_iter()
+            .map(|choice| {
+                let app = app.clone();
+                choice_chip(
+                    format!("captions-height-{}", choice.meta()),
+                    choice.label(),
+                    height == choice,
+                    move |cx| app.update(cx, |state, cx| state.set_call_caption_height(choice, cx)),
                 )
             })
             .collect();
@@ -396,6 +439,18 @@ pub fn open_captions_settings(app: &Entity<AppState>, window: &mut Window, cx: &
                 )
             })
             .collect();
+        let text_colors = color_chips(
+            "text",
+            colors.text(),
+            &app,
+            AppState::set_call_caption_text_color,
+        );
+        let backgrounds = color_chips(
+            "background",
+            colors.background(),
+            &app,
+            AppState::set_call_caption_background,
+        );
         dialog
             .title(tr("calls.record.captions_settings"))
             .w(px(SETTINGS_WIDTH))
@@ -403,9 +458,24 @@ pub fn open_captions_settings(app: &Entity<AppState>, window: &mut Window, cx: &
                 v_flex()
                     .id("captions-settings")
                     .gap(px(SECTION_GAP))
-                    .child(section(tr("calls.record.spoken_language"), languages))
+                    .child(language_section(&languages))
                     .child(section(tr("calls.record.size"), sizes))
+                    .child(section(tr("calls.record.height"), heights))
                     .child(section(tr("calls.record.position"), positions))
+                    .child(section(tr("composer.format.font_color"), text_colors))
+                    .child(section(tr("calls.record.background_color"), backgrounds))
+                    .child(switch_row(
+                        "captions-settings-filter-profanity",
+                        tr("calls.record.filter_profanity"),
+                        None,
+                        filter_profanity,
+                        !read_only,
+                        move |cx| {
+                            filter_app.update(cx, |state, cx| {
+                                state.save_profanity_filter(!filter_profanity, cx)
+                            })
+                        },
+                    ))
                     .when(show_attribution, |column| {
                         column.child(attribution_section(&app, attribution, read_only, connected))
                     }),

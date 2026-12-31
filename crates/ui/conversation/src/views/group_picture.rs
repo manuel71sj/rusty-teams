@@ -2,15 +2,16 @@ use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use app_ui_kit::spoken::read_news;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::Dialog;
 use gpui_kit::component::{Disableable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use teams_core::{GroupPicture, MAX_GROUP_PICTURE_BYTES};
+use teams_core::{GroupPicture, MAX_GROUP_PICTURE_BYTES, team_avatar_key};
 
-use super::avatar::{photo_avatar, spec_avatar};
+use super::avatar::{photo_avatar, spec_avatar, team_avatar};
 use crate::app_state::AppState;
 use crate::avatar_image::AvatarPhoto;
 use crate::i18n::tr;
@@ -32,6 +33,7 @@ const UNREADABLE: &str = "group_picture.unreadable";
 const DIALOG_WIDTH: f32 = 420.;
 const PREVIEW_SIZE: f32 = 160.;
 const PREVIEW_TOP: f32 = 28.;
+const TEAM_RADIUS: f32 = 24.;
 const BODY_GAP: f32 = 24.;
 const MESSAGE_SIZE: f32 = 12.;
 
@@ -77,9 +79,16 @@ struct Chosen {
     preview: Arc<AvatarPhoto>,
 }
 
+/// Whose picture is changed.
+#[derive(Debug, Clone)]
+pub enum PictureOf {
+    Chat(String),
+    Team(String),
+}
+
 struct GroupPictureForm {
     app: Entity<AppState>,
-    chat_id: String,
+    of: PictureOf,
     chosen: Option<Chosen>,
     problem: Option<&'static str>,
     /// Counts the files chosen; only the last one read is kept, and Save waits for it.
@@ -89,11 +98,11 @@ struct GroupPictureForm {
 }
 
 impl GroupPictureForm {
-    fn new(app: Entity<AppState>, chat_id: String, cx: &mut Context<Self>) -> Self {
+    fn new(app: Entity<AppState>, of: PictureOf, cx: &mut Context<Self>) -> Self {
         let app_changes = cx.observe(&app, |_, _, cx| cx.notify());
         GroupPictureForm {
             app,
-            chat_id,
+            of,
             chosen: None,
             problem: None,
             reads: 0,
@@ -164,9 +173,9 @@ impl GroupPictureForm {
         let Some(chosen) = self.chosen.take() else {
             return;
         };
-        let chat_id = self.chat_id.clone();
-        self.app.update(cx, |state, cx| {
-            state.set_chat_picture(&chat_id, chosen.picture, cx)
+        self.app.update(cx, |state, cx| match &self.of {
+            PictureOf::Chat(chat_id) => state.set_chat_picture(chat_id, chosen.picture, cx),
+            PictureOf::Team(team_id) => state.set_team_picture(team_id, chosen.picture, cx),
         });
         window.close_dialog(cx);
     }
@@ -174,11 +183,15 @@ impl GroupPictureForm {
     fn current_picture(&self, cx: &App) -> AnyElement {
         let app = self.app.read(cx);
         let directory = &app.directory;
-        let chat = app
-            .sidebar
-            .chats
-            .iter()
-            .find(|chat| chat.id == self.chat_id);
+        let chat_id = match &self.of {
+            PictureOf::Chat(chat_id) => chat_id,
+            PictureOf::Team(team_id) => {
+                let photo = directory.avatar(&team_avatar_key(team_id));
+                let name = app.team_name(team_id).unwrap_or_default();
+                return team_avatar(photo, &name, team_id, PREVIEW_SIZE, TEAM_RADIUS);
+            }
+        };
+        let chat = app.sidebar.chats.iter().find(|chat| chat.id == *chat_id);
         let spec = chat.map(|chat| avatar_for(chat, directory.me.as_ref()));
         match spec {
             Some(spec) => spec_avatar(directory, &spec, PREVIEW_SIZE, theme::popup()),
@@ -212,10 +225,9 @@ impl Render for GroupPictureForm {
                     )
                     .when_some(self.problem, |column, problem| {
                         column.child(
-                            div()
+                            read_news("group-picture-problem", tr(problem))
                                 .text_size(px(MESSAGE_SIZE))
-                                .text_color(theme::red_soft())
-                                .child(tr(problem)),
+                                .text_color(theme::red_soft()),
                         )
                     }),
             )
@@ -246,13 +258,16 @@ impl Render for GroupPictureForm {
 /// Teams' group picture dialog: the picture as it is, Upload to choose another, Save to set it.
 pub fn open_group_picture_dialog(
     app: Entity<AppState>,
-    chat_id: String,
+    of: PictureOf,
     window: &mut Window,
     cx: &mut App,
 ) {
-    let form = cx.new(|cx| GroupPictureForm::new(app, chat_id, cx));
+    let form = cx.new(|cx| GroupPictureForm::new(app, of, cx));
     window.open_dialog(cx, move |dialog: Dialog, _, _| {
-        dialog.w(px(DIALOG_WIDTH)).child(form.clone())
+        dialog
+            .accessibility_label(tr(BUTTON_TOOLTIP))
+            .w(px(DIALOG_WIDTH))
+            .child(form.clone())
     });
 }
 

@@ -12,6 +12,12 @@ const TEAMS_QUERY: &str = "isPrefetch=false&enableMembershipSummary=true";
 const WIKI_DEFINITION_ID: &str = "com.microsoft.teamspace.tab.wiki";
 const TAB_URL_KEYS: [&str; 3] = ["websiteUrl", "componentUrl", "url"];
 const OWNER_ROLE: i64 = 2;
+const GUEST_ROLE: i64 = 3;
+const PRIVATE_CHANNEL: i64 = 1;
+const OWNERS_POST: i64 = 2;
+const MODERATORS_POST: i64 = 1;
+const ALL_BUT_GUESTS_POST: i64 = 2;
+const MODERATORS_REPLY: i64 = 1;
 const THREADS_MODALITY: &str = "Conversational";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,6 +39,25 @@ pub struct ChannelLayout {
     pub substrate_group_id: Option<String>,
     /// From Teams' `modality`, not Graph's `layoutType`, which comes back empty.
     pub threaded: bool,
+    /// People of another organization are members, as `membershipSummary` counts them.
+    pub external_members: bool,
+    pub access: ChannelAccess,
+}
+
+/// Why nobody, or not this user, can write in a channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChannelLock {
+    TeamArchived,
+    ChannelArchived,
+    Muted,
+    Moderated,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ChannelAccess {
+    pub can_leave: bool,
+    pub post_lock: Option<ChannelLock>,
+    pub reply_lock: Option<ChannelLock>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -40,9 +65,11 @@ pub struct TeamRights {
     pub owner: bool,
     pub add_channel: bool,
     pub add_private_channel: bool,
+    pub add_shared_channel: bool,
     pub edit_channel: bool,
     pub delete_channel: bool,
     pub leave: bool,
+    pub add_workflow: bool,
 }
 
 /// A team with its channels as Teams lists them, for when Graph `/me/joinedTeams` is refused,
@@ -52,6 +79,8 @@ pub struct ListedTeam {
     /// The group id, as Graph names the team.
     pub id: String,
     pub name: String,
+    /// The id of the General channel, by which the Teams service names the team.
+    pub thread_id: Option<String>,
     /// The user is not in the team, only in shared channels of it. Graph does not list it then.
     pub channel_only: bool,
     pub channels: Vec<ListedChannel>,
@@ -76,13 +105,32 @@ pub struct TeamLayout {
 }
 
 impl<T: CsaTransport> Pins<T> {
-    pub async fn team_layout(&self) -> Result<Vec<TeamLayout>> {
+    async fn teams_body(&self) -> Result<Value> {
         let answer = self
             .transport
             .send(Request::get(format!("{}?{TEAMS_QUERY}", self.base_url)))
             .await?;
         ensure_success(&answer)?;
-        parse_team_layout(&answer.body)
+        Ok(answer.body)
+    }
+
+    pub async fn team_layout(&self) -> Result<Vec<TeamLayout>> {
+        parse_team_layout(&self.teams_body().await?)
+    }
+
+    /// The teams, and of every chat in the same answer whether Teams forbids copying out of it, where it
+    /// tells that.
+    pub async fn teams_and_copy_blocks(&self) -> Result<(Vec<TeamLayout>, Vec<(String, bool)>)> {
+        let body = self.teams_body().await?;
+        Ok((parse_team_layout(&body)?, parse_copy_blocks(&body)))
+    }
+
+    pub async fn confirmed_channel_layout(
+        &self,
+        team: &str,
+        channel: &str,
+    ) -> Result<Option<bool>> {
+        Ok(explicit_layout(&self.teams_body().await?, team, channel))
     }
 
     pub async fn team_listing(&self) -> Result<Vec<ListedTeam>> {
@@ -92,6 +140,36 @@ impl<T: CsaTransport> Pins<T> {
             .await?;
         ensure_success(&answer)?;
         parse_team_listing(&answer.body)
+    }
+}
+
+// The display fallback to Posts on missing modality is not a write acknowledgement.
+fn explicit_layout(body: &Value, team: &str, channel: &str) -> Option<bool> {
+    let found = body["teams"]
+        .as_array()?
+        .iter()
+        .find(|t| t["id"] == team && t["isDeleted"] != true)?["channels"]
+        .as_array()?
+        .iter()
+        .find(|c| c["id"] == channel && c["isDeleted"] != true)?;
+    match found["modality"].as_str()? {
+        THREADS_MODALITY => Some(true),
+        "PostReply" => Some(false),
+        _ => None,
+    }
+}
+
+#[test]
+fn channel_layout_requires_explicit_readback() {
+    for (value, expected) in [
+        ("PostReply", Some(false)),
+        ("Conversational", Some(true)),
+        ("unknown", None),
+    ] {
+        let body = serde_json::json!({"teams":[{"id":"team","channels":[{"id":"c","modality":value},{"id":"legacy"}]}]});
+        assert_eq!(explicit_layout(&body, "team", "c"), expected);
+        assert_eq!(explicit_layout(&body, "team", "legacy"), None);
+        assert_eq!(explicit_layout(&body, "other", "c"), None);
     }
 }
 
@@ -137,6 +215,7 @@ fn listed_team(team: &Value) -> Option<ListedTeam> {
     Some(ListedTeam {
         id,
         name: text(team, "displayName")?,
+        thread_id: general_id,
         channel_only,
         channels,
     })
@@ -159,6 +238,18 @@ pub fn parse_team_layout(body: &Value) -> Result<Vec<TeamLayout>> {
         .and_then(Value::as_array)
         .ok_or_else(|| Error::UnexpectedAnswer("teams missing".into()))?;
     Ok(teams.iter().filter_map(parse_team).collect())
+}
+
+fn parse_copy_blocks(body: &Value) -> Vec<(String, bool)> {
+    body["chats"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|chat| {
+            let id = text(chat, "id")?;
+            Some((id, crate::copy_restriction::told_copy_block(chat)?))
+        })
+        .collect()
 }
 
 fn flag(value: &Value, key: &str) -> Option<bool> {
@@ -215,7 +306,8 @@ pub fn parse_team_rights(team: &Value) -> TeamRights {
     if flag(team, "channelOnlyMember") == Some(true) {
         return TeamRights::default();
     }
-    let owner = team.get("memberRole").and_then(Value::as_i64) == Some(OWNER_ROLE);
+    let role = team.get("memberRole").and_then(Value::as_i64);
+    let (owner, guest) = (role == Some(OWNER_ROLE), role == Some(GUEST_ROLE));
     // A dynamic team takes its members from a rule, nobody can leave it.
     let dynamic = flag(team, "dynamicMembership") == Some(true);
     if flag(team, "isArchived") == Some(true) {
@@ -230,9 +322,61 @@ pub fn parse_team_rights(team: &Value) -> TeamRights {
         owner,
         add_channel: allowed("createTopic"),
         add_private_channel: allowed("isPrivateChannelCreationEnabled"),
+        add_shared_channel: !guest
+            && allowed("createTopic")
+            && allowed("isSharedChannelCreationEnabled"),
         edit_channel: allowed("updateTopic"),
         delete_channel: allowed("deleteTopic"),
         leave: !dynamic,
+        add_workflow: allowed("createIntegration"),
+    }
+}
+
+/// As Teams web reads the same answer: `memberRole`, `isModerator`, `isUserMuted`, `isArchived`,
+/// `channelSettings` and, for General, `teamSettings.generalChannelPosting`.
+fn parse_access(team: &Value, channel: &Value, general: bool) -> ChannelAccess {
+    let number = |value: &Value, key: &str| value.get(key).and_then(Value::as_i64);
+    let shared = flag(channel, "isShared") == Some(true);
+    let private = !shared && number(channel, "channelType") == Some(PRIVATE_CHANNEL);
+    let owns_channel = number(channel, "memberRole") == Some(OWNER_ROLE);
+    let owns = if shared || private {
+        owns_channel
+    } else {
+        number(team, "memberRole") == Some(OWNER_ROLE)
+    };
+    let moderator = owns || flag(channel, "isModerator") == Some(true);
+    let guest =
+        number(channel, "memberRole").or_else(|| number(team, "memberRole")) == Some(GUEST_ROLE);
+    let settings = channel.get("channelSettings").unwrap_or(&Value::Null);
+    let posts_moderated = if general {
+        let posting = (team.get("teamSettings"))
+            .and_then(|settings| number(settings, "generalChannelPosting"));
+        posting == Some(OWNERS_POST) && !owns
+    } else {
+        !moderator
+            && match number(settings, "channelPostPermissions") {
+                Some(MODERATORS_POST) => true,
+                Some(ALL_BUT_GUESTS_POST) => guest,
+                _ => false,
+            }
+    };
+    let replies_moderated = !general
+        && !moderator
+        && number(settings, "channelReplyPermissions") == Some(MODERATORS_REPLY);
+    let lock = if flag(team, "isArchived") == Some(true) {
+        Some(ChannelLock::TeamArchived)
+    } else if flag(channel, "isArchived") == Some(true) {
+        Some(ChannelLock::ChannelArchived)
+    } else if flag(channel, "isUserMuted") == Some(true) {
+        Some(ChannelLock::Muted)
+    } else {
+        None
+    };
+    ChannelAccess {
+        can_leave: private
+            || (shared && (owns_channel || flag(channel, "explicitlyAdded") == Some(true))),
+        post_lock: lock.or(posts_moderated.then_some(ChannelLock::Moderated)),
+        reply_lock: lock.or(replies_moderated.then_some(ChannelLock::Moderated)),
     }
 }
 
@@ -249,7 +393,12 @@ fn parse_team(team: &Value) -> Option<TeamLayout> {
                 .iter()
                 .filter(|channel| flag(channel, "isDeleted") != Some(true))
                 .filter_map(|channel| {
-                    let general = flag(channel, "isGeneral").unwrap_or(false);
+                    // Teams also identifies General by the team's own thread ID.
+                    let general = flag(channel, "isGeneral").unwrap_or_else(|| {
+                        team["id"]
+                            .as_str()
+                            .is_some_and(|id| !id.is_empty() && channel["id"] == id)
+                    });
                     let shown = if general {
                         general_shown
                     } else {
@@ -268,9 +417,16 @@ fn parse_team(team: &Value) -> Option<TeamLayout> {
                         substrate_group_id: channel
                             .get("substrateGroupId")
                             .and_then(Value::as_str)
+                            .filter(|id| !id.trim().is_empty())
                             .map(str::to_owned),
+                        external_members: channel
+                            .get("membershipSummary")
+                            .and_then(|summary| summary.get("externalMemberCount"))
+                            .and_then(Value::as_i64)
+                            .is_some_and(|count| count > 0),
                         threaded: channel.get("modality").and_then(Value::as_str)
                             == Some(THREADS_MODALITY),
+                        access: parse_access(team, channel, general),
                     })
                 })
                 .collect()
@@ -295,6 +451,50 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn a_channel_says_who_may_write_and_leave() {
+        let access = |team: Value, channel: Value| parse_access(&team, &channel, false);
+        let member = json!({"memberRole": 1});
+        let owner = json!({"memberRole": 2});
+        let moderated = json!({
+            "channelType": 0,
+            "channelSettings": {"channelPostPermissions": 1, "channelReplyPermissions": 1},
+        });
+        let locked = access(member.clone(), moderated.clone());
+        assert_eq!(locked.post_lock, Some(ChannelLock::Moderated));
+        assert_eq!(locked.reply_lock, Some(ChannelLock::Moderated));
+        assert_eq!(access(owner, moderated), ChannelAccess::default());
+        let no_guests = json!({
+            "memberRole": 3,
+            "channelSettings": {"channelPostPermissions": 2, "channelReplyPermissions": 0},
+        });
+        let guest = access(json!({"memberRole": 3}), no_guests);
+        assert_eq!(guest.post_lock, Some(ChannelLock::Moderated));
+        assert_eq!(guest.reply_lock, None);
+        let archived = access(json!({"memberRole": 2, "isArchived": true}), json!({}));
+        assert_eq!(archived.reply_lock, Some(ChannelLock::TeamArchived));
+        let channel_archived = access(member.clone(), json!({"isArchived": true}));
+        assert_eq!(
+            channel_archived.post_lock,
+            Some(ChannelLock::ChannelArchived)
+        );
+        for (channel, can_leave) in [
+            (json!({"channelType": 0}), false),
+            (json!({"channelType": 1}), true),
+            (json!({"channelType": 2, "isShared": true}), false),
+            (
+                json!({"channelType": 2, "isShared": true, "explicitlyAdded": true}),
+                true,
+            ),
+        ] {
+            assert_eq!(access(member.clone(), channel).can_leave, can_leave);
+        }
+        let general = json!({"memberRole": 1, "teamSettings": {"generalChannelPosting": 2}});
+        let general = parse_access(&general, &json!({}), true);
+        assert_eq!(general.post_lock, Some(ChannelLock::Moderated));
+        assert_eq!(general.reply_lock, None);
+    }
 
     #[test]
     fn the_listing_keeps_teams_with_a_group_id_and_channels_of_a_known_kind() {
@@ -324,6 +524,7 @@ mod tests {
             [ListedTeam {
                 id: "group-a".into(),
                 name: "Design".into(),
+                thread_id: Some("19:a@thread.tacv2".into()),
                 channel_only: false,
                 channels: vec![
                     ListedChannel {
@@ -363,6 +564,33 @@ mod tests {
     }
 
     #[test]
+    fn a_channel_with_members_of_another_org_is_marked() {
+        let body = json!({"teams": [{"id": "19:a@thread.tacv2", "channels": [
+            {"id": "19:b@thread.tacv2", "membershipSummary": {"externalMemberCount": 1}},
+            {"id": "19:c@thread.tacv2", "membershipSummary": {"externalMemberCount": 0}},
+            {"id": "19:d@thread.tacv2"}
+        ]}]});
+        let layout = parse_team_layout(&body).unwrap();
+        let marked: Vec<bool> = (layout[0].channels.iter())
+            .map(|channel| channel.external_members)
+            .collect();
+        assert_eq!(marked, [true, false, false]);
+    }
+
+    #[test]
+    fn channel_layout_uses_team_thread_when_general_flag_is_omitted() {
+        let body = json!({"teams":[{"id":"thread", "channels":[
+            {"id":"thread"}, {"id":"other","displayName":"General","substrateGroupId":""},
+            {"id":"private","substrateGroupId":"group"}
+        ]}]});
+        let channels = &parse_team_layout(&body).unwrap()[0].channels;
+        assert!(channels[0].general);
+        assert!(!channels[1].general);
+        assert!(channels[1].substrate_group_id.is_none());
+        assert_eq!(channels[2].substrate_group_id.as_deref(), Some("group"));
+    }
+
+    #[test]
     fn general_visibility_follows_the_team_flag_only() {
         let body = json!({"teams": [
             {"id": "19:a@thread.tacv2", "isGeneralChannelFavorite": false, "channels": [
@@ -384,17 +612,22 @@ mod tests {
     #[test]
     fn members_get_the_rights_the_team_settings_grant() {
         let settings = json!({"createTopic": true, "isPrivateChannelCreationEnabled": false,
-            "updateTopic": true, "deleteTopic": false});
+            "isSharedChannelCreationEnabled": true, "updateTopic": true, "deleteTopic": false,
+            "createIntegration": true});
         let member = json!({"memberRole": 1, "teamSettings": settings});
+        let guest = json!({"memberRole": 3, "teamSettings": settings});
+        assert!(!parse_team_rights(&guest).add_shared_channel);
         assert_eq!(
             parse_team_rights(&member),
             TeamRights {
                 owner: false,
                 add_channel: true,
                 add_private_channel: false,
+                add_shared_channel: true,
                 edit_channel: true,
                 delete_channel: false,
                 leave: true,
+                add_workflow: true,
             }
         );
         let owner = json!({"memberRole": 2, "teamSettings": {}});
@@ -458,6 +691,8 @@ mod tests {
                     followed: false,
                     substrate_group_id: None,
                     threaded: false,
+                    external_members: false,
+                    access: Default::default(),
                 },
                 ChannelLayout {
                     channel_id: "19:b@thread.tacv2".into(),
@@ -468,6 +703,8 @@ mod tests {
                     followed: false,
                     substrate_group_id: None,
                     threaded: false,
+                    external_members: false,
+                    access: Default::default(),
                 },
             ]
         );
@@ -569,6 +806,20 @@ mod tests {
             .map(|channel| channel.threaded)
             .collect();
         assert_eq!(threaded, [true, false, false, false]);
+    }
+
+    #[test]
+    fn the_chats_of_the_answer_tell_whether_copying_is_forbidden() {
+        let body = json!({"chats": [
+            {"id": "19:a", "meetingInformation": {"isCopyRestrictionEnforced": true}},
+            {"id": "19:b", "meetingInformation": {"isCopyRestrictionEnforced": false}},
+            {"id": "19:unknown"},
+        ]});
+        assert_eq!(
+            parse_copy_blocks(&body),
+            [("19:a".to_owned(), true), ("19:b".to_owned(), false)]
+        );
+        assert!(parse_copy_blocks(&json!({"teams": []})).is_empty());
     }
 
     #[test]

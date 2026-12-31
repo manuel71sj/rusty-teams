@@ -10,6 +10,7 @@ use tokio::time::{Instant, sleep};
 use crate::app::App;
 use crate::error::{Error, Result};
 use crate::events::{CallReason, TabControl};
+use crate::extensions::Extensions;
 use crate::native::NativeHttp;
 use crate::personal_account::OS_SSO_TOOK_PERSONAL_ACCOUNT;
 use crate::request::{ApiResponse, Method, Outcome, Request, WireRequest, WireResult};
@@ -23,6 +24,9 @@ pub const DEFAULT_ENDPOINT: &str = "http://127.0.0.1:9222";
 pub const PERSONAL_SESSION_WITHDRAWN: &str =
     "the personal session no longer matches the expected account";
 pub const UNSEAL_SCRIPT: &str = include_str!("../assets/unseal.js");
+/// Page function: `[key, entry]` of everything in localStorage, with the sealed entries opened.
+pub static TOKEN_CACHE_SCRIPT: LazyLock<String> =
+    LazyLock::new(|| include_str!("../assets/token_cache.js").replace("__UNSEAL__", UNSEAL_SCRIPT));
 /// Page function: true when Teams web asks the active account to sign in again.
 pub const ASKS_FOR_SIGN_IN_SCRIPT: &str = include_str!("../assets/asks_for_sign_in.js");
 pub(crate) static FETCH_SCRIPT: LazyLock<String> = LazyLock::new(|| {
@@ -121,13 +125,18 @@ impl SessionLifetime {
 
 /// Non-owning publication check for already verified local operations.
 /// No transport, account or access token is retained by this guard.
+#[derive(Clone)]
 pub struct SessionEpochGuard {
     epoch: Weak<AtomicU64>,
     revoked: Weak<AtomicBool>,
     expected_epoch: u64,
+    cache_id: u64,
 }
 
 impl SessionEpochGuard {
+    pub fn expected_key(&self) -> (u64, u64) {
+        (self.cache_id, self.expected_epoch)
+    }
     pub fn is_current(&self) -> bool {
         self.epoch
             .upgrade()
@@ -159,8 +168,11 @@ pub struct Session {
     tenant: Option<Arc<str>>,
     /// Set when a personal account mismatch withdraws this session. Clones share the flag.
     revoked: Arc<AtomicBool>,
+    /// Whether Microsoft ended the login of this session's tenant.
+    pub(crate) login_ended: Arc<crate::login_ended::LoginEnded>,
     /// How many calls hold the tab, over all clones.
     holds: Arc<AtomicUsize>,
+    extensions: Arc<Extensions>,
 }
 
 impl Session {
@@ -194,7 +206,9 @@ impl Session {
             no_token_until: Arc::default(),
             token_waits: Arc::default(),
             revoked: Arc::new(AtomicBool::new(false)),
+            login_ended: Arc::default(),
             holds: Arc::default(),
+            extensions: Arc::default(),
         })
     }
 
@@ -247,7 +261,9 @@ impl Session {
             force_refresh: Arc::new(AtomicUsize::new(0)),
             no_token_until: Arc::default(),
             token_waits: Arc::default(),
+            login_ended: Arc::default(),
             tenant: Some(tenant_id.to_ascii_lowercase().into()),
+            extensions: Arc::default(),
             ..self.clone()
         }
     }
@@ -340,6 +356,204 @@ impl Session {
         strict_content::open_verified(client, self, expected_key, file, &token, stopped).await
     }
 
+    /// Read only caller-visible sharing permissions via the original native
+    /// Graph session. No raw permission payload, signed URL or error body
+    /// leaves the strict projector. No writes, redirect, token fallback or
+    /// scope expansion. Direct ordinary file identity is checked before/after.
+    pub async fn read_library_access_overview(
+        &self,
+        expected_key: (u64, u64),
+        drive: &str,
+        parent: &str,
+        item: &str,
+        name: &str,
+        cancelled: &AtomicBool,
+    ) -> std::result::Result<crate::LibraryAccessOverview, crate::AccessOverviewError> {
+        use crate::{AccessOverviewError, strict_content, strict_permissions};
+        if !strict_content::current(self, expected_key, cancelled) {
+            return Err(AccessOverviewError::Stopped);
+        }
+        if ![drive, parent, item]
+            .into_iter()
+            .all(strict_content::path_id)
+            || parent == item
+            || name.trim().is_empty()
+            || name.len() > 1024
+            || name.chars().any(char::is_control)
+        {
+            return Err(AccessOverviewError::Changed);
+        }
+        let native = self
+            .native
+            .as_ref()
+            .ok_or(AccessOverviewError::Unsupported)?;
+        if native.is_down(crate::scope::GRAPH) {
+            return Err(AccessOverviewError::Unavailable);
+        }
+        let client = strict_content::client().ok_or(AccessOverviewError::Unavailable)?;
+        let deadline = strict_permissions::deadline();
+        let scope = Scope::graph("Files.ReadWrite");
+        let Some((_, token)) =
+            tokio::time::timeout_at(deadline, native.access_overview_token(self, &scope))
+                .await
+                .map_err(|_| AccessOverviewError::Limit)?
+        else {
+            return Err(AccessOverviewError::Unavailable);
+        };
+        if !strict_content::current(self, expected_key, cancelled) {
+            return Err(AccessOverviewError::Stopped);
+        }
+        let result = strict_permissions::read(
+            client,
+            self,
+            expected_key,
+            drive,
+            parent,
+            item,
+            name,
+            cancelled,
+            &token,
+            deadline,
+        )
+        .await;
+        if matches!(result, Err(AccessOverviewError::Unauthorized))
+            && strict_content::current(self, expected_key, cancelled)
+        {
+            native.reject_access_overview_token(&scope, &token);
+        }
+        result
+    }
+
+    /// Only Work native sessions may acquire explicit permission mutation evidence.
+    pub(crate) fn strict_permission_work(&self) -> bool {
+        self.native.is_some() && self.config.apps == crate::App::ALL.as_slice()
+    }
+
+    /// Use the existing isolated, silent access lookup. Scope is constructed
+    /// solely in the strict module (fixed Graph scopes or a proven SPO origin).
+    pub(crate) async fn strict_permission_token(
+        &self,
+        scope: &Scope,
+    ) -> std::result::Result<String, crate::AccessOverviewError> {
+        use crate::AccessOverviewError;
+        if !self.strict_permission_work() {
+            return Err(AccessOverviewError::Unsupported);
+        }
+        let native = self
+            .native
+            .as_ref()
+            .ok_or(AccessOverviewError::Unsupported)?;
+        if native.is_down(scope.resource.as_ref()) {
+            return Err(AccessOverviewError::Unavailable);
+        }
+        match native.access_overview_token(self, scope).await {
+            Some((crate::App::Teams, token)) => Ok(token),
+            _ => Err(AccessOverviewError::Unavailable),
+        }
+    }
+
+    /// Remember a rejected exact access credential for the next explicit
+    /// lookup; never acquire a token or replay a request here.
+    pub(crate) fn reject_strict_permission_token_if_current(
+        &self,
+        expected_key: (u64, u64),
+        cancelled: &AtomicBool,
+        scope: &Scope,
+        token: &str,
+    ) {
+        if crate::strict_content::current(self, expected_key, cancelled)
+            && self.strict_permission_work()
+            && let Some(native) = &self.native
+        {
+            native.reject_access_overview_token(scope, token);
+        }
+    }
+
+    /// One exact direct personal grant, with fresh Graph and SPO provenance,
+    /// one documented Graph request and independent verification. Never replay.
+    pub async fn mutate_library_permission(
+        &self,
+        expected_key: (u64, u64),
+        drive: &str,
+        parent: &str,
+        item: &str,
+        name: &str,
+        proof: crate::PermissionMutationProof,
+        change: crate::PermissionChange,
+        confirm_self: bool,
+        cancelled: &AtomicBool,
+    ) -> crate::PermissionMutationResult {
+        crate::strict_permissions::mutate_permission(
+            self,
+            expected_key,
+            drive,
+            parent,
+            item,
+            name,
+            proof,
+            change,
+            confirm_self,
+            cancelled,
+        )
+        .await
+    }
+
+    /// One strictly native Graph metadata request for a selected archive.
+    /// The caller owns the original session key and overall deadline;
+    /// continuation capabilities are opaque and collection/epoch-bound.
+    /// No redirect/replay/fallback, content, new scope, or raw response.
+    pub async fn read_archive_metadata(
+        &self,
+        expected_key: (u64, u64),
+        request: &crate::ArchiveMetadataRequest<'_>,
+        cancelled: &AtomicBool,
+        operation_deadline: tokio::time::Instant,
+    ) -> std::result::Result<crate::ArchiveMetadataReply, crate::ArchiveMetadataError> {
+        use crate::{
+            AccessOverviewError, ArchiveMetadataError, strict_archive_metadata, strict_content,
+            strict_permissions,
+        };
+        if !strict_content::current(self, expected_key, cancelled) {
+            return Err(ArchiveMetadataError::Stopped);
+        }
+        // Validate the fixed endpoint and cursor before credential lookup.
+        request
+            .url(expected_key)
+            .map_err(ArchiveMetadataError::from)?;
+        let deadline = operation_deadline.min(strict_permissions::deadline());
+        if tokio::time::Instant::now() >= deadline {
+            return Err(ArchiveMetadataError::Limit);
+        }
+        if !self.strict_permission_work() {
+            return Err(ArchiveMetadataError::Unsupported);
+        }
+        let client = strict_content::client().ok_or(ArchiveMetadataError::Unavailable)?;
+        let scope = Scope::graph("Files.ReadWrite");
+        let token = tokio::time::timeout_at(deadline, self.strict_permission_token(&scope))
+            .await
+            .map_err(|_| ArchiveMetadataError::Limit)?
+            .map_err(ArchiveMetadataError::from)?;
+        if !strict_content::current(self, expected_key, cancelled) {
+            return Err(ArchiveMetadataError::Stopped);
+        }
+        let result = strict_archive_metadata::read(
+            client,
+            self,
+            expected_key,
+            request,
+            cancelled,
+            &token,
+            deadline,
+        )
+        .await;
+        if matches!(&result, Err(AccessOverviewError::Unauthorized))
+            && strict_content::current(self, expected_key, cancelled)
+        {
+            self.reject_strict_permission_token_if_current(expected_key, cancelled, &scope, &token);
+        }
+        result.map_err(ArchiveMetadataError::from)
+    }
+
     /// Key shared by clones of the same session/tenant, distinct across [`Session::with_transport`]
     /// and [`Session::in_tenant`], and bumped on [`Session::end_token_cooldowns`] / [`Session::close`].
     pub fn cache_key(&self) -> (u64, u64) {
@@ -357,12 +571,19 @@ impl Session {
             epoch: Arc::downgrade(&self.cache_epoch),
             revoked: Arc::downgrade(&self.revoked),
             expected_epoch: expected.1,
+            cache_id: expected.0,
         })
     }
 
     /// Ends with the last clone of this session, so a cache can drop what it holds for it.
     pub fn lifetime(&self) -> SessionLifetime {
         SessionLifetime(Arc::downgrade(&self.cache_epoch))
+    }
+
+    /// State another crate keeps for this session, one value per type: clones share it, a session
+    /// in another tenant starts with its own.
+    pub fn extension<T: Default + Send + Sync + 'static>(&self) -> Arc<T> {
+        self.extensions.get_or_default()
     }
 
     pub async fn request(
@@ -472,12 +693,14 @@ impl Session {
             // Only non-anonymous 401s reflect a stale AAD bearer managed by Session;
             // anonymous requests (such as AMS with skype_token) handle their own 401 retry.
             let unauthorized_first_try = attempt == 0
-                && pending
-                    .iter()
-                    .zip(&answers)
-                    .any(|(&index, answer)| !requests[index].anonymous && answer.status == 401);
+                && pending.iter().zip(&answers).any(|(&index, answer)| {
+                    !requests[index].anonymous && answer.asks_for_a_new_token()
+                });
             if unauthorized_first_try {
-                let reload = reload_helps(scope);
+                let reload = reload_helps(scope)
+                    && pending.iter().zip(&answers).any(|(&index, answer)| {
+                        !requests[index].anonymous && answer.asks_for_a_reload()
+                    });
                 log::info!(
                     "session: 401 from {} ({}), {}",
                     unauthorized_places(&batch, &answers),
@@ -507,7 +730,9 @@ impl Session {
             for (&index, answer) in pending.iter().zip(answers) {
                 throttled_any |= answer.status == 429;
                 let throttled = answer.status == 429
-                    || (attempt == 0 && !requests[index].anonymous && answer.status == 401);
+                    || (attempt == 0
+                        && !requests[index].anonymous
+                        && answer.asks_for_a_new_token());
                 results[index] = Some(answer);
                 if throttled {
                     retry.push(index);
@@ -605,9 +830,11 @@ impl Session {
     }
 
     /// Lets the next request for every scope wait for a token again, e.g. right after sign-in.
+    /// What Microsoft refused before then says nothing about the new login.
     pub fn end_token_cooldowns(&self) {
         self.cache_epoch.fetch_add(1, Ordering::AcqRel);
         self.no_token_until.lock().unwrap().clear();
+        self.login_ended.clear();
     }
 
     async fn find_token_and_run(
@@ -830,6 +1057,7 @@ impl Session {
                 }
             })?;
             if let Some(results) = outcome.results {
+                self.login_ended.token_works(&scope.to_string());
                 return Ok(Some(results.into_iter().map(WireResult::into).collect()));
             }
             if let Some(page) = &outcome.page {
@@ -840,6 +1068,7 @@ impl Session {
                 search.pages.push(line);
             }
             if let Some(reason) = outcome.refresh_error {
+                self.login_ended.token_refused(&scope.to_string(), &reason);
                 if reason.starts_with(NOT_GRANTED_PREFIX) {
                     search.ungranted.insert(app);
                 }
@@ -945,6 +1174,28 @@ impl Session {
         Ok(answer == Some(Value::Bool(true)))
     }
 
+    /// How long Microsoft has refused every new token of this login, `None` for a working one.
+    pub fn login_ended_for(&self) -> Option<Duration> {
+        self.login_ended.lasted()
+    }
+
+    /// Ends a login that Microsoft no longer renews, so Teams goes to the Microsoft sign-in.
+    /// `false` when it could not, such as during a call.
+    pub async fn sign_in_again(&self) -> Result<bool> {
+        if self.holds.load(Ordering::SeqCst) > 0 {
+            return Ok(false);
+        }
+        let script = crate::sign_in_again_script();
+        let answer = self
+            .evaluate_in_allowing(App::Teams, &script, Duration::ZERO, true)
+            .await?;
+        let left = answer == Some(Value::Bool(true));
+        if left {
+            self.login_ended.clear();
+        }
+        Ok(left)
+    }
+
     pub(crate) async fn evaluate_in_allowing(
         &self,
         app: App,
@@ -1009,6 +1260,7 @@ impl Session {
             return Ok(None);
         };
         let mut slot = tab.lock().await;
+        let lease = self.transport.lease_page(app).await;
         // Recheck after the queue wait: a revoke can land while this call is blocked.
         self.ensure_live()?;
         // Sleep stops the browser but leaves this connection. Drop it so the next call opens
@@ -1028,9 +1280,10 @@ impl Session {
         let control = slot.as_ref().expect("connection set above");
         let mut outcome = control
             .evaluate_request_with_reason(
-                expression.clone(),
+                expression,
                 self.config.evaluate_timeout + extra,
                 has_write,
+                lease,
                 reason,
             )
             .await;
@@ -1042,6 +1295,8 @@ impl Session {
             if !has_write && !still_loading {
                 // A revoke during the first read must stay LoginRequired, not retry on a new tab.
                 self.ensure_live()?;
+                let lease = self.transport.lease_page(app).await;
+                self.ensure_live()?;
                 match self.transport.open(app, false).await {
                     Ok(Some((control, _))) => {
                         self.ensure_live()?;
@@ -1050,6 +1305,7 @@ impl Session {
                                 expression,
                                 self.config.evaluate_timeout + extra,
                                 has_write,
+                                lease,
                                 reason,
                             )
                             .await;
@@ -1219,6 +1475,49 @@ mod tests {
     use crate::transport::{BoxFuture, Diagnosis, OpenedTab};
 
     #[test]
+    fn a_page_of_another_account_gives_no_token() {
+        let token_for = |expected: &str, account: serde_json::Value| {
+            let payload = json!({
+                "requests": [{"method": "GET", "url": "https://chat.example/", "headers": {}}],
+                "resource": "https://chat.example", "scope": ".default", "marginMs": 1000,
+                "concurrency": 1, "maxBytes": 1, "expectedUser": expected,
+            });
+            let script = format!(
+                r#"{page}
+                const entries = [
+                  ['token', {{credentialType: 'AccessToken', tokenType: 'Bearer', secret: 't',
+                    homeAccountId: 'ada.home', realm: 'home', expiresOn: String(Date.now() / 1000 + 3600),
+                    target: 'https://chat.example/.default'}}],
+                  ['account', {account}],
+                ];
+                global.location = {{hostname: 'teams.example', origin: 'https://teams.example'}};
+                global.fetch = async () => ({{ok: true, status: 200, headers: new Map(), text: async () => 'null'}});
+                sealedPage(entries).then(() => ({fetch})({payload}))
+                  .then((value) => process.stdout.write(JSON.stringify(value)));"#,
+                page = include_str!("../tests/sealed_page.js"),
+                fetch = *FETCH_SCRIPT,
+            );
+            let output = std::process::Command::new("node")
+                .args(["-e", &script])
+                .output()
+                .expect("node runs fetch.js");
+            let answer = String::from_utf8_lossy(&output.stdout).into_owned();
+            assert!(
+                !answer.is_empty(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            answer
+        };
+        let home = json!({"homeAccountId": "ada.home", "localAccountId": "ada", "realm": "home"});
+        let guest =
+            json!({"homeAccountId": "ada.home", "localAccountId": "ada-guest", "realm": "other"});
+        assert!(token_for("Ada", home.clone()).contains("\"status\":200"));
+        assert!(token_for("ada-guest", guest).contains("\"status\":200"));
+        assert!(token_for("grace", home).contains("other_account"));
+    }
+
+    #[test]
     fn the_fetch_script_uses_the_shared_sign_in_check() {
         assert!(FETCH_SCRIPT.contains(ASKS_FOR_SIGN_IN_SCRIPT));
         assert!(!FETCH_SCRIPT.contains("__ASKS_FOR_SIGN_IN__"));
@@ -1299,6 +1598,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn access_overview_refuses_before_native_token_lookup() {
+        let tab = ScriptedTab::answering(vec![]);
+        let page = Session::with_transport(tab.clone(), SessionConfig::default())
+            .await
+            .unwrap();
+        let native = native_session(tab.clone()).await;
+        let cancelled = AtomicBool::new(false);
+        use crate::AccessOverviewError;
+        assert!(matches!(
+            page.read_library_access_overview(
+                page.cache_key(),
+                "b!drive",
+                "parent",
+                "file",
+                "Report.docx",
+                &cancelled
+            )
+            .await,
+            Err(AccessOverviewError::Unsupported)
+        ));
+        let key = native.cache_key();
+        assert!(matches!(
+            native
+                .read_library_access_overview(
+                    key,
+                    "b!drive",
+                    "parent",
+                    "../file",
+                    "Report.docx",
+                    &cancelled
+                )
+                .await,
+            Err(AccessOverviewError::Changed)
+        ));
+        cancelled.store(true, Ordering::Release);
+        assert!(matches!(
+            native
+                .read_library_access_overview(
+                    key,
+                    "b!drive",
+                    "parent",
+                    "file",
+                    "Report.docx",
+                    &cancelled
+                )
+                .await,
+            Err(AccessOverviewError::Stopped)
+        ));
+        cancelled.store(false, Ordering::Release);
+        native.end_token_cooldowns();
+        assert!(matches!(
+            native
+                .read_library_access_overview(
+                    key,
+                    "b!drive",
+                    "parent",
+                    "file",
+                    "Report.docx",
+                    &cancelled
+                )
+                .await,
+            Err(AccessOverviewError::Stopped)
+        ));
+        assert!(tab.expressions().is_empty());
+    }
+
+    #[tokio::test]
     async fn folder_publication_epoch_guard_is_weak_and_revoked() {
         let session =
             Session::with_transport(ScriptedTab::answering(vec![]), SessionConfig::default())
@@ -1306,6 +1672,7 @@ mod tests {
                 .unwrap();
         let key = session.cache_key();
         let guard = session.epoch_guard(key).unwrap();
+        assert_eq!(guard.expected_key(), key);
         assert!(guard.is_current());
         let tenant = session.in_tenant("other");
         assert!(tenant.epoch_guard(key).is_none());
@@ -1322,6 +1689,22 @@ mod tests {
         let guard = independent.epoch_guard(independent.cache_key()).unwrap();
         drop(independent);
         assert!(!guard.is_current());
+    }
+
+    /// The user signed in, but not every refused scope was asked for since.
+    #[tokio::test]
+    async fn refusals_from_before_a_sign_in_do_not_ask_for_another() {
+        let session =
+            Session::with_transport(ScriptedTab::answering(vec![]), SessionConfig::default())
+                .await
+                .unwrap();
+        let reason = "teams: invalid_grant: AADSTS70043: sign-in frequency";
+        session.login_ended.token_refused("mail", reason);
+        assert!(session.login_ended_for().is_some());
+        session.end_token_cooldowns();
+        assert_eq!(session.login_ended_for(), None);
+        session.login_ended.token_refused("mail", reason);
+        assert!(session.login_ended_for().is_some());
     }
 
     #[tokio::test]
@@ -1592,6 +1975,62 @@ mod tests {
         assert!(started.elapsed() < session.config.login_page_wait);
     }
 
+    /// A page that the host can claim for a navigation, and that opens when the test says so.
+    #[derive(Default)]
+    struct LeasedPage {
+        page: Arc<tokio::sync::RwLock<()>>,
+        opening: tokio::sync::Notify,
+        may_open: tokio::sync::Notify,
+    }
+
+    impl Transport for LeasedPage {
+        fn check(&self) -> BoxFuture<'_, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn open(&self, _app: App, _with_events: bool) -> BoxFuture<'_, Result<Option<OpenedTab>>> {
+            Box::pin(async {
+                self.opening.notify_one();
+                self.may_open.notified().await;
+                Ok(None)
+            })
+        }
+
+        fn wake(&self, _app: App) -> BoxFuture<'_, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn diagnose(&self, _: &'static [App]) -> BoxFuture<'_, Result<Diagnosis>> {
+            Box::pin(async { Ok(Diagnosis::default()) })
+        }
+
+        fn lease_page(&self, _app: App) -> BoxFuture<'_, Option<crate::PageLease>> {
+            Box::pin(async { Some(self.page.clone().read_owned().await) })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_script_waits_for_a_navigation_and_keeps_the_next_one_away_until_it_ends() {
+        let host = Arc::new(LeasedPage::default());
+        let session = Session::with_transport(host.clone(), SessionConfig::default())
+            .await
+            .unwrap();
+        let navigation = host.page.clone().try_write_owned().unwrap();
+        let script = tokio::spawn(async move {
+            session
+                .evaluate_in_allowing(App::Teams, "1", Duration::ZERO, false)
+                .await
+        });
+        let early = tokio::time::timeout(Duration::from_millis(20), host.opening.notified()).await;
+        assert!(early.is_err(), "the script ran during the navigation");
+        drop(navigation);
+        host.opening.notified().await;
+        assert!(host.page.try_write().is_err(), "the page is in use");
+        host.may_open.notify_one();
+        script.await.unwrap().unwrap();
+        assert!(host.page.try_write().is_ok());
+    }
+
     #[tokio::test]
     async fn a_tenant_session_asks_the_page_for_that_tenant_only() {
         let home =
@@ -1609,6 +2048,33 @@ mod tests {
         assert_eq!(tenant_of(&home), Value::Null);
         assert_eq!(tenant_of(&guest), json!("aaaa-guest"));
         assert_eq!(home.tenant(), None);
+    }
+
+    #[tokio::test]
+    async fn clones_share_extensions_and_another_tenant_has_its_own() {
+        let home =
+            Session::with_transport(Arc::new(HoldRecorder::default()), SessionConfig::default())
+                .await
+                .unwrap();
+        home.extension::<StdMutex<Vec<u8>>>()
+            .lock()
+            .unwrap()
+            .push(1);
+        let shared = [home.clone(), home.with_independent_page_queue()];
+        for session in &shared {
+            assert_eq!(
+                *session.extension::<StdMutex<Vec<u8>>>().lock().unwrap(),
+                [1]
+            );
+        }
+        let guest = home.in_tenant("AAAA-Guest");
+        assert!(
+            guest
+                .extension::<StdMutex<Vec<u8>>>()
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
     }
 
     fn forced_in(expression: &str) -> bool {
@@ -1876,6 +2342,31 @@ mod tests {
             forced_in(&expressions[1]),
             "the retry still takes a new token"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_that_a_reload_cannot_change_leaves_the_tabs_alone() {
+        let mailbox = json!({"message": "Failed to execute Office365 backend request GetCalendarViewRequest_User. Response Status Code: Unauthorized"});
+        let policy = json!({"error": {"message": "Unauthorized: Additional claims required {\"access_token\":{\"capolids\":{\"essential\":true}}}"}});
+        for (body, tries) in [(mailbox, 1), (policy, 2)] {
+            let mut refusal = page_result(401, None);
+            refusal["results"][0]["body"] = body;
+            let tab = ScriptedTab::answering(vec![refusal.clone(), refusal]);
+            let config = SessionConfig {
+                unauthorized_reload_wait: Duration::from_secs(30),
+                ..SessionConfig::default()
+            };
+            let session = Session::with_transport(tab.clone(), config).await.unwrap();
+            let request = Request::get("https://graph.microsoft.com/v1.0/me/joinedTeams");
+            let started = tokio::time::Instant::now();
+            let answers = session
+                .batch(std::slice::from_ref(&request), &Scope::graph("User.Read"))
+                .await
+                .unwrap();
+            assert_eq!(answers[0].status, 401);
+            assert_eq!(tab.expressions().len(), tries);
+            assert!(started.elapsed() < Duration::from_secs(10));
+        }
     }
 
     #[test]

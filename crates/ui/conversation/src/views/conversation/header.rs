@@ -1,21 +1,23 @@
 use super::*;
+use app_ui_kit::spoken::read_news;
 
 use super::super::avatar::{bot_tile, person_avatar, spec_avatar, team_avatar, with_presence};
 use super::super::call_controls::header_call_controls;
 use super::super::channel_tabs::{HEADER_TITLE_MAX_WIDTH, TITLE_TEXT_SIZE};
 use super::super::chat_members::members_popover;
 use super::super::chat_pop_out;
-use super::super::find_panel::{FindPanel, FindPanelEvent};
+use super::super::find_panel::{FindPanel, FindPanelEvent, FindPost, panel_title};
 use super::super::group_name::group_name_button;
 use super::super::group_picture::{
-    BUTTON_TOOLTIP as PICTURE_TOOLTIP, GROUP_PICTURE_BUTTON, open_group_picture_dialog,
+    BUTTON_TOOLTIP as PICTURE_TOOLTIP, GROUP_PICTURE_BUTTON, PictureOf, open_group_picture_dialog,
 };
 use super::super::profile_card::opens_profile_on_avatar;
 use super::super::widgets::icon;
 use super::header_fit::{HeaderFit, TITLE_EXTRAS_GAP, TITLE_MIN_WIDTH};
 use crate::app_state::Selection;
 use crate::data::{is_one_on_one, one_on_one_bot, others};
-use crate::sidebar_model::{AvatarSpec, Face, group_picture};
+use crate::find_in_chat::find_in_chat;
+use crate::sidebar_model::{AvatarSpec, ChannelKind, Face, group_picture};
 use crate::theme;
 use app_ui_kit::layout::{ISLAND_GAP, rail_space};
 use gpui_kit::assets::IconName;
@@ -52,7 +54,32 @@ fn channel_name<'a>(state: &'a AppState, selection: &Selection) -> Option<&'a st
 }
 
 impl ConversationView {
+    /// Finds in the open post, else in the whole chat or channel.
     pub fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_find_in(self.find_post(cx), window, cx);
+    }
+    fn find_post(&self, cx: &App) -> Option<FindPost> {
+        let Some(root_id) = self.open_thread_root() else {
+            // Opening the search closed the pane of the thread it looks at.
+            return self.find_panel.as_ref()?.read(cx).post().cloned();
+        };
+        Some(FindPost {
+            root_id,
+            is_thread: self.in_chat() || self.channel_kind(cx) == ChannelKind::Threads,
+        })
+    }
+    pub(super) fn find_label(&self, cx: &App) -> String {
+        let Some(current) = &self.current else {
+            return find_in_chat();
+        };
+        panel_title(&current.selection, self.find_post(cx).as_ref())
+    }
+    pub(super) fn open_find_in(
+        &mut self,
+        post: Option<FindPost>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.pinned || self.draft_active {
             return;
         }
@@ -66,12 +93,14 @@ impl ConversationView {
         self.channel_details_open = false;
         self.close_thread_pane(None, cx);
         self.close_copilot();
-        if let Some(panel) = &self.find_panel {
+        if let Some(panel) = &self.find_panel
+            && panel.read(cx).post() == post.as_ref()
+        {
             panel.update(cx, |panel, cx| panel.focus(window, cx));
             return;
         }
         let app = self.app.clone();
-        let panel = cx.new(|cx| FindPanel::new(app, selection, window, cx));
+        let panel = cx.new(|cx| FindPanel::new(app, selection, post, window, cx));
         let subscription = cx.subscribe_in(
             &panel,
             window,
@@ -87,6 +116,18 @@ impl ConversationView {
         self.find_panel = Some(panel);
         self.find_subscription = Some(subscription);
         cx.notify();
+    }
+    /// The search of a post ends with the post.
+    pub(super) fn drop_find_of_other_post(&mut self, cx: &App) {
+        let open = self.mode_thread_root();
+        let is_other = self.find_panel.as_ref().is_some_and(|panel| {
+            let post = panel.read(cx).post();
+            post.is_some_and(|post| open.as_ref() != Some(&post.root_id))
+        });
+        if is_other {
+            self.find_panel = None;
+            self.find_subscription = None;
+        }
     }
     pub(super) fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.find_panel = None;
@@ -163,6 +204,7 @@ impl ConversationView {
     pub(super) fn note_header(&self, window: &Window, cx: &App) {
         let state = self.app.read(cx);
         self.header_in_meeting.set(self.is_in_meeting(state));
+        self.header_call_faces.set(self.call_faces(state));
         self.header_has_copilot.set(self.copilot_offered(cx));
         let title_width = self.current.as_ref().map_or(0., |current| {
             let title = channel_name(state, &current.selection).unwrap_or(&current.title);
@@ -240,7 +282,7 @@ impl ConversationView {
         let mut stack: Option<AnyElement> = None;
         let mut rename: Option<AnyElement> = None;
         let mut names_title: Option<Div> = None;
-        let mut external: Option<Div> = None;
+        let mut external: Option<AnyElement> = None;
         let mut header_title = current.title.clone();
         match &current.selection {
             Selection::Chat(chat_id) => {
@@ -309,9 +351,6 @@ impl ConversationView {
                         if is_one_on_one(chat) && !is_notes_chat(chat_id) {
                             stack = Some(add_people_button(&self.app, chat_id));
                         }
-                        if user_id.is_some_and(|id| directory.is_external(id)) {
-                            external = Some(chat_header_actions::external_badge());
-                        }
                     } else {
                         let editable = chat.kind == GROUP_KIND
                             && me.is_some_and(|me| {
@@ -351,7 +390,7 @@ impl ConversationView {
                                 .on_click(move |_, window, cx| {
                                     open_group_picture_dialog(
                                         app.clone(),
-                                        chat_id.clone(),
+                                        PictureOf::Chat(chat_id.clone()),
                                         window,
                                         cx,
                                     )
@@ -364,19 +403,22 @@ impl ConversationView {
                         stack = Some(members_popover(
                             &self.app,
                             chat_id,
+                            chat.members.len(),
                             chat_header_actions::member_count(chat.members.len())
                                 .debug_selector(|| MEMBERS_BUTTON.into()),
+                            &self.members_open,
                         ));
+                    }
+                    if app.chat_has_external_member(chat_id) {
+                        external = Some(
+                            chat_header_actions::external_badge(!is_one_on_one(chat))
+                                .into_any_element(),
+                        );
                     }
                 }
             }
             Selection::Channel(channel_id) => {
-                let team = app.sidebar.teams.iter().find(|entry| {
-                    entry
-                        .channels
-                        .iter()
-                        .any(|channel| &channel.id == channel_id)
-                });
+                let team = app.channel_team(channel_id);
                 let (name, key) = team
                     .map_or((current.title.as_str(), current.title.as_str()), |entry| {
                         (entry.team.name.as_str(), entry.team.id.as_str())
@@ -474,6 +516,7 @@ impl ConversationView {
             && matches!(current.selection, Selection::Chat(_))
             && (!call_controls.is_empty() || stack.is_some());
         let gap = self.header_gap();
+        let shared_badges = self.shared_channel_badges(&current.selection, cx);
         let channel_more = self.channel_more_button(cx);
         let details_in_menu = channel_more.is_some() && self.channel_details_in_menu();
         let buttons = h_flex()
@@ -482,6 +525,10 @@ impl ConversationView {
             .gap(px(gap))
             .items_center()
             .child(record_width(&self.header_buttons_width()))
+            .when(!shared_badges.is_empty(), |buttons| {
+                // Close together, so the channel name keeps its room.
+                buttons.child(h_flex().children(shared_badges))
+            })
             .children(call_controls)
             .children(stack)
             .when(divided, |buttons| buttons.child(header_divider()))
@@ -496,7 +543,7 @@ impl ConversationView {
             })
             .children(channel_more)
             .children(self.chat_more_button(overflow, cx))
-            .children(self.pop_in_button(current));
+            .children(self.pop_in_button(cx));
         header
             .relative()
             .gap(px(gap))
@@ -565,6 +612,51 @@ impl ConversationView {
             .child(buttons)
             .children(fit.map(HeaderFit::content_end_marker))
     }
+    /// Teams' marks left of "Meet now" on a shared channel.
+    fn shared_channel_badges(
+        &self,
+        selection: &Selection,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let Selection::Channel(channel_id) = selection else {
+            return Vec::new();
+        };
+        let app = self.app.read(cx);
+        let shared = app.channel_team(channel_id).is_some_and(|team| {
+            team.channels.iter().any(|channel| {
+                &channel.id == channel_id
+                    && (channel.membership_type.as_deref())
+                        .is_some_and(|kind| kind.eq_ignore_ascii_case("shared"))
+            })
+        });
+        if !shared {
+            return Vec::new();
+        }
+        let other_orgs = (app.store.channel_has_external_members(channel_id)).unwrap_or(false);
+        let badge = |id: &'static str, name: &'static str, label: &'static str| {
+            div()
+                .id(id)
+                .flex_none()
+                .p(px(1.))
+                .tooltip(move |window, cx| Tooltip::new(tr(label)).build(window, cx))
+                .child(symbol(name, 18., theme::text_muted()))
+                .into_any_element()
+        };
+        let mut badges = vec![badge(
+            "shared-channel",
+            "shared_channel",
+            "sidebar.shared_channel",
+        )];
+        if other_orgs {
+            badges.push(badge(
+                "external-channel",
+                "external_channel",
+                "sidebar.shared_with_other_orgs",
+            ));
+        }
+        badges
+    }
+
     /// Only the arrow in a narrow header, so the title keeps its room.
     fn back_to_channel_button(&self, window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
         let label = tr("conversation.header.back_to_channel");
@@ -598,12 +690,10 @@ impl ConversationView {
                 }
             })
     }
-    pub(super) fn pop_in_button(&self, current: &Current) -> Option<AnyElement> {
+    pub(super) fn pop_in_button(&self, cx: &Context<Self>) -> Option<AnyElement> {
         if !self.popped_out {
             return None;
         }
-        let app = self.app.clone();
-        let (selection, thread_root) = (current.selection.clone(), self.pinned_thread.clone());
         Some(
             Button::new("chat-pop-in")
                 .icon(IconName::SquareArrowDownLeft)
@@ -611,16 +701,67 @@ impl ConversationView {
                 .size(px(POP_IN_BUTTON_SIZE))
                 .rounded(px(8.))
                 .tooltip(chat_pop_out::pop_in_tooltip())
-                .on_click(move |_, window, cx| {
-                    let (selection, thread_root) = (selection.clone(), thread_root.clone());
-                    chat_pop_out::return_to_main_window(&app, selection, thread_root, window, cx)
-                })
+                .on_click(cx.listener(|this, _, window, cx| this.return_to_main_window(window, cx)))
                 .into_any_element(),
         )
     }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn says_not_sent(&self) -> bool {
+        self.stays_for.get().is_some()
+    }
+
+    /// Why the window stayed, until nothing holds it any more.
+    pub(super) fn not_sent_bar(&self, cx: &App) -> Option<Stateful<Div>> {
+        let leaving = self.stays_for.get()?;
+        if !self.holds_unstored(cx) {
+            self.stays_for.set(None);
+            return None;
+        }
+        let reason = match leaving {
+            Leaving::Return => "chat_pop_out.not_sent",
+            Leaving::Close => "chat_pop_out.close_again",
+        };
+        Some(
+            read_news(reason, tr(reason))
+                .px(px(20.))
+                .py_1()
+                .text_xs()
+                .bg(theme::amber().opacity(0.15))
+                .text_color(theme::amber()),
+        )
+    }
+
+    /// Back to the main window from a window of its own. It would take a file, an edit or a reply
+    /// under a post with it, so with one of these it stays and says so.
+    pub fn return_to_main_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(current) = &self.current else {
+            return;
+        };
+        let (selection, thread_root) = (current.selection.clone(), self.pinned_thread.clone());
+        if !self.save_all_typed(cx) {
+            self.stays_for.set(Some(Leaving::Return));
+            cx.notify();
+            return;
+        }
+        let app = self.app.clone();
+        chat_pop_out::return_to_main_window(&app, selection, thread_root, window, cx);
+    }
+
+    /// Whether the window may close. What is typed is saved as a draft. With something no draft
+    /// holds it says so and stays the first time; closing it again throws that away.
+    pub(in crate::views) fn may_close(&mut self, cx: &mut Context<Self>) -> bool {
+        self.save_typed_drafts(cx);
+        if !self.holds_unstored(cx) || self.stays_for.get() == Some(Leaving::Close) {
+            return true;
+        }
+        self.stays_for.set(Some(Leaving::Close));
+        cx.notify();
+        false
+    }
 }
 
-fn drag_area(area: Div) -> Div {
+pub(super) fn drag_area(area: Div) -> Div {
     area.h_full()
         .on_mouse_down(MouseButton::Left, |_, window, _| {
             // The group rename button inside the title claims its own mouse press.

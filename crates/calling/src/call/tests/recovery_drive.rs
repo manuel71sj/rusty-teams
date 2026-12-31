@@ -13,6 +13,7 @@ const PUBLISH: &str = "https://teams.microsoft.com/publish";
 const OFFER: &str = "https://teams.microsoft.com/offer";
 const ENDPOINT_STATE: &str = "https://teams.microsoft.com/endpoint-state";
 const LEAVE: &str = "https://teams.microsoft.com/leave";
+const CONTENT_SHARE: &str = "https://teams.microsoft.com/content-share";
 
 struct GatedMd {
     request_id: u32,
@@ -35,12 +36,20 @@ pub(super) struct MeetingTab {
     stuck_offers: bool,
     /// The server refuses the first of these offers.
     first_offer_fails: bool,
+    /// Teams refuses the first change of the own endpoint state.
+    first_entry_fails: bool,
     /// `meetingDetails` of the join answer.
     meeting_details: serde_json::Value,
     /// Runs once while Teams answers the recording consent.
     pub(super) during_consent: DuringConsent,
     /// The roster Teams sends after the address of the app changed.
     pub(super) missed_roster: Option<serde_json::Value>,
+    /// Who is in the meeting besides `gone` when the user joins.
+    present: serde_json::Map<String, serde_json::Value>,
+    /// Set by a scenario when the callback address of the app changes.
+    address_changes: Arc<AtomicBool>,
+    /// Teams' answer to joining shared content. Without one it refuses.
+    content_share: Option<serde_json::Value>,
 }
 
 pub(super) type DuringConsent = Arc<std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>>;
@@ -77,9 +86,13 @@ impl Transport for MeetingTab {
         let answer_md_link = self.answer_md_link;
         let stuck_offers = self.stuck_offers;
         let mut first_offer_fails = self.first_offer_fails;
+        let mut first_entry_fails = self.first_entry_fails;
         let meeting_details = self.meeting_details.clone();
         let during_consent = self.during_consent.clone();
         let missed_roster = self.missed_roster.clone();
+        let mut present = self.present.clone();
+        present.insert("gone".into(), json!({"state":"active"}));
+        let content_share = self.content_share.clone();
         Box::pin(async move {
             let TabChannel {
                 control,
@@ -103,6 +116,20 @@ impl Transport for MeetingTab {
                         command.respond(Ok(json!({
                             "result": {"value": {"results": [{"status": 500, "body": {}}]}}
                         })));
+                        continue;
+                    }
+                    if script.contains(ENDPOINT_STATE) && std::mem::take(&mut first_entry_fails) {
+                        command.respond(Ok(json!({
+                            "result": {"value": {"results": [{"status": 403, "body": {"subCode": 23009}}]}}
+                        })));
+                        continue;
+                    }
+                    if script.contains(CONTENT_SHARE) {
+                        let answer = content_share.as_ref().map_or_else(
+                            || json!({"status": 404, "body": {}}),
+                            |body| json!({"status": 200, "body": body}),
+                        );
+                        command.respond(Ok(json!({"result": {"value": {"results": [answer]}}})));
                         continue;
                     }
                     let request_id = update_md_bodies(std::slice::from_ref(&script))
@@ -151,7 +178,7 @@ impl Transport for MeetingTab {
                             "conversationController":"https://teams.microsoft.com/join",
                             "links":{"notificationLinks":NOTIFY,"updateEndpointState":ENDPOINT_STATE,"leave":LEAVE,"publishState":PUBLISH},
                             "meetingDetails":meeting_details,
-                            "roster":{"sequenceNumber":1,"participants":{"gone":{"state":"active"}}}
+                            "roster":{"sequenceNumber":1,"participants":present}
                         })
                     } else if preview && script.contains(NOTIFY) {
                         json!({"roster":{"sequenceNumber":3,"participants":{
@@ -290,6 +317,106 @@ enum Outcome {
 }
 
 #[tokio::test]
+async fn banner_roster_uses_only_the_running_owner_and_leaves_after_prejoin() {
+    let tab = Arc::new(MeetingTab::default());
+    let (engine, _events, _stop) = demo_engine(tab.clone()).await;
+    let Plan::Outgoing(CallSpec::Meeting(mut target)) = demo_meeting() else {
+        unreachable!()
+    };
+    target.message_id = Some("4321".into());
+    let owner = "https://teams.microsoft.com/epconv/running";
+    let (updates, mut banner) = tokio::sync::watch::channel(Arc::default());
+    let follow = engine.watch_attendance(
+        &target,
+        crate::call::prejoin::RosterSource::Banner(owner.into(), tokio::sync::watch::channel(()).0),
+        updates,
+        |_| {},
+    );
+    let check = async {
+        banner.changed().await.unwrap();
+        let prejoin = banner.clone();
+        drop(banner);
+        assert_eq!(prejoin.borrow().count, 1);
+        assert!(
+            !tab.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.contains(LEAVE))
+        );
+        drop(prejoin);
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(follow, check);
+    })
+    .await
+    .unwrap();
+    let requests = tab.requests.lock().unwrap();
+    let posts: Vec<_> = requests.iter().filter(|r| r.contains("/epconv")).collect();
+    assert_eq!(posts.len(), 1);
+    assert!(posts[0].contains(owner) && posts[0].contains("4321"));
+    assert!(!posts[0].contains("callInvitation"));
+    assert_eq!(requests.iter().filter(|r| r.contains(LEAVE)).count(), 1);
+}
+
+#[tokio::test]
+async fn banner_roster_never_falls_back_to_creating_a_conversation() {
+    let tab = Arc::new(MeetingTab::default());
+    let (engine, _events, _stop) = demo_engine(tab.clone()).await;
+    let Plan::Outgoing(CallSpec::Meeting(target)) = demo_meeting() else {
+        unreachable!()
+    };
+    let owner = "https://teams.microsoft.com/conv/stale-owner";
+    let (updates, _banner) = tokio::sync::watch::channel(Arc::default());
+    let (permit, prejoin) = tokio::sync::watch::channel(());
+    drop(prejoin);
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        engine.watch_attendance(
+            &target,
+            crate::call::prejoin::RosterSource::Banner(owner.into(), permit),
+            updates,
+            |_| {},
+        ),
+    )
+    .await
+    .unwrap();
+    let requests = tab.requests.lock().unwrap();
+    assert!(requests.iter().any(|r| r.contains(owner)));
+    assert!(!requests.iter().any(|r| r.contains("/epconv")));
+}
+
+#[tokio::test]
+async fn banner_roster_can_recover_a_failed_owner_during_explicit_prejoin() {
+    let tab = Arc::new(MeetingTab::default());
+    let (engine, _events, _stop) = demo_engine(tab.clone()).await;
+    let Plan::Outgoing(CallSpec::Meeting(target)) = demo_meeting() else {
+        unreachable!()
+    };
+    let owner = "https://teams.microsoft.com/conv/stale-owner";
+    let (permit, _prejoin) = tokio::sync::watch::channel(());
+    let (updates, mut attendance) = tokio::sync::watch::channel(Arc::default());
+    let follow = engine.watch_attendance(
+        &target,
+        crate::call::prejoin::RosterSource::Banner(owner.into(), permit),
+        updates,
+        |_| {},
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(follow, async {
+            attendance.changed().await.unwrap();
+            assert_eq!(attendance.borrow().count, 1);
+            drop(attendance);
+        });
+    })
+    .await
+    .unwrap();
+    let requests = tab.requests.lock().unwrap();
+    assert!(requests.iter().any(|r| r.contains(owner)));
+    assert_eq!(requests.iter().filter(|r| r.contains("/epconv")).count(), 1);
+}
+
+#[tokio::test]
 async fn prejoin_reconnect_refreshes_attendance_on_the_same_subscription() {
     let tab = Arc::new(MeetingTab {
         preview: true,
@@ -325,7 +452,12 @@ async fn prejoin_reconnect_refreshes_attendance_on_the_same_subscription() {
         meeting_data: None,
     };
     let (updates, mut attendance) = tokio::sync::watch::channel(Arc::default());
-    let follow = engine.watch_prejoin(&target, None, updates, |_| {});
+    let follow = engine.watch_attendance(
+        &target,
+        crate::call::prejoin::RosterSource::Prejoin(None),
+        updates,
+        |_| {},
+    );
     let check = async {
         attendance.changed().await.unwrap();
         assert_eq!(attendance.borrow().count, 1);
@@ -901,8 +1033,11 @@ async fn drive_retries_lost_answer_without_consuming_queued_sharing_or_failing_v
 }
 
 /// The requests of one prepared join, without the escapes of the page script.
-async fn prepared_join(click: bool) -> Vec<String> {
-    let tab = Arc::new(MeetingTab::default());
+async fn prepared_join(click: bool, refused: bool) -> Vec<String> {
+    let tab = Arc::new(MeetingTab {
+        first_entry_fails: refused,
+        ..Default::default()
+    });
     let session = Session::with_transport(
         tab.clone(),
         SessionConfig {
@@ -965,7 +1100,13 @@ async fn prepared_join(click: bool) -> Vec<String> {
             .join(crate::camera::CameraStart::Off, DeviceChoice::SystemDefault)
             .expect("waits for the click");
         click.send();
-        while !requests().iter().any(|r| r.contains(ENDPOINT_STATE)) {
+        let entries = if refused { 2 } else { 1 };
+        while requests()
+            .iter()
+            .filter(|r| r.contains(ENDPOINT_STATE))
+            .count()
+            < entries
+        {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         handle.commands.send(CallCommand::Hangup).unwrap();
@@ -979,7 +1120,7 @@ async fn prepared_join(click: bool) -> Vec<String> {
 
 #[tokio::test]
 async fn a_prepared_join_enters_the_meeting_only_with_the_click() {
-    let requests = prepared_join(true).await;
+    let requests = prepared_join(true, false).await;
     let entered: Vec<_> = requests
         .iter()
         .filter(|r| r.contains(ENDPOINT_STATE))
@@ -990,8 +1131,27 @@ async fn a_prepared_join_enters_the_meeting_only_with_the_click() {
 }
 
 #[tokio::test]
+async fn a_refused_prepared_join_joins_the_normal_way() {
+    let requests = prepared_join(true, true).await;
+    let entered: Vec<_> = requests
+        .iter()
+        .filter(|r| r.contains(ENDPOINT_STATE))
+        .collect();
+    assert_eq!(entered.len(), 2);
+    assert!(entered[0].contains("\"preheatProperties\":0"));
+    assert!(!entered[1].contains("preheatProperties"));
+    let joins = |preheat: bool| {
+        let joins = requests.iter().filter(|r| r.contains("callInvitation"));
+        joins
+            .filter(|r| r.contains("\"preheatProperties\":1") == preheat)
+            .count()
+    };
+    assert_eq!((joins(true), joins(false)), (1, 1));
+}
+
+#[tokio::test]
 async fn a_cancelled_preview_leaves_without_ever_entering() {
-    let requests = prepared_join(false).await;
+    let requests = prepared_join(false, false).await;
     assert!(!requests.iter().any(|r| r.contains(ENDPOINT_STATE)));
     assert_eq!(requests.iter().filter(|r| r.contains(LEAVE)).count(), 1);
 }
@@ -1228,6 +1388,9 @@ async fn run_meeting_share_scenario_with_tab(
             queue_connections(&mut s.current, &[PeerConnectionState::Connected]);
             cb_tx = Some(tx);
             return;
+        }
+        if tab.address_changes.swap(false, Ordering::SeqCst) {
+            engine.inner.announce_endpoint(endpoint("after"));
         }
         let ready = s.local_video.share_sending() || s.layout == Layout::OneToOne;
         if !s.remote_set || !ready {
@@ -1492,49 +1655,42 @@ async fn drive_meeting_remote_takeover_stops_local_share_and_routes_new_presente
 #[tokio::test]
 async fn drive_meeting_remote_content_share_stops_local_share_and_preserves_listen_only() {
     let mut phase = 0u8;
-    let (updates, bodies) =
-        run_meeting_share_scenario(true, |s, cb_tx, commands, _, requests| {
-            match phase {
-                0 => {
-                    commands.send(CallCommand::StartShare(share_source())).unwrap();
-                    phase = 1;
-                }
-                1 if s.local_video.share_live()
-                    && !update_md_bodies(&requests.lock().unwrap()).is_empty() =>
-                {
-                    cb_tx
-                        .send(TrouterCallback {
-                            request_id: 1,
-                            content_encoding: None,
-                            path: format!(
-                                "callAgent/{}/cs/conversation/contentSharingUpdate/",
-                                s.links.call_id()
-                            ),
-                            body: json!({
-                                "contentSharingUpdate": {
-                                    "sessionId": "wb-1",
-                                    "identifier": "whiteboard",
-                                    "presenter": {"id": "8:orgid:ana", "displayName": "Ana"},
-                                    "subject": "Whiteboard",
-                                    "sessionState": {"url": "https://app.whiteboard.microsoft.com/me/whiteboards/1"}
-                                }
-                            })
-                            .to_string(),
-                        })
-                        .unwrap();
-                    phase = 2;
-                }
-                2 if !s.local_video.share_live()
-                    && update_md_bodies(&requests.lock().unwrap()).len() >= 2 =>
-                {
-                    assert!(s.software_audio.is_none());
-                    return true;
-                }
-                _ => {}
+    let (updates, bodies) = run_meeting_share_scenario(true, |s, cb_tx, commands, _, requests| {
+        match phase {
+            0 => {
+                commands
+                    .send(CallCommand::StartShare(share_source()))
+                    .unwrap();
+                phase = 1;
             }
-            false
-        })
-        .await;
+            1 if s.local_video.share_live()
+                && !update_md_bodies(&requests.lock().unwrap()).is_empty() =>
+            {
+                let board = json!({
+                    "type": "whiteboard",
+                    "url": "https://app.whiteboard.microsoft.com/me/whiteboards/1",
+                });
+                cb_tx
+                    .send(roster_push(
+                        s.links.call_id(),
+                        1,
+                        2,
+                        json!({"8:orgid:ana": content_presenter(2, "board", board)}),
+                    ))
+                    .unwrap();
+                phase = 2;
+            }
+            2 if !s.local_video.share_live()
+                && update_md_bodies(&requests.lock().unwrap()).len() >= 2 =>
+            {
+                assert!(s.software_audio.is_none());
+                return true;
+            }
+            _ => {}
+        }
+        false
+    })
+    .await;
 
     assert!(
         updates
@@ -1553,6 +1709,261 @@ async fn drive_meeting_remote_content_share_stops_local_share_and_preserves_list
             "direction": "recvonly"
         })
     );
+}
+
+/// Somebody who presents content, as the roster of Teams lists them.
+fn content_presenter(version: u64, session: &str, content: Value) -> Value {
+    use base64::Engine as _;
+    let identifier = base64::engine::general_purpose::STANDARD.encode(content.to_string());
+    json!({
+        "version": version,
+        "state": "active",
+        "details": {"id": "8:orgid:ana", "displayName": "Ana"},
+        "endpoints": {"ep-ana": {
+            "participantId": "leg-ana",
+            "call": {},
+            "contentSharing": {"sessionInformation": {
+                "role": "presenter",
+                "contentSharingCorrelationId": format!("correlation-{session}"),
+                "contentSharingSessionId": session,
+                "contentSharingController": format!("{CONTENT_SHARE}/{session}"),
+                "identifier": identifier,
+                "subject": content["name"],
+                "sessionState": null,
+            }},
+        }},
+    })
+}
+
+fn deck() -> Value {
+    json!({
+        "type": "ppt",
+        "name": "Roadmap.pptx",
+        "webUrl": "https://contoso.sharepoint.com/:p:/r/Doc.aspx?sourcedoc=1",
+    })
+}
+
+fn content_shares(updates: &[CallUpdate]) -> Vec<Option<(String, Option<String>)>> {
+    updates
+        .iter()
+        .filter_map(|update| match update {
+            CallUpdate::Whiteboard(share) => Some(
+                share
+                    .as_ref()
+                    .map(|share| (share.subject.clone(), share.url.clone())),
+            ),
+            _ => None,
+        })
+        .collect()
+}
+
+fn shown_deck() -> Option<(String, Option<String>)> {
+    Some((
+        "Roadmap.pptx".into(),
+        Some("https://contoso.sharepoint.com/:p:/r/Doc.aspx?sourcedoc=1".into()),
+    ))
+}
+
+#[tokio::test]
+async fn drive_meeting_shows_a_deck_the_roster_announces_until_it_ends() {
+    let mut phase = 0u8;
+    let (updates, _) = run_meeting_share_scenario(true, |s, cb_tx, _, updates, requests| {
+        let push = |version, member| {
+            cb_tx
+                .send(roster_push(
+                    s.links.call_id(),
+                    1,
+                    version,
+                    json!({"8:orgid:ana": member}),
+                ))
+                .unwrap();
+        };
+        let joins = requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| request.contains(CONTENT_SHARE))
+            .count();
+        match phase {
+            0 => {
+                push(2, content_presenter(2, "deck", deck()));
+                phase = 1;
+            }
+            1 if joins == 1 && !content_shares(updates).is_empty() => {
+                // Something else about Ana changed: the same deck is not joined again.
+                push(3, content_presenter(3, "deck", deck()));
+                phase = 2;
+            }
+            2 if s
+                .roster
+                .members()
+                .iter()
+                .any(|member| member.mri == "8:orgid:ana") =>
+            {
+                push(
+                    4,
+                    json!({"version": 4, "state": "active", "endpoints": {"ep-ana": {"call": {}}}}),
+                );
+                phase = 3;
+            }
+            3 if s.content_share.is_none() => {
+                assert_eq!(joins, 1);
+                let requests = requests.lock().unwrap();
+                let join = requests
+                    .iter()
+                    .find(|request| request.contains(CONTENT_SHARE))
+                    .unwrap();
+                assert!(join.contains("/content-share/deck"));
+                assert!(join.contains("conversation/contentSharingUpdate/"));
+                assert!(join.contains("conversation/contentSharingEnd/"));
+                return true;
+            }
+            _ => {}
+        }
+        false
+    })
+    .await;
+
+    assert_eq!(content_shares(&updates), [shown_deck(), None]);
+}
+
+#[tokio::test]
+async fn drive_meeting_tells_shared_content_a_new_callback_address() {
+    let address_changes = Arc::new(AtomicBool::new(false));
+    let tab = MeetingTab {
+        present: [(
+            "8:orgid:ana".to_owned(),
+            content_presenter(1, "deck", deck()),
+        )]
+        .into_iter()
+        .collect(),
+        content_share: Some(json!({
+            "sessionId": "deck",
+            "links": {"notificationLinks": format!("{CONTENT_SHARE}/moved")},
+        })),
+        address_changes: address_changes.clone(),
+        missed_roster: Some(Value::Null),
+        ..Default::default()
+    };
+    let mut changed = false;
+    let (updates, _) = run_meeting_share_scenario_with_tab(true, tab, |_, _, _, _, requests| {
+        let sent = |link: &str, address: &str| {
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|request| request.contains(link) && request.contains(address))
+        };
+        if !changed && sent("/content-share/deck", "example.test/before") {
+            address_changes.store(true, Ordering::SeqCst);
+            changed = true;
+        }
+        sent("/content-share/moved", "example.test/after")
+    })
+    .await;
+
+    assert_eq!(content_shares(&updates), [shown_deck()]);
+}
+
+#[tokio::test]
+async fn drive_meeting_goes_back_to_an_older_deck_without_stopping_the_own_share() {
+    let deck_of = |who: &str, session: &str, version| {
+        let mut presenter = content_presenter(
+            version,
+            session,
+            json!({
+                "type": "ppt", "name": session, "webUrl": "https://contoso.sharepoint.com/deck",
+            }),
+        );
+        presenter["details"]["displayName"] = json!(who);
+        presenter
+    };
+    let mut phase = 0u8;
+    let (updates, _) = run_meeting_share_scenario(false, |s, cb_tx, commands, _, _| {
+        let shown = s.content_share.as_ref().map(|share| share.subject.as_str());
+        match phase {
+            0 => {
+                let both = json!({
+                    "8:orgid:ana": deck_of("Ana", "older", 2),
+                    "8:orgid:bo": deck_of("Bo", "newer", 3),
+                });
+                cb_tx
+                    .send(roster_push(s.links.call_id(), 1, 3, both))
+                    .unwrap();
+                phase = 1;
+            }
+            1 if shown == Some("newer") => {
+                commands
+                    .send(CallCommand::StartShare(share_source()))
+                    .unwrap();
+                phase = 2;
+            }
+            2 if s.local_video.share_live() => {
+                cb_tx
+                    .send(TrouterCallback {
+                        request_id: 2,
+                        content_encoding: None,
+                        path: format!(
+                            "callAgent/{}/cs/conversation/contentSharingEnd/",
+                            s.links.call_id()
+                        ),
+                        body: json!({"contentSharingEnd": {
+                            "contentSharingCorrelationId": "correlation-newer",
+                            "presenter": {"id": "8:orgid:bo"},
+                        }})
+                        .to_string(),
+                    })
+                    .unwrap();
+                phase = 3;
+            }
+            3 if shown == Some("older") => {
+                assert!(s.local_video.share_live(), "nobody took over");
+                return true;
+            }
+            _ => {}
+        }
+        false
+    })
+    .await;
+
+    let shown: Vec<_> = content_shares(&updates)
+        .into_iter()
+        .map(|share| share.unwrap().0)
+        .collect();
+    assert_eq!(shown, ["newer", "older"]);
+}
+
+#[tokio::test]
+async fn drive_meeting_shows_a_board_that_was_shared_before_the_user_joined() {
+    let board = |link: &str| format!("https://app.whiteboard.microsoft.com/meeting{link}");
+    let tab = MeetingTab {
+        present: [(
+            "8:orgid:ana".to_owned(),
+            content_presenter(1, "board", json!({"type": "whiteboard", "url": board("")})),
+        )]
+        .into_iter()
+        .collect(),
+        // Only the answer to the join has the link that lets a guest in.
+        content_share: Some(json!({
+            "sessionId": "board",
+            "presenter": {"id": "8:orgid:ana"},
+            "sessionState": json!({"url": board("?encodedShareLink=1")}).to_string(),
+        })),
+        ..Default::default()
+    };
+    let (updates, _) = run_meeting_share_scenario_with_tab(true, tab, |s, _, _, _, _| {
+        s.content_share
+            .as_ref()
+            .and_then(|share| share.url.as_deref())
+            .is_some_and(|url| url.contains("encodedShareLink"))
+    })
+    .await;
+
+    let shown: Vec<_> = content_shares(&updates)
+        .into_iter()
+        .map(|share| share.unwrap().1.unwrap())
+        .collect();
+    assert_eq!(shown, [board(""), board("?encodedShareLink=1")]);
 }
 
 #[tokio::test]
@@ -1588,6 +1999,7 @@ async fn drive_meeting_companion_takeover_cancels_queued_share_and_routes_compan
                         recovery_answer: None,
                         connected: false,
                         retargeted: false,
+                        remote_audio_inactive: false,
                     });
                     s.share_pending = Some(ShareSource {
                         id: 9,

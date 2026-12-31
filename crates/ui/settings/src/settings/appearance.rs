@@ -1,3 +1,4 @@
+use app_ui_kit::spoken::{SpokenControl as _, read_text};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -12,6 +13,7 @@ use crate::views::settings_rows::{
     Choice, ROW_INSET, caption, control_row, radio, select_with_width, titled, toggle_row,
 };
 use app_base::ui_locale::LocalePreference;
+use teams_core::ChatSettingChange;
 
 const TILE_WIDTH: f32 = 168.;
 const TILE_PADDING: f32 = 8.;
@@ -59,7 +61,7 @@ pub fn render(app: &Entity<AppState>, cx: &App) -> Div {
             scheme.id == current.color_scheme.id,
             scheme_preview(scheme.palette(scheme.effective_shade(chosen_shade))),
         )
-        .on_click(move |_, _, cx| {
+        .on_press(move |_, _, cx| {
             let store = app.read(cx).store.clone();
             active_appearance::set_color_scheme(scheme, &store, cx);
         })
@@ -125,6 +127,8 @@ pub fn render(app: &Entity<AppState>, cx: &App) -> Div {
             &[("path", &path), ("keys", &keys)],
         ))
     });
+    let sign_language = app.read(cx).sign_language().enabled;
+    let sign_app = app.clone();
     v_flex()
         .w_full()
         .child(caption(&tr("settings.caption.language")))
@@ -149,7 +153,7 @@ pub fn render(app: &Entity<AppState>, cx: &App) -> Div {
                     .pb(px(8.))
                     .text_size(theme::text_label())
                     .text_color(theme::text_muted())
-                    .child(notice),
+                    .child(read_text("settings-file-notice", notice)),
             )
         })
         .child(control_row(
@@ -178,9 +182,24 @@ pub fn render(app: &Entity<AppState>, cx: &App) -> Div {
                 theme::text_muted(),
                 auto_collapse,
             )
-            .on_click(move |_, _, cx| {
+            .on_press(move |_, _, cx| {
                 bar_app.update(cx, |state, cx| {
                     state.set_app_bar_auto_collapse(!auto_collapse, cx)
+                })
+            }),
+        )
+        .child(caption(tr("settings.caption.accessibility")))
+        .child(
+            toggle_row(
+                "settings-sign-language",
+                tr("settings.appearance.sign_language"),
+                tr("settings.appearance.sign_language_detail"),
+                theme::text_muted(),
+                sign_language,
+            )
+            .on_press(move |_, _, cx| {
+                sign_app.update(cx, |state, cx| {
+                    state.save_chat_setting(ChatSettingChange::SignLanguageMode(!sign_language), cx)
                 })
             }),
         )
@@ -190,8 +209,11 @@ fn choice_group(
     title: impl Into<SharedString>,
     detail: impl Into<SharedString>,
     tiles: impl Iterator<Item = Stateful<Div>>,
-) -> Div {
+) -> Stateful<Div> {
+    let title = title.into();
     v_flex()
+        .id(title.clone())
+        .group_named(title.clone())
         .w_full()
         .px(px(ROW_INSET))
         .py(px(12.))
@@ -209,6 +231,9 @@ fn choice_group(
 fn tile(id: SharedString, label: &'static str, selected: bool, preview: Div) -> Stateful<Div> {
     v_flex()
         .id(id)
+        .role(Role::RadioButton)
+        .aria_label(label)
+        .aria_toggled(selected.into())
         .w(px(TILE_WIDTH))
         .flex_none()
         .p(px(TILE_PADDING))

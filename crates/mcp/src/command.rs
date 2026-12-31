@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
 use axum::extract::{Path, State};
@@ -18,10 +19,11 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use store::Store;
 
+use crate::events::{cursor_from_seq, parse_cursor};
 use crate::hub::{
     AbsenceChange, AgentHub, AppRequest, CallParticipantAction, CallParticipantRole, ChosenMeeting,
-    EventKind, ForwardedFrom, MeetingAnswer, MeetingEdit, MeetingForward, MeetingResponse,
-    ProposalMention, ReviewedChange, StatusChange, StatusChoice,
+    EventKind, EventName, ForwardedFrom, MeetingAnswer, MeetingEdit, MeetingForward,
+    MeetingResponse, ProposalMention, ReviewedChange, StatusChange, StatusChoice,
 };
 use crate::meetings::{
     CreateMeetingParams, FindAvailabilityParams, MAX_ATTENDEES, MEETINGS_DISABLED,
@@ -52,6 +54,9 @@ const MAX_SEARCH_HITS: usize = 1000;
 const PICTURE_PREFIX: &str = "picture:";
 /// Names the command on the review card, where agents have their own names.
 const AGENT: &str = "command-line";
+
+const STOP_SHARE_CHECKS: usize = 25;
+const STOP_SHARE_STEP: std::time::Duration = std::time::Duration::from_millis(200);
 /// How the store names the folder a pinned chat is in.
 const FAVORITES_KIND: &str = "favorite";
 /// The kinds of the sections Teams makes itself. Every other section is the user's own.
@@ -77,6 +82,8 @@ const NO_FOLDER: &str = "none";
 const ORGANIZE_DISABLED: &str =
     "organizing the chat list is turned off (enable it in Rusty Teams Settings > MCP and CLI)";
 const MAX_WAIT_SECONDS: u64 = 50;
+/// How long a list loads the newer messages of more and more conversations.
+const LOADING_LIMIT: Duration = Duration::from_secs(60);
 /// Teams takes a message within a second or two. After this the command ends without its id.
 const DELIVERY_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
 
@@ -446,7 +453,7 @@ async fn dispatched(commands: &Commands, noun: &str, verb: &str, body: &str) -> 
             Ok(asked) => commands.start_share(asked).await,
             Err(error) => Err(error),
         },
-        ("share", "stop") => commands.call(AppRequest::StopShare).await,
+        ("share", "stop") => commands.stop_share().await,
         ("participant", "list") => commands.participants().await,
         ("participant", "add") => match parse(&body) {
             Ok(asked) => commands.add_participants(asked).await,
@@ -995,8 +1002,8 @@ struct TranscriptAsked {
 
 #[derive(Debug, Deserialize)]
 struct EventsAsked {
-    /// Where the last answer ended. Without it, everything from now on.
-    since: Option<u64>,
+    /// A cursor of an event or of the last answer. Without it, everything from now on.
+    since: Option<String>,
     #[serde(default)]
     conversations: Vec<String>,
     #[serde(default)]
@@ -1010,6 +1017,9 @@ struct WaitAsked {
     since: u64,
     timeout_seconds: Option<u64>,
 }
+
+/// Stands where events are gone, because the app was restarted or too much happened.
+const EVENTS_MISSING: &str = "events_missing";
 
 fn is_own_folder(kind: &str) -> bool {
     let kind = kind.to_ascii_lowercase();
@@ -1302,6 +1312,15 @@ impl Commands {
         &self,
         store: &Store,
     ) -> Result<Vec<(Option<DateTime<Utc>>, Value)>, Failure> {
+        self.conversations_with(store, None)
+    }
+
+    /// With a team only its channels, also those that another team shares with it.
+    fn conversations_with(
+        &self,
+        store: &Store,
+        only_team: Option<&str>,
+    ) -> Result<Vec<(Option<DateTime<Utc>>, Value)>, Failure> {
         let policy = self.policy();
         let mut pinned = store.pinned_channel_ids().map_err(Failure::internal)?;
         for folder in store.folders().map_err(Failure::internal)? {
@@ -1325,24 +1344,26 @@ impl Commands {
                 (chat.last_message_at, item)
             })
             .collect();
-        for team in store.sidebar().map_err(Failure::internal)?.teams {
-            for channel in team.channels {
-                if !policy.can_read(ConversationKind::Channel, &channel.id) {
-                    continue;
-                }
-                let item = json!({
-                    "id": channel.id,
-                    "kind": kind_word(ConversationKind::Channel),
-                    "title": channel.name,
-                    "team_id": team.team.id,
-                    "team": team.team.name,
-                    "last_message_at": channel.last_message_at.map(timestamp),
-                    "unread": channel.unread,
-                    "pinned": pinned.contains(&channel.id),
-                    "hidden": team.hidden || team.hidden_channel_ids.contains(&channel.id),
-                });
-                found.push((channel.last_message_at, item));
+        let mut sidebar = store.sidebar().map_err(Failure::internal)?;
+        if let Some(id) = only_team {
+            sidebar.teams.retain(|team| team.team.id == id);
+        }
+        for (team, channel) in sidebar.channels_once() {
+            if !policy.can_read(ConversationKind::Channel, &channel.id) {
+                continue;
             }
+            let item = json!({
+                "id": channel.id,
+                "kind": kind_word(ConversationKind::Channel),
+                "title": channel.name,
+                "team_id": team.team.id,
+                "team": team.team.name,
+                "last_message_at": channel.last_message_at.map(timestamp),
+                "unread": channel.unread,
+                "pinned": pinned.contains(&channel.id),
+                "hidden": team.hidden || team.hidden_channel_ids.contains(&channel.id),
+            });
+            found.push((channel.last_message_at, item));
         }
         found.sort_by(|(left, _), (right, _)| right.cmp(left));
         Ok(found)
@@ -1364,7 +1385,7 @@ impl Commands {
         };
         let title = asked.title.as_deref().map(str::to_lowercase);
         let items = self
-            .all_conversations(&store)?
+            .conversations_with(&store, asked.team.as_deref())?
             .into_iter()
             .map(|(_, item)| item)
             .filter(|item| {
@@ -2207,6 +2228,13 @@ impl Commands {
                 "--unread only works without a conversation",
             ));
         }
+        let mut incomplete = false;
+        if let Some(since) = asked.since
+            && asked.page.cursor.is_none()
+        {
+            let refresh = self.tools.refresh_conversation(&conversation, since);
+            incomplete = !refresh.await.map_err(Failure::from_tool)?;
+        }
         let page = self
             .tools
             .read_messages(Parameters(ReadMessagesParams {
@@ -2240,7 +2268,11 @@ impl Commands {
             })
             .map(renamed)
             .collect();
-        Ok(json!({"items": items, "next_cursor": next}))
+        let mut list = json!({"items": items, "next_cursor": next});
+        if incomplete {
+            list["incomplete"] = json!(true);
+        }
+        Ok(list)
     }
 
     async fn saved(&self, asked: MessagesAsked) -> Answer {
@@ -2365,18 +2397,21 @@ impl Commands {
         if asked.thread.is_some() {
             return Err(Failure::argument("--thread needs a conversation"));
         }
-        let page = self
-            .tools
-            .recent_messages(Parameters(RecentMessagesParams {
+        let deadline = tokio::time::Instant::now() + LOADING_LIMIT;
+        let (mut page, refreshed) = loop {
+            let params = RecentMessagesParams {
                 since: asked.since,
                 limit: Some(asked.page.limit()),
                 unread_only: Some(asked.unread),
                 kinds: None,
                 cursor: asked.page.cursor.clone(),
-            }))
-            .await
-            .map_err(Failure::from_tool)?;
-        let mut page: Value = serde_json::from_str(&page).map_err(Failure::internal)?;
+            };
+            let page = self.tools.recent_page(params).await;
+            let (page, refreshed) = page.map_err(Failure::from_tool)?;
+            if !refreshed.more || tokio::time::Instant::now() >= deadline {
+                break (page, refreshed);
+            }
+        };
         let items: Vec<Value> = match page["messages"].take() {
             Value::Array(messages) => messages
                 .into_iter()
@@ -2387,7 +2422,11 @@ impl Commands {
                 .collect(),
             _ => Vec::new(),
         };
-        Ok(json!({"items": items, "next_cursor": page["next_cursor"].take()}))
+        let mut list = json!({"items": items, "next_cursor": page["next_cursor"].take()});
+        if refreshed.incomplete() {
+            list["incomplete"] = json!(true);
+        }
+        Ok(list)
     }
 
     async fn message_with_link(&self, asked: MessageAsked) -> Answer {
@@ -3073,6 +3112,27 @@ impl Commands {
         Ok(call)
     }
 
+    /// The call can refuse to stop now, so this waits until nothing is shared any more.
+    async fn stop_share(&self) -> Answer {
+        let mut call = self.call(AppRequest::StopShare).await?;
+        for _ in 0..STOP_SHARE_CHECKS {
+            if call["sharing"] != true {
+                return Ok(call);
+            }
+            tokio::time::sleep(STOP_SHARE_STEP).await;
+            let now = self.ask_app(AppRequest::Get).await?;
+            if now.is_null() {
+                // The call itself has ended.
+                call["sharing"] = json!(false);
+                return Ok(call);
+            }
+            call = now;
+        }
+        Err(Failure::internal(
+            "the call still shares: another change of the call is running, try again",
+        ))
+    }
+
     /// Nobody notices anything before the user joins on that screen.
     async fn join_call(&self, asked: JoinCallAsked) -> Answer {
         self.may_use_calls()?;
@@ -3710,6 +3770,7 @@ impl Commands {
     }
 
     /// What happens in the allowed conversations. No `items` when nothing did until the timeout.
+    /// When events after `since` are gone, the first item says so and the answer comes at once.
     async fn events(&self, asked: EventsAsked) -> Answer {
         if !asked.conversations.is_empty() {
             let store = self.store()?;
@@ -3717,29 +3778,33 @@ impl Commands {
                 self.readable(&store, conversation)?;
             }
         }
-        let known = EventKind::TYPES;
-        if let Some(unknown) = asked
-            .types
-            .iter()
-            .find(|name| !known.contains(&name.as_str()))
-        {
-            return Err(Failure::argument(format!(
-                "unknown type {unknown}, there are {}",
-                known.join(", ")
-            )));
-        }
-        let seconds = asked.timeout_seconds.unwrap_or(MAX_WAIT_SECONDS);
+        let types = EventName::parse_all(&asked.types).map_err(Failure::argument)?;
+        let epoch = self.hub.events_epoch();
+        let (mut since, gone) = match &asked.since {
+            None => (self.hub.last_seq(), false),
+            Some(cursor) => match parse_cursor(epoch, cursor) {
+                Ok(Some(seq)) => (seq, self.hub.events_gone(seq)),
+                // From before the app started: all that happened since then is new.
+                Ok(None) => (0, true),
+                Err(()) => return Err(Failure::argument("this is no cursor of event watch")),
+            },
+        };
+        let seconds = match gone {
+            true => 0,
+            false => asked.timeout_seconds.unwrap_or(MAX_WAIT_SECONDS),
+        };
         let deadline = tokio::time::Instant::now()
             + std::time::Duration::from_secs(seconds.min(MAX_WAIT_SECONDS));
-        let mut since = asked.since.unwrap_or_else(|| self.hub.last_seq());
         loop {
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-            let (events, next) = self.hub.wait_events(Some(since), left).await;
+            let (events, next) = (self.hub).wait_events_of(Some(since), left, &types).await;
             since = next;
-            let items: Vec<Value> = events
+            let mut first = None;
+            let mut items: Vec<Value> = events
                 .iter()
                 .filter(|event| {
                     asked.conversations.is_empty()
+                        || matches!(event.kind, EventKind::ConnectionChanged { .. })
                         || asked
                             .conversations
                             .iter()
@@ -3747,17 +3812,25 @@ impl Commands {
                 })
                 .filter_map(|event| {
                     let mut item = serde_json::to_value(event).ok()?;
-                    let name = item["type"].as_str()?;
-                    if !asked.types.is_empty() && !asked.types.iter().any(|asked| asked == name) {
-                        return None;
-                    }
                     item["time"] = json!(timestamp(event.at));
+                    item["cursor"] = json!(cursor_from_seq(epoch, event.seq));
                     item.as_object_mut()?.remove("seq");
+                    first.get_or_insert(event.seq);
                     Some(item)
                 })
                 .collect();
+            if gone {
+                // Going on from here must not find the same events missing again.
+                let known = first.map_or(next, |seq| seq - 1);
+                let missing = json!({
+                    "type": EVENTS_MISSING,
+                    "time": timestamp(Utc::now()),
+                    "cursor": cursor_from_seq(epoch, known),
+                });
+                items.insert(0, missing);
+            }
             if !items.is_empty() || tokio::time::Instant::now() >= deadline {
-                return Ok(json!({"items": items, "since": since}));
+                return Ok(json!({"items": items, "since": cursor_from_seq(epoch, since)}));
             }
         }
     }

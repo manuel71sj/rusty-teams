@@ -4,6 +4,7 @@ pub mod ams;
 pub mod app_bar;
 mod authz;
 pub mod bot_profiles;
+pub mod busy_on_busy;
 pub mod caldav;
 pub mod calendar;
 pub mod calllog;
@@ -12,6 +13,7 @@ pub mod channel_notifications;
 pub mod channel_visibility;
 pub mod chat_listing;
 pub mod chat_notifications;
+pub mod chat_requests;
 pub mod chat_settings;
 pub mod compose_copilot;
 pub mod conversations;
@@ -28,9 +30,12 @@ pub mod gifs;
 pub mod google_calendar;
 pub mod graph_events;
 pub mod ical;
+pub mod join_requests;
 mod json_id;
 pub use authz::forget_skype_tokens;
+pub use join_requests::{JoinRefusal, JoinRequest};
 pub use json_id::id_text;
+pub mod deleted_channels;
 pub mod language_settings;
 pub mod links;
 mod mask;
@@ -42,20 +47,26 @@ pub mod outlook_cloud_settings;
 pub mod outlook_people_calendars;
 pub mod personal;
 pub mod pins;
+pub mod policy_case;
 pub mod post_follow;
 pub mod presence;
+pub mod priority_contacts;
+pub mod rc_list;
 pub mod reactions;
 pub mod read_horizon;
 pub mod realtime;
 pub mod recap;
 pub mod receipts;
 pub mod recording_policy;
+pub mod safe_links;
 pub mod saved;
+pub mod sensitivity_labels;
 pub mod settings;
 pub mod sound_settings;
 pub mod sounds;
 pub mod substrate_search;
 pub mod team_admin;
+pub mod team_settings;
 pub mod teams_cdn;
 pub mod tenants;
 pub mod thread_activity;
@@ -64,11 +75,15 @@ pub mod transcripts;
 pub mod translate;
 pub mod user_profiles;
 pub mod window;
+mod workflow_ids;
+pub mod workflows;
+pub mod workplace;
 
 const CLIENT_VERSION: &str = "1415/26091712213";
 
 pub use activity_feed::{
     ACTIVITY_FEED_ID, ActivityFeed, ActivityHorizons, ActivityItem, ActivitySnapshot,
+    PendingActivityMarks,
 };
 pub use activity_mentions::{MentionActivity, MentionKind, mentions_of};
 pub use app_bar::{AppBarClient, PinnedApp};
@@ -90,20 +105,22 @@ pub use calendar::{
 };
 pub use calllog::{CallDirection, CallLogEntry, CallOutcome};
 pub use cards::{
-    CardActions, ChatApp, InvokeRequest, InvokeResponse, TaskContent, TaskContinue, TaskResponse,
-    bot_guid, bot_mri,
+    CardActions, ChatApp, DialogLength, InvokeRequest, InvokeResponse, TaskContent, TaskContinue,
+    TaskResponse, bot_guid, bot_mri,
 };
 pub use channel_notifications::{ChannelNotificationLevel, ChannelNotifications, ChannelSettings};
 pub use channel_visibility::{ChannelKind, ChannelMembership, ChannelTarget, ChannelVisibility};
 pub use chat_listing::{ChatListing, ConversationPage, MessagePage, aggregator_chat};
 pub use chat_notifications::{ChatNotificationMode, ChatNotificationWrite, DesktopNotifications};
+pub use chat_requests::{ChatRequests, is_chat_request};
 pub use chat_settings::{
     ActivityAlert, ChatAccountSettings, ChatSettingChange, ChatSettingsClient,
     ChatSettingsDocument, EnterKeyBehavior, MeetingChatNotifications, MessageDensity,
-    NotificationAccountSettings, NotificationPreset, UpArrowBehavior,
+    NotificationAccountSettings, NotificationPreset, SignLanguageSettings, UpArrowBehavior,
 };
 pub use conversations::{ConversationState, Conversations};
 pub use copy_restriction::copy_blocked;
+pub use deleted_channels::DeletedChannel;
 pub use drafts::{ComposeDraft, DraftList, ScheduledDraft, ScheduledDrafts};
 pub use emotions::{EmotionReaction, MessageEmotions, parse_message_emotions, user_id_from_mri};
 pub use error::{Error, Result};
@@ -134,18 +151,24 @@ pub use members::{
     TopicProblem, topic_problem,
 };
 pub use message_reminders::{MessageReminder, ReminderChange};
-pub use messages::{ConversationRef, Messages, new_client_message_id};
-pub use pins::{
-    ChannelFeed, ChannelLayout, ChannelTab, ChatPinbar, FeedFollow, Folder, FolderKind, Folders,
-    ListedChannel, ListedTeam, PinnedChannels, PinnedChats, PinnedMessage, Pins, TeamLayout,
-    TeamRights, ThreadState,
+pub use messages::{
+    ConversationRef, EditChanges, Messages, client_message_id, new_client_message_id,
 };
-pub use post_follow::{PostFollowState, parse_post_follow_states};
+pub use messaging_policy::StorylinePolicy;
+pub use pins::{
+    ChannelAccess, ChannelFeed, ChannelLayout, ChannelLock, ChannelTab, ChatPinbar, FeedFollow,
+    Folder, FolderKind, Folders, ListedChannel, ListedTeam, NewTab, PinnedChannels, PinnedChats,
+    PinnedMessage, Pins, TabTarget, TeamLayout, TeamRights, ThreadState, entity_tab_link,
+    file_site_url, file_tab_viewer,
+};
+pub use post_follow::PostFollowState;
 pub use presence::{
     ActivityReporting, EndpointPresence, ForcedAvailability, ForcedKind, PresenceLookup,
     PresenceService, PresenceStatus, StatusNote, UserPresence, WorkLocation, WorkLocationKind,
     WorkLocationSource, error_status, is_endpoint_missing,
 };
+pub use priority_contacts::list_priority_contacts;
+pub use rc_list::RcList;
 pub use reactions::{
     CustomEmoji, custom_emoji, emotion_glyph, emotion_key, emotion_keys, insert_skin_tone,
     is_diverse_emoji, reaction_glyph_for_key, reaction_key, reaction_keys, reaction_keys_to_send,
@@ -157,11 +180,12 @@ pub use realtime::{
     TrouterEndpoint, TypingEvent,
 };
 pub use recap::{
-    Attendance, AttendanceRecord, Occurrence, Recap, RecordingDetails, TranscriptFormat,
-    days_until_expiry,
+    Attendance, AttendanceRecord, AttendanceReport, AttendanceVisit, Occurrence, Recap,
+    RecordingDetails, TranscriptFormat, days_until_expiry,
 };
 pub use receipts::{MemberHorizon, Receipts};
 pub use recording_policy::{RecordingPolicy, parse_recording_policy};
+pub use safe_links::{SafeLinksClient, SafeLinksPolicy, needs_check as link_needs_check};
 pub use saved::SavedMessage;
 pub use settings::{
     AppConsumptionHorizon, ChatSection, ChatSectionSettings, UserSettings,
@@ -173,8 +197,11 @@ pub use substrate_search::{
 };
 pub use team_admin::{
     ChannelEdit, ChannelPrivacy, CreateTeamOutcome, ExistingChannel, JoinableTeam, JoinedByCode,
-    LeaveTeamOutcome, LinkedFolder, Mailbox, NewChannel, NewTeam, TeamAdmin, TeamCreation,
-    TeamMemberChange, TeamMemberOutcome, TeamPrivacy,
+    LeaveTeamOutcome, LinkedFolder, Mailbox, NewChannel, NewTeam, TeamAdmin, TeamChange,
+    TeamCreation, TeamMemberChange, TeamMemberOutcome, TeamPrivacy,
+};
+pub use team_settings::{
+    GiphyRating, JoinCodeRequest, TeamPermission, TeamSettingChange, TeamSettings,
 };
 pub use tenants::{Tenant, home_is_ambiguous, list_tenants, settle_home};
 pub use thread_activity::{ThreadActivity, ThreadActivityKind};
@@ -188,3 +215,7 @@ pub use translate::{
 };
 pub use user_profiles::{UserProfile, UserProfiles};
 pub use window::{MessageWindow, WindowDirection};
+pub use workflows::{
+    MANAGE_WORKFLOWS_URL, WORKFLOWS_APPS, WorkflowPlace, WorkflowTemplate, WorkflowTemplates,
+    Workflows, workflow_web_link,
+};

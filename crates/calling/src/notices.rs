@@ -2,6 +2,8 @@
 pub const NOTICE_DETAIL_SEP: char = '\u{1f}';
 
 pub const CONSENT_FIRST_NOTICE: &str = "calls.notice.consent_first";
+pub const MUTED_BY_SOMEONE_NOTICE: &str = "calls.notice.muted_by_someone";
+pub const SPEAKING_WHILE_MUTED_NOTICE: &str = "calls.notice.speaking_while_muted";
 pub const ON_HOLD_NOTICE: &str = "calls.notice.on_hold";
 pub const CHANGE_RUNNING_NOTICE: &str = "calls.notice.change_running";
 pub const VIDEO_FAILED_NOTICE: &str = "calls.notice.video_failed";
@@ -54,8 +56,11 @@ pub const MIC_SETTING_FAILED_NOTICE: &str = "calls.notice.mic_setting_failed";
 pub const CAMERA_SETTING_FAILED_NOTICE: &str = "calls.notice.camera_setting_failed";
 pub const ATTENDEE_SETTINGS_FAILED_NOTICE: &str = "calls.notice.attendee_settings_failed";
 pub const INVITE_PERSON_FAILED_NOTICE: &str = "calls.notice.invite_person_failed";
+pub const TOGETHER_FOR_ALL_FAILED_NOTICE: &str = "calls.together.for_all_failed";
+pub const STOP_TOGETHER_FOR_ALL_FAILED_NOTICE: &str = "calls.together.stop_for_all_failed";
 pub const SPOTLIGHT_FAILED_NOTICE: &str = "calls.notice.spotlight_failed";
 pub const STOP_SPOTLIGHT_FAILED_NOTICE: &str = "calls.notice.stop_spotlight_failed";
+pub const LISTEN_TO_FAILED_NOTICE: &str = "calls.notice.listen_to_failed";
 pub const MEETING_TIMER_FAILED_NOTICE: &str = "calls.notice.meeting_timer_failed";
 
 pub const CAPTIONS_NO_CHAT_NOTICE: &str = "calls.notice.captions_no_chat";

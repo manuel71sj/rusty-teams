@@ -16,11 +16,12 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use teams_core::{
-    CODE_HEADER_MARK, CUSTOM_EMOJI_MARK, Draft, DraftLine, Edit, EnterKeyBehavior, FormatState,
-    MarkKind, MentionCandidate, MentionInput, OBJECT_MARK, TABLE_MARK, TypingStyle,
-    UpArrowBehavior, UploadedFile, changed_span, map_offset, reverse_edits,
+    CODE_HEADER_MARK, CUSTOM_EMOJI_MARK, Draft, Edit, EnterKeyBehavior, FormatState, MarkKind,
+    MentionCandidate, MentionInput, OBJECT_MARK, TABLE_MARK, TypingStyle, UpArrowBehavior,
+    UploadedFile, changed_span, map_offset, reverse_edits,
 };
 
+mod alt_text;
 mod attach_menu;
 mod cloud_picker;
 mod code_language;
@@ -28,7 +29,9 @@ mod custom_emoji;
 pub mod delivery;
 mod drafts;
 mod emoji_pictures;
+mod enter_hint;
 mod format_menus;
+pub mod link_access;
 mod menu_press;
 pub mod plus_menu;
 mod post;
@@ -56,6 +59,7 @@ mod toolbar;
 mod upload;
 pub mod voice;
 use history::step_kind;
+use mentions::Copied;
 #[cfg(any(test, feature = "test-support"))]
 pub use mentions::active_mention;
 use upload::{image_id, image_token};
@@ -121,6 +125,8 @@ pub fn bind_keys(cx: &mut App) {
 }
 
 enum UploadEvent {
+    /// Asked before the chat gets access: somebody from outside can have joined meanwhile.
+    MayShare(tokio::sync::oneshot::Sender<bool>),
     Progress(u8),
     Uploaded(UploadedFile),
     Finished(UploadResult),
@@ -152,6 +158,7 @@ pub enum ComposerEvent {
     Edited,
     ClosePost,
     RestorePost(Option<String>),
+    ShowParticipants,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -247,6 +254,12 @@ struct HistoryStep {
 
 struct LinkEditor {
     range: Range<usize>,
+    /// The draft text `range` belongs to. The format bar or a loaded picture can change it.
+    draft_text: String,
+    /// What was selected before, for the way back into the message.
+    selection: Range<usize>,
+    /// `None` when the selection has more than one line or pictures a text field cannot hold.
+    text: Option<Entity<InputState>>,
     field: Entity<InputState>,
     refused: bool,
     _edits: Subscription,
@@ -268,6 +281,8 @@ pub struct Composer {
     inline: bool,
     replies: Vec<ReplyPreview>,
     editing: Option<EditPreview>,
+    /// The draft's attachments while a sent message is edited: `tray` holds the edit's then.
+    tray_before_edit: Option<AttachmentTray>,
     /// The text the edit started from.
     edited_text: Option<String>,
     mention_inputs: HashMap<String, MentionInput>,
@@ -307,6 +322,8 @@ pub struct Composer {
     uploads: HashMap<u64, UploadHandle>,
     demo_failed: HashSet<u64>,
     carry_images_into: Option<String>,
+    /// The stored draft as this chat showed it, to tell whether the user changed it since.
+    loaded_draft: drafts::DraftContent,
     preserve_stored_draft: Option<String>,
     kept_target_draft: Option<String>,
     draft_save: Option<Task<()>>,
@@ -335,6 +352,9 @@ pub struct Composer {
     pending_anchors: HashMap<u64, usize>,
     link: ComposeLink,
     fun_picker: Entity<FunPicker>,
+    fun_open: Rc<Cell<bool>>,
+    /// The GIFs open with the next frame, once the popover of the picker is there.
+    gif_wanted: Rc<Cell<bool>>,
     tables: TableViews,
     table_counter: usize,
     table_picker: Option<TablePicker>,
@@ -358,6 +378,9 @@ pub struct Composer {
     previous_subject: String,
     announcement: Option<post::AnnouncementDraft>,
     audience: Option<(String, usize)>,
+    /// The channel whose size was asked for, until the answer, so typing does not ask again. It
+    /// stays after a failure.
+    audience_asked: Option<String>,
     active_cell: Option<(String, teams_core::Cell)>,
     table_selection: Option<(String, table::TableLine)>,
     cell_style: Option<(String, teams_core::Cell, TypingStyle)>,
@@ -367,6 +390,8 @@ pub struct Composer {
     rewrite: rewrite::RewritePanel,
     attach_menu: attach_menu::AttachMenu,
     cloud_picker: Option<(Entity<cloud_picker::CloudPicker>, Subscription)>,
+    /// The reply in a thread goes to the chat as well. Like in Teams, for one message.
+    share_in_main: bool,
     delivery_menu: bool,
     plus_menu: bool,
     /// The menus that were open when the mouse button went down.
@@ -452,6 +477,7 @@ impl Composer {
             inline: false,
             replies: Vec::new(),
             editing: None,
+            tray_before_edit: None,
             edited_text: None,
             mention_inputs: HashMap::new(),
             mention_counter: 0,
@@ -494,6 +520,7 @@ impl Composer {
             uploads: HashMap::new(),
             demo_failed: HashSet::new(),
             carry_images_into: None,
+            loaded_draft: None,
             preserve_stored_draft: None,
             kept_target_draft: None,
             draft_save: None,
@@ -515,6 +542,8 @@ impl Composer {
             pending_anchors: HashMap::new(),
             link: ComposeLink::default(),
             fun_picker,
+            fun_open: Rc::default(),
+            gif_wanted: Rc::default(),
             tables: TableViews::default(),
             table_counter: 0,
             table_picker: None,
@@ -533,6 +562,7 @@ impl Composer {
             previous_subject: String::new(),
             announcement: None,
             audience: None,
+            audience_asked: None,
             active_cell: None,
             table_selection: None,
             cell_style: None,
@@ -542,6 +572,7 @@ impl Composer {
             rewrite: rewrite::RewritePanel::default(),
             attach_menu: attach_menu::AttachMenu::default(),
             cloud_picker: None,
+            share_in_main: false,
             delivery_menu: false,
             plus_menu: false,
             menus_at_press: menu_press::OpenMenus::default(),
@@ -576,6 +607,9 @@ impl Composer {
             self.sync_text_pictures(window, cx);
             self.update_emoji(cx);
             self.update_mention(cx);
+            if self.mentions_team_or_channel(cx) {
+                self.load_audience(cx);
+            }
             self.update_slash(cx);
             self.update_link_preview(cx);
             self.schedule_draft_save(cx);
@@ -893,6 +927,7 @@ impl Composer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.leave_rewrite(window, cx);
         let end = draft.text().len();
         self.input.update(cx, |state, cx| {
             state.set_value(content, window, cx);
@@ -1137,9 +1172,9 @@ impl Composer {
         }
         let selected = &self.draft.text()[selection.clone()];
         let lines = if selected.contains(OBJECT_MARK) {
-            self.draft.slice_without_objects(selection)
+            self.draft.slice_without_objects(selection.clone())
         } else {
-            self.draft.slice(selection)
+            self.draft.slice(selection.clone())
         };
         let text = if selected.contains([TABLE_MARK, CUSTOM_EMOJI_MARK]) {
             Draft::from_lines(&lines).plain_text()
@@ -1149,13 +1184,23 @@ impl Composer {
         if text.is_empty() {
             return true;
         }
-        cx.write_to_clipboard(ClipboardItem::new_string_with_json_metadata(text, lines));
+        let mentions = self.copied_mentions(selection, cx);
+        cx.write_to_clipboard(ClipboardItem::new_string_with_json_metadata(
+            text,
+            Copied { lines, mentions },
+        ));
         true
     }
 
-    fn copied_lines(item: &ClipboardItem, text: &str) -> Option<Vec<DraftLine>> {
+    fn copied(item: &ClipboardItem, text: &str) -> Option<Copied> {
         item.entries().iter().find_map(|entry| match entry {
-            ClipboardEntry::String(string) if string.text() == text => string.metadata_json(),
+            ClipboardEntry::String(string) if string.text() == text => {
+                string.metadata_json().or_else(|| {
+                    let lines = string.metadata_json()?;
+                    let mentions = Vec::new();
+                    Some(Copied { lines, mentions })
+                })
+            }
             _ => None,
         })
     }
@@ -1254,6 +1299,11 @@ impl Composer {
             None => return,
         }
         cx.notify();
+    }
+
+    /// Whether a list of commands, people or emoji lies over the messages.
+    pub fn shows_list(&self) -> bool {
+        self.slash_popup.is_some() || self.emoji_popup.is_some() || self.popup.is_some()
     }
 
     fn popup_is_open(&self) -> bool {
@@ -1411,18 +1461,19 @@ impl Composer {
             self.synced_draft = None;
             self.draft_before_edit = None;
             let carry = self.carry_images_into.take().as_deref() == Some(conversation_id);
-            self.move_voice(conversation_id);
+            self.leave_place(carry, cx);
+            self.take_voice(conversation_id);
             self.conversation_id = Some(conversation_id.to_owned());
             self.draft_thread = thread_root.map(str::to_owned);
             self.restored_subject = None;
             self.close_rewrite();
             self.close_attach_menu(window, cx);
-            self.cancel_uploads();
             let dropped = if carry {
                 self.tray.keep_images_only()
             } else {
                 self.tray.clear()
             };
+            self.cancel_uploads();
             self.discard_uploaded(dropped, cx);
             self.remove_orphan_image_tokens(window, cx);
             self.replies.clear();
@@ -1437,12 +1488,19 @@ impl Composer {
             self.table_menu = None;
             self.format_popup = None;
             self.format_overflow = false;
-            self.reset_importance();
+            self.reset_delivery();
             let kept_draft = self.kept_target_draft.take().as_deref() == Some(conversation_id);
             if !carry {
                 self.load_stored_draft(window, cx);
             } else if kept_draft {
                 self.preserve_stored_draft = Some(conversation_id.to_owned());
+            }
+            // After the draft: loading it empties the tray.
+            if let Some(place) = self.place() {
+                self.tray.take_back(&place);
+            }
+            if self.files_refused(cx) {
+                self.drop_refused_files(cx);
             }
             cx.notify();
         } else {
@@ -1450,10 +1508,9 @@ impl Composer {
         }
     }
 
-    /// The draft's images follow the user into this chat; any other switch clears the tray.
-
     /// Quotes one more message after the others. `false` when Teams allows no further quote.
     pub fn add_reply(&mut self, reply: ReplyPreview, cx: &mut Context<Self>) -> bool {
+        self.end_edit_tray(false, cx);
         self.editing = None;
         let known = self.quotes(&reply.message_id);
         let fits = known || self.replies.len() < MAX_REPLIES;
@@ -1497,6 +1554,8 @@ impl Composer {
     }
 
     pub fn cancel_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.end_edit_tray(false, cx);
+        self.close_edit_menus(window, cx);
         self.editing = None;
         self.restore_draft_before_edit(window, cx);
     }
@@ -1504,9 +1563,19 @@ impl Composer {
     /// Leaves edit mode without putting the previous draft back. Used when a proposal or
     /// revision is about to replace the composer contents.
     pub fn abandon_edit(&mut self, cx: &mut Context<Self>) {
+        self.end_edit_tray(false, cx);
         self.editing = None;
-        self.draft_before_edit = None;
+        self.importance = (self.draft_before_edit.take())
+            .map_or(store::MessageImportance::Normal, |(draft, _, _)| {
+                draft.importance
+            });
         cx.notify();
+    }
+
+    fn close_edit_menus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_attach_menu(window, cx);
+        self.plus_menu = false;
+        self.delivery_menu = false;
     }
 
     fn restore_draft_before_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1595,7 +1664,7 @@ impl Composer {
             }
             None => Some(0..untrimmed.text().len()),
         };
-        let attachments_apply = self.editing.is_none();
+        let attachments_apply = self.can_add_attachments(cx);
         if self.undone_value.as_deref() != Some(state.value().as_ref())
             && let Some((range, glyph)) = emoji::trailing_smiley(draft.text())
             && !draft.in_code(range.end - 1)
@@ -1631,7 +1700,9 @@ impl Composer {
                 post: edit.post && self.subject_applies(),
                 ..edit
             }),
-            link_preview: self.link.shown().filter(|_| attachments_apply).cloned(),
+            link_preview: (self.link.shown())
+                .filter(|_| self.editing.is_none())
+                .cloned(),
             images: if attachments_apply {
                 self.tray.images_in(&image_ids)
             } else {
@@ -1644,6 +1715,7 @@ impl Composer {
             },
             importance: self.sendable_importance(cx),
             banner: self.announcement_banner(cx),
+            share_in_main: self.shares_in_main(),
         }
     }
 
@@ -1668,7 +1740,7 @@ impl Composer {
 
     fn can_send(&self, cx: &App) -> bool {
         let has_text = !self.is_draft_blank(cx);
-        if self.editing.is_some() {
+        if !self.can_add_attachments(cx) {
             return has_text || self.edits_scheduled_files(cx);
         }
         (has_text || self.has_attachments(cx)) && !self.tray.blocks_send()
@@ -1701,6 +1773,11 @@ impl Composer {
 
     pub fn is_editing(&self) -> bool {
         self.editing.is_some()
+    }
+
+    /// A scheduled message is on its way to Teams.
+    pub fn is_scheduling(&self) -> bool {
+        self.scheduling.is_some()
     }
 
     pub fn is_editing_message(&self, message_id: &str) -> bool {
@@ -1797,12 +1874,15 @@ impl Composer {
         if self.editing.is_none() {
             self.tray.clear();
             self.clear_stored_draft(cx);
+        } else {
+            self.end_edit_tray(true, cx);
+            self.close_edit_menus(window, cx);
         }
         self.replies.clear();
         self.editing = None;
         self.link.reset();
         self.close_popup();
-        self.reset_importance();
+        self.reset_delivery();
         self.close_announcement(window, cx);
         if was_editing {
             self.restore_draft_before_edit(window, cx);
@@ -1845,11 +1925,22 @@ impl Composer {
     }
 
     pub fn restore(&mut self, outgoing: &Outgoing, window: &mut Window, cx: &mut Context<Self>) {
-        let image_ids = if outgoing.edit.is_none() {
-            self.cancel_uploads();
-            self.tray.restore(&outgoing.images, &outgoing.files)
-        } else {
-            Vec::new()
+        let image_ids = match &outgoing.edit {
+            None => {
+                self.end_edit_tray(false, cx);
+                self.cancel_uploads();
+                self.tray.restore(&outgoing.images, &outgoing.files)
+            }
+            Some(edit) => {
+                self.close_edit_menus(window, cx);
+                self.clear_edit_tray(false, cx);
+                if edit.scheduled.is_some() {
+                    Vec::new()
+                } else {
+                    self.begin_edit_tray();
+                    self.tray.restore(&outgoing.images, &outgoing.files)
+                }
+            }
         };
         self.restore_content(outgoing, image_ids, window, cx);
     }
@@ -1876,8 +1967,10 @@ impl Composer {
         self.editing = outgoing.edit.clone();
         self.edited_text = outgoing.edit.is_some().then(|| text.to_owned());
         self.link.restore(outgoing.link_preview.clone());
+        self.check_link_access(cx);
+        self.importance = outgoing.importance;
         if outgoing.edit.is_none() {
-            self.importance = outgoing.importance;
+            self.share_in_main = outgoing.share_in_main;
             self.restore_announcement(outgoing.banner.as_ref(), window, cx);
             if !self.inline && (outgoing.subject.is_some() || outgoing.banner.is_some()) {
                 self.restored_subject = Some(outgoing.subject.clone());
@@ -1904,7 +1997,7 @@ impl Composer {
         // Replace leftover pictures; file chips stay so a running upload is not dropped.
         // Pending reads stay too: `add_pending` uses the same Reading state for files.
         self.tray.discard_images_except(&[]);
-        let draft = Draft::from_markdown(text);
+        let draft = emoji::draft_from_markdown(text, &self.app.read(cx).custom_emoji);
         self.mention_inputs.clear();
         let content =
             self.with_mention_tokens(InputContent::new(draft.text().to_owned()), &draft, mentions);
@@ -1949,6 +2042,11 @@ impl Composer {
         self.draft.is_blank() && !self.has_attachments(cx)
     }
 
+    /// The first word an IME is still composing: the draft gets it only once it is committed.
+    pub fn has_uncommitted_start(&self, cx: &App) -> bool {
+        self.draft.is_blank() && !self.input.read(cx).value().trim().is_empty()
+    }
+
     pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.input.update(cx, |state, cx| state.focus(window, cx));
     }
@@ -1986,6 +2084,9 @@ impl Composer {
         self.composed_text = marked;
         if changed {
             self.update_mention(cx);
+            if self.mentions_team_or_channel(cx) {
+                self.load_audience(cx);
+            }
         }
     }
 

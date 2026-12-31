@@ -32,10 +32,10 @@ common:
   upload: Cargar
   copy: Copiar
   open_link: Abrir enlace
-  copy_link: Copiar enlace
+  copy_link: "Copiar vínculo"
   open_in: Abrir en
-  open_in_app: Abrir en la aplicación de escritorio
-  open_in_browser: Abrir en el navegador
+  open_in_app: "Abrir en aplicación de escritorio"
+  open_in_browser: "Abrir en explorador"
   preview: Vista previa
   stop_preview: "Detener vista previa"
   search: Buscar
@@ -52,9 +52,14 @@ settings:
     browser: "Navegador"
   search:
     no_results: No se han encontrado ajustes
+  accounts:
+    org_in_use: "Está usando esta organización ahora mismo. Cambie a otra para desactivarla."
+    org_detail: "Mostrar esta organización en la lista de organizaciones y recibir notificaciones"
   nav:
     files: "Archivos y vínculos"
     general: General
+    accounts: "Cuentas y organizaciones"
+    privacy: "Privacidad"
     notifications: Notificaciones y actividad
     appearance: Apariencia y accesibilidad
     chats: Chats y canales
@@ -96,7 +101,7 @@ settings:
     create_bundle_detail: Diagnósticos depurados e informes de llamadas recientes en este equipo
     create_bundle_button: Crear
     open_issue: Incidencia de GitHub
-    open_issue_detail: Abre danieldaeschle/rusty-teams con un borrador rellenado
+    open_issue_detail: "Abre %{repository} con un borrador rellenado"
     open_issue_button: Abrir
     copy_summary: Resumen del cliente
     copy_summary_detail: Copia el mismo bloque en inglés que se usa en la incidencia
@@ -163,7 +168,7 @@ settings:
     connect_hint: Abre un navegador para iniciar sesión. Si Google indica que la aplicación no está verificada, elige Avanzada y luego continuar.
     finish_in_browser: Termina el inicio de sesión en el navegador.
     open_browser_again: Abrir el navegador de nuevo
-    copy_link: Copiar enlace
+    copy_link: "Copiar vínculo"
     connected_detail: Las cuentas conectadas aparecen abajo. Desconectar quita los tokens de este dispositivo.
     google_account: Cuenta de Google
     disconnect: Desconectar
@@ -230,28 +235,28 @@ settings:
     up_arrow_detail: Elige qué ocurre al pulsar la flecha arriba al principio del cuadro de redacción.
     translation_not_loaded: La configuración de traducción aún no se ha cargado
     translation_title: Traducción
-    translate_into: Traducir los mensajes a este idioma
-    behavior_title: Qué hacer con los mensajes en otros idiomas
+    translate_into: "Traducir mensajes a este idioma"
+    behavior_title: "Cómo administrar mensajes en otros idiomas"
     behavior_ask: Preguntarme antes de traducir
     behavior_auto: Traducir automáticamente todos los mensajes
     behavior_never: No traducir nunca
-    never_translate: No traducir nunca los mensajes en estos idiomas
+    never_translate: "No traducir nunca mensajes en estos idiomas"
   notifications:
     weekly_pause: "Pausa semanal"
     pause_detail: "Pausar las notificaciones en este dispositivo a las horas locales seleccionadas."
     pause_days: "Días en que empieza la pausa"
     pause_start: "Hora de inicio"
-    pause_end: "Hora de fin"
+    pause_end: "Hora de finalización"
     next_day: "Termina al día siguiente"
     scheduled_now: "Pausa programada activa"
     end_manual: "Finalizar pausa manual"
     schedule_error: "No se pudo guardar la pausa semanal."
-    flash_taskbar: Hacer parpadear la barra de tareas al recibir notificaciones
+    flash_taskbar: "Parpadeo de la barra de tareas al recibir notificaciones"
     flash_taskbar_detail: Con mensajes nuevos, hasta que abras la ventana
-    play_sounds: Reproducir sonidos con las notificaciones
-    urgent_sounds: Reproducir sonidos con notificaciones urgentes y de contactos prioritarios
-    call_sounds: Reproducir sonidos con llamadas entrantes, solicitudes para unirse y avisos de inicio de reunión
-    busy_sounds: Reproducir sonidos cuando estoy ocupado o en una reunión
+    play_sounds: "Reproducir sonidos con notificaciones"
+    urgent_sounds: "Reproducir sonidos con notificaciones de contacto urgentes y prioritarias"
+    call_sounds: "Reproducir sonidos con llamadas entrantes, solicitudes para unirse y notificaciones de inicio de reunión"
+    busy_sounds: "Reproducir sonidos cuando esté ocupado o en una reunión"
     hide_in_calls: Ocultar notificaciones durante llamadas y reuniones
     hide_in_calls_detail: Sin avisos de mensajes mientras hay una llamada activa
     position: Posición en la pantalla
@@ -265,7 +270,10 @@ settings:
     notification_sound: Sonido de notificación
     urgent_sound: Sonido urgente
     chat_messages: Notificaciones de mensajes de chat
-    meeting_chats: Notificaciones del chat de la reunión
+    accepted_meetings: "Notificaciones de chat de reuniones para las reuniones que he aceptado"
+    open_meetings: "Notificaciones de chat de reunión para reuniones marcadas como provisionales o sin respuesta"
+    event_invites: "Nuevas invitaciones, actualizaciones y cancelaciones que me envíen"
+    event_forwards: "Cuando alguien reenvíe las reuniones que he organizado"
     likes_reactions: Me gusta y reacciones
     teams_channels: Teams y canales
     show_preview: Mostrar vista previa del mensaje
@@ -273,7 +281,7 @@ settings:
     color_scheme: Esquema de colores
     color_scheme_detail: Los colores de Rusty Teams
     theme: Tema
-    theme_detail: El tema de Teams
+    theme_detail: "Tema que se va a usar para Teams"
     theme_follow_os: Seguir el tema del sistema operativo
     theme_light: Claro
     theme_dark: Oscuro
@@ -309,13 +317,17 @@ settings:
     status_icons_teams: "Teams (círculo y ojo)"
     status_icons_ticks: "Marcas de verificación"
     message_actions: Mostrar acciones del mensaje con el clic derecho
-    meeting_section: "Mostrar los chats de reunión en su propia sección"
-    muted_section: Mostrar los elementos silenciados en su propia sección
+    meeting_section: "Mostrar chats de reunión en su propia sección"
+    muted_section: "Mostrar elementos silenciados en su propia sección"
     enter_to: Al escribir un mensaje, pulsa Entrar para
     markdown: Dar formato a los mensajes con Markdown
     markdown_detail: Usa el lenguaje Markdown para definir la estructura y el aspecto de los mensajes. El formato se aplica al enviar el mensaje. Si está activado, el menú de opciones de formato no se muestra.
   calls:
     ringtones: Tonos de llamada
+    second_call: "Cuando esté en una llamada y reciba otra"
+    second_call_busy: "Reproducir una señal de ocupado"
+    second_call_ring: "Permitir que las nuevas llamadas suenen"
+    second_call_redirect: "Redirigir como si la llamada no se hubiera contestado"
 rail:
   activity: Actividad
   chat: Chat
@@ -323,6 +335,17 @@ rail:
   calendar: Calendario
   calls: Llamadas
   agents: Agentes
+  other_orgs: "Actividad en otras cuentas y organizaciones"
+  unread_chats: "Mensajes de chat no leídos"
+  unread_channels: "Equipos y canales"
+  switch_org: "Cambiar"
+  pin_org: "Anclar esta organización"
+  unpin_org: "Desanclar esta organización"
+  pins_full: "Se ha alcanzado el número máximo de inquilinos anclados. Desancle uno para agregar otro."
+  all_activity: "Ver toda la actividad"
+  caught_up: "¡Ya está al día!"
+  org_signed_out: "Esta organización o Teams necesita que inicie sesión para ver la nueva actividad."
+  current_org: "Organización actual"
   shortcut_activity: Abrir Actividad
   shortcut_chats: Mostrar chats
   shortcut_channels: Mostrar canales
@@ -361,6 +384,7 @@ app_menu:
 sign_out:
   title: "¿Cerrar sesión?"
   body: "%{app} se reinicia y elimina esta cuenta de este dispositivo: el inicio de sesión, los chats en caché, los borradores y la configuración de la aplicación. Tus chats permanecen en Teams."
+  stays: "Los registros, los informes de errores y los informes de llamadas permanecen en este equipo, y tus otros dispositivos siguen con la sesión iniciada."
   in_call: "Sigues en una llamada. Al cerrar sesión se colgará."
   other_account: "Al iniciar sesión como %{typed}, primero se cierra la sesión de %{signed_in} en este dispositivo."
   demo: "No se puede cerrar sesión en el modo de demostración."
@@ -376,6 +400,8 @@ tray:
   up_next: "A continuación"
   now: "Ahora"
   back_to_meeting: Volver a la reunión
+  return: "Volver"
+  return_to_call: "Volver a la llamada con %{actor}"
   open: Abrir
   quit: Salir
   do_not_disturb: No molestar
@@ -408,7 +434,7 @@ install:
   not_now: Ahora no
   dont_ask: No volver a preguntar
   failed: "No se ha podido instalar: %{detail}"
-  removed: Quitado del menú de aplicaciones
+  removed: "Quitado del menú de aplicaciones y del inicio automático. La sesión y los mensajes permanecen en este dispositivo. Para eliminarlos, cierra sesión antes de salir."
   remove_failed: "No se ha podido quitar: %{detail}"
   menu_title: Menú de aplicaciones
   installed_detail: "Instalado en %{folder}"
@@ -429,6 +455,7 @@ install:
   update_available_body: "Rusty Teams %{version} está disponible. Tienes %{current}."
   update_now: Actualizar
   update_downloading: "Descargando %{version}... %{percent}%"
+  update_started: "Descargando %{version}..."
   hide: Ocultar
   update_ready_title: Actualización lista
   update_ready_body: "%{version} se ha descargado. Reinicia Rusty Teams para terminar la actualización."
@@ -475,6 +502,7 @@ calls:
     echo_test_failed: No se ha podido iniciar la llamada de prueba
     captions_join_failed: El servicio de subtítulos no ha podido unirse
     caption_language_failed: No se ha podido cambiar el idioma hablado
+    second_call_save_failed: "No se pudo guardar la configuración. Vuelva a intentarlo."
     camera_start: "No se ha podido iniciar la cámara: %{detail}"
     camera_restart: "No se ha podido reiniciar la cámara: %{detail}"
     sharing_start: "No se ha podido empezar a compartir: %{detail}"
@@ -518,9 +546,10 @@ calls:
   page:
     title: Llamadas
     history: Historial
+    filter_history: "Filtrar por nombre o número"
     speed_dial: Marcación rápida
-    speed_dial_empty: Añade personas a la marcación rápida para acceder enseguida.
-    speed_dial_add: Añadir a marcación rápida
+    speed_dial_empty: "Agregue personas a la marcación rápida para obtener acceso rápido."
+    speed_dial_add: "Agregar a marcación rápida"
     pick_one: Elige una persona a la que llamar
   chrome:
     video_call: Videollamada
@@ -528,9 +557,11 @@ calls:
     call_options: Opciones de llamada
     meet_now: Reunirse ahora
     stop_sharing: Dejar de compartir
+    pause_sharing: "Pausar el compartir"
+    resume_sharing: "Reanudar uso compartido"
+    sharing_paused: "El uso compartido está en pausa"
     raise_hand: Levantar la mano
     lower_hand: Bajar la mano
-    lower_all_hands: Bajar todas las manos
     end_meeting_for_all: Finalizar la reunión para todos
     open_chat: Abrir el chat
     close_chat: Cerrar el chat
@@ -549,21 +580,28 @@ calls:
     present_instead_confirm: "Presentar"
     no_windows: No se han encontrado ventanas
     lobby_waiting: Esperando en la sala de espera...
-    include_computer_sound: Incluir el sonido del equipo
-    optimize_motion: Optimizar para el movimiento
+    include_computer_sound: "Incluir sonido del equipo"
+    optimize_motion: "Optimizar para la reproducción de vídeo"
     show_me_over_content: Mostrarme sobre mi contenido
     camera_on_first: Enciende primero la cámara
     noise_suppression: Supresión de ruido
     music_mode: Modo música
     push_to_talk: "Micrófono activo: suelta %{keys} para silenciar"
     hand_raised: Mano levantada
+    hand_goes_down: "La mano se bajará en unos segundos"
+    you_spoke: "Hemos notado que ha hablado."
+    keep_hand: "Mantenerla levantada"
+    five_minutes_left: "Quedan 5 minutos en la reunión."
+    spotlighted: "Está puesto en primer plano. El vídeo está resaltado para todos los miembros de la reunión."
+    no_longer_spotlighted: "Ya no está puesto en primer plano"
     hand_position: "Mano %{position}"
     reconnecting: Reconectando...
     microphone: Micrófono
     speaker: Altavoz
     mute_speaker: "Silenciar altavoz"
     unmute_speaker: "Activar el sonido del altavoz"
-    return_main: Volver a la reunión principal
+    speakers_muted: "Sus altavoces están en silencio."
+    return_main: "Regresar a la reunión principal"
     breakout_room: Sala para grupos pequeños
     on_hold: En espera
     you_on_hold: Estás en espera
@@ -581,7 +619,9 @@ calls:
     soft_focus: Enfoque suave
     background: Fondo
     background_none: Ninguno
-    background_blur: Desenfoque
+    background_standard_blur: "Desenfoque estándar"
+    background_portrait_blur: "Desenfoque de retrato"
+    green_screen_settings: "Configuración de pantalla verde"
     add_image: Añadir imagen...
   prejoin:
     camera_off: La cámara está apagada
@@ -599,11 +639,12 @@ calls:
     title: Unirse con un id. de reunión
     meeting_id: Id. de reunión
     passcode: Código de acceso
-    passcode_placeholder: Código de acceso (si la invitación tiene uno)
+    passcode_placeholder: "Escriba un código de acceso de reunión"
+    meeting_id_placeholder: "Escriba un id. de reunión"
   meeting:
     new_title: Nueva reunión
     title_label: Título
-    title_placeholder: Añadir un título
+    title_placeholder: "Agregar un título"
     people: Personas
     date: Fecha
     start: Inicio
@@ -623,6 +664,7 @@ calls:
     rooms_series_hint: "La disponibilidad es para la primera reunión. Una sala puede rechazar una serie sin fecha de finalización."
     rooms_not_booked: "Reunión creada, pero no se guardó en ningún calendario de Outlook, así que es posible que las salas no estén reservadas. %{url}"
     options_not_set: "No se pudieron establecer todas las opciones de la reunión. Abre la reunión para comprobarlas."
+    label_required: "Su organización requiere que agregue una etiqueta de confidencialidad a la reunión para poder guardarla."
     err_repeat_until: "La serie no puede terminar antes de su primera reunión."
     recurring: "Periódica"
     repeat_every: "Repetir cada"
@@ -662,6 +704,8 @@ calls:
     print_all_people: "Mostrar todos los asistentes"
     print_more: "+%{count} más"
     print_failed: "No se pudo abrir la página de impresión."
+  model:
+    in_this_call: "En esta llamada"
 calendar:
   peek:
     all_day: Todo el día
@@ -673,13 +717,13 @@ calendar:
     tentative: Provisional
     no_response: No ha respondido
     email_organizer: Enviar correo al organizador
-    message_placeholder: Añadir un mensaje (opcional)
+    message_placeholder: "Agregar un mensaje (opcional)"
     accept: Aceptar
     decline: Rechazar
     tentative_action: Provisional
     this_occurrence: Esta repetición
     entire_series: Toda la serie
-    join_link: Enlace para unirse
+    join_link: "Vínculo de unión"
     tracking: Seguimiento
     organizer: Organizador
     required: Obligatorio
@@ -704,9 +748,15 @@ calendar:
     span_work_week: Semana laboral
     span_week: Semana
     span_month: Mes
+    span_agenda: "Agenda"
+    agenda_empty_today: "No tiene ninguna reunión hoy."
+    agenda_empty_day: "No hay reuniones en %{date}."
+    schedule_meeting: "Programar una reunión"
     previous_day: Ir al día anterior
     previous_week: Ir a la semana anterior
     previous_month: Ir al mes anterior
+    collapse_all_day: "Contraer la sección de eventos de todo el día"
+    expand_all_day: "Expandir la sección de eventos de todo el día"
     next_day: Ir al día siguiente
     next_week: Ir a la semana siguiente
     next_month: Ir al mes siguiente
@@ -717,8 +767,8 @@ calendar:
     loading: Cargando…
     source_failed: "No se ha podido cargar %{source}."
     more: "+%{count} más"
-    copy_join_info: Copiar información para unirse
-    chat_with_participants: Chatear con los participantes
+    copy_join_info: "Copiar información de unión"
+    chat_with_participants: "Chat con participantes"
     previous_month_short: Mes anterior
     next_month_short: Mes siguiente
     add_calendar: Añadir calendario
@@ -813,7 +863,7 @@ agents:
     allow_and_start: Permitir e iniciar
     start: Iniciar
     message_placeholder: Escribe el mensaje que se enviará
-    chat_invisible: Los agentes aún no pueden ver este chat.
+    chat_invisible: "Los agentes aún no pueden leer ni escribir aquí. Al iniciar se activa el servidor MCP, se abre este chat a los agentes y se les permite escribir en todos los chats autorizados."
     extra_placeholder: "p. ej., solo el backend, abrir un PR al terminar"
     action_default: valor predeterminado de la acción
     from_session: de la sesión
@@ -860,6 +910,7 @@ auth:
     reconnecting: Reconectando...
     offline: Algo ha ido mal al conectar con Teams. Vuelve a conectar para seguir la conversación.
     sign_in: Hace falta iniciar sesión. Inicia sesión en Teams en la ventana del navegador que se ha abierto.
+    sign_in_again: "Tu organización te pide que inicies sesión de nuevo. Hasta entonces, es posible que no se carguen las llamadas, el calendario ni los mensajes anteriores."
     back_to_org: "Volver a %{name}"
     personal_account_unsupported: "Has iniciado sesión con una cuenta personal de Microsoft. La aplicación está buscando su sesión de Teams Free. También puedes iniciar sesión con una cuenta profesional o educativa."
     live_unavailable: Actualizaciones en directo no disponibles
@@ -873,7 +924,8 @@ status_menu:
   view_account: Ver cuenta
   sign_out: "Cerrar sesión"
   switch_account: "Cambiar de cuenta"
-  set_status_message: Establecer mensaje de estado
+  add_account: "Añadir otra cuenta"
+  set_status_message: "Definir mensaje de estado"
   resume_notifications: Reanudar notificaciones
   chat_list: Lista de chats
   translation: Traducción
@@ -884,17 +936,21 @@ status_menu:
   reset_status: Restablecer estado
   work_location_today: Establecer la ubicación de trabajo para hoy
   office: Oficina
-  remote: A distancia
-  clear_work_location: Borrar la ubicación de trabajo
+  remote: "Remoto"
+  clear_work_location: "Borrar ubicación de trabajo"
 sidebar:
+  general_channel: "General"
   pinned: Anclados
   quick_views: Vistas rápidas
-  teams: Teams
+  teams: "Equipos"
   proposal_from: "Propuesta de %{agent}"
   show_message_previews: Mostrar vistas previas de los mensajes
   mark_all_read: Marcar todo como leído
   collapse_all: Contraer todas las secciones
+  expand_all: Expandir todas las secciones
   hidden_teams: Equipos ocultos
+  shared_channel: "Canal compartido"
+  shared_with_other_orgs: "Este canal se comparte con miembros de otras organizaciones"
   see_all_channels: Ver todos los canales
   see_fewer_channels: Ver menos canales
   loading_older: Cargando chats anteriores
@@ -906,6 +962,10 @@ sidebar:
   not_sent: No enviado
   see_more: "Ver más (%{count})"
   see_less: Ver menos
+  row_unread: "No leído"
+  row_muted: "Silenciado"
+  expanded: "Expandido"
+  collapsed: "Contraído"
   new_section: Nueva sección
   rename_section: Cambiar el nombre de la sección
   move_up: Subir
@@ -917,7 +977,7 @@ sidebar:
   view_all: "Todo"
   view_unread_only: "Solo no leídos"
   see_read: "Ver leídos"
-  delete_section: Eliminar sección
+  delete_section: Quitar sección
   delete_section_title: "¿Eliminar la sección «%{name}»?"
   delete_section_detail: Los chats que contiene vuelven a Chats.
   new_channel: Nuevo canal
@@ -927,23 +987,24 @@ sidebar:
   notify_banner_activity: Banner y actividad
   notify_activity_only: Solo actividad
   notify_off: Desactivado
+  notify_title: "Configuración de notificaciones de canal"
   include_thread_replies: Incluir respuestas del hilo
   filter:
-    placeholder: Filtrar por persona o nombre del chat
-    channel_placeholder: Filtrar por nombre del canal
-    no_matches: No se ha encontrado ninguna coincidencia.
+    placeholder: "Filtrar por persona o nombre de chat"
+    channel_placeholder: "Filtrar por nombre de canal"
+    no_matches: "No se han encontrado coincidencias."
     clear: Borrar filtros
-    clear_text: Borrar el texto del filtro
-    show_box: Mostrar el cuadro de texto del filtro
-    close_box: Cerrar el cuadro de texto del filtro
+    clear_text: "Borrar texto del filtro"
+    show_box: "Mostrar cuadro de texto de filtro"
+    close_box: "Cerrar cuadro de texto de filtro"
     show_shortcut: "%{label} (Ctrl+Mayús+F)"
-    unread: No leídos
+    unread: "No leído"
   pill:
-    unread: No leídos
+    unread: "No leído"
     mentions: "@Menciones"
     chats: Chats
     meetings: Chats de reunión
-    muted: Silenciados
+    muted: "Silenciado"
   quick_view:
     mentions: Menciones
     drafts: Borradores
@@ -958,12 +1019,13 @@ shortcuts:
   reserved: "Este atajo está reservado. Elige otro."
   needs_modifier: "Añade una tecla como Ctrl o Alt."
   in_use: "Ya se usa para: %{name}. Si guardas, se quitará de ahí."
-  reset: "Restablecer valor predeterminado"
+  reset: "Restablecer predeterminados"
   reset_all: "Restablecer todos"
   search: "Buscar por acción o teclas"
   empty: "No hay atajos que coincidan"
   title: Métodos abreviados de teclado
   key:
+    ctrl: Ctrl
     space: Espacio
   group:
     general: General
@@ -1003,14 +1065,97 @@ regional:
     tw: Taiwán
     us: Estados Unidos
 shared_tab:
+  messages_error: "No se han podido cargar más elementos."
+  messages_loading: "Cargando…"
+  empty_chat: "No hay contenido compartido en este chat"
+  empty_chat_hint: "Empieza a compartir archivos o vínculos en este chat y aparecerán aquí"
+  empty_chat_files: "No hay archivos compartidos en este chat"
+  empty_chat_files_hint: "Empieza a compartir archivos en este chat y aparecerán aquí"
+  empty_chat_links: "No hay vínculos compartidos en este chat"
+  empty_chat_links_hint: "Empieza a compartir vínculos en este chat y aparecerán aquí"
+  access_overview: "Administrar acceso"
+  access_people: "Personas"
+  access_groups: "Grupos"
+  access_links: "Vínculos"
+  access_search: "Buscar nombres mostrados"
+  access_open_sharepoint: "Abrir en SharePoint"
+  access_no_match: "No hay resultados coincidentes"
+  access_upload_blocked: "Cierra la vista general de acceso antes de cargar archivos."
+  access_remove_direct: "Quitar el acceso inmediato"
+  access_confirm_remove: "¿Quitar el permiso devuelto para %{name}? Puede conservar otros accesos, incluidos los de grupo."
+  access_confirm_self: "¿Cambiar tu propio acceso (%{name})? Podrías perder el acceso a este archivo."
+  access_removed_grant: "Permiso quitado. Pueden conservarse otros accesos, incluidos los de grupo."
+  access_updated_grant: "Permiso actualizado. Pueden conservarse otros accesos."
+  access_mutation_unconfirmed: "No se pudo confirmar el cambio. Actualiza antes de continuar."
+  access_mutation_forbidden: "Microsoft rechazó el cambio de permiso."
+  access_mutation_changed: "El permiso o el archivo ha cambiado. Revisa la lista actualizada."
+  access_mutation_unproven: "No se pudo verificar el permiso directo o tu autorización."
+  access_mutation_stopped: "Se detuvo la sesión o la operación."
+  access_disclaimer: "Se muestran los permisos devueltos a tu cuenta. Los resultados pueden estar incompletos, faltar permisos heredados o haber vínculos caducados. Solo se pueden cambiar los permisos directos verificados."
+  access_loading: "Cargando información de acceso…"
+  access_empty: "No se devolvieron permisos de uso compartido a su cuenta."
+  access_denied: "No tiene acceso a esta información."
+  access_unavailable: "La información de acceso no está disponible. Abra el archivo en SharePoint."
+  access_changed: "El archivo o la sesión cambiaron. Actualice la carpeta."
+  access_limit: "Se superó el límite de tamaño o tiempo del resumen. Abra el archivo en SharePoint."
+  access_view: "Puede ver"
+  access_edit: "Puede editar"
+  access_group: "Grupo"
+  access_application: "Aplicación"
+  access_link: "Vínculo de uso compartido"
+  access_anyone: "Cualquiera con el vínculo"
+  access_org: "Organización"
+  access_specific: "Personas específicas"
+  access_existing: "Acceso existente"
+  access_embed: "Insertar"
+  access_no_download: "Descarga bloqueada por este vínculo"
+  access_inherited: "Heredado"
+  upload_folder: "Carpeta"
+  folder_incomplete: "%{name} no está completa, faltan elementos: %{count}"
+  folder_left_out: "Se omiten los vínculos, los archivos vacíos y los de más de 250 MB"
+  folder_too_many_files: "La carpeta tiene más de %{count} archivos"
+  same_for_all: "Hacer lo mismo con todos los demás archivos"
+  new_document: "Nuevo"
+  new_word: "Documento de Word"
+  new_excel: "Libro de Excel"
+  new_powerpoint: "Presentación de PowerPoint"
+  new_link: "Vínculo"
+  new_link_title: "Crear vínculo"
+  new_link_url: "Dirección web (https://...)"
+  new_link_name: "Nombre del vínculo"
+  new_link_invalid_url: "Escriba una dirección web válida que comience por http:// o https://."
+  new_link_invalid_name: "Escriba un nombre de vínculo válido."
+  folder_color: "Color de carpeta"
+  color_yellow: "Amarillo"
+  color_red: "Rojo"
+  color_orange: "Naranja"
+  color_green: "Verde"
+  color_teal: "Verde azulado"
+  color_blue: "Azul"
+  color_purple: "Morado"
+  color_pink: "Rosa"
+  color_gray: "Gris"
+  color_light_red: "Rojo claro"
+  color_light_orange: "Naranja claro"
+  color_light_green: "Verde claro"
+  color_light_teal: "Turquesa claro"
+  color_light_blue: "Azul claro"
+  color_light_purple: "Morado claro"
+  color_light_pink: "Rosa claro"
+  folder_archive_stopping: "Deteniendo… esperando al sistema de archivos"
   folder_archive_download: "Descargar carpeta (ZIP)"
+  selected_archive_download: "Descargar como ZIP"
+  selected_archive_hint: "Crear un único archivo con las carpetas y archivos seleccionados."
+  selected_archive_unavailable: "Selecciona de 2 a 50 elementos directos, incluida una carpeta. Para una sola carpeta, usa su menú."
+  selected_archive_preparing: "Comprobando los elementos seleccionados…"
+  selected_archive_select_all_files: "Seleccionar todos los archivos"
   folder_archive_destination: "Elegir carpeta para el ZIP (%{count} archivos, %{size})"
-  folder_archive_busy: "Ya se está preparando o descargando un archivo de carpeta."
-  folder_archive_unsupported: "La descarga de carpetas no está disponible en esta organización. Abra la carpeta en SharePoint para descargarla."
-  folder_archive_limit: "No se puede archivar esta carpeta de forma segura. Límite: 500 elementos, 3 GiB; se rechazan nombres no compatibles."
-  folder_archive_cancelled: "Descarga de carpeta cancelada o contexto modificado."
-  folder_archive_failed: "No se pudo completar el ZIP. No se publicó ningún archivo."
-  folder_archive_timeout: "Se agotó el tiempo de descarga del ZIP."
+  folder_archive_busy: "Ya se está descargando otra carpeta."
+  folder_archive_unsupported: "Esta carpeta no se puede descargar aquí. Ábrala en SharePoint para descargarla."
+  folder_archive_limit: "Esta carpeta es demasiado grande para un archivo ZIP (como máximo 500 elementos y 3 GB) o contiene nombres no compatibles."
+  folder_archive_cancelled: "Se canceló la descarga de la carpeta."
+  folder_archive_failed: "No se pudo descargar la carpeta. No se guardó ningún archivo ZIP."
+  folder_archive_timeout: "La descarga de la carpeta tardó demasiado. No se guardó ningún archivo ZIP."
   bulk_delete_body: "Los archivos seleccionados se moverán a la papelera. La operación se detiene ante el primer error."
   bulk_delete_result: "Se eliminaron %{count} de %{total} archivos seleccionados."
   bulk_delete_cancelled: "Se detuvo antes de enviar otra solicitud de eliminación."
@@ -1025,6 +1170,9 @@ shared_tab:
   sort_type: "Tipo"
   filter_folder: "Filtrar esta carpeta"
   filter_loaded: "Filtrar elementos compartidos cargados"
+  search_shared: "Buscar elementos compartidos"
+  load_older_messages: "Cargar mensajes anteriores"
+  search_older_messages: "Buscar en mensajes anteriores"
   refresh: "Actualizar carpeta"
   sort_ascending: "Ascendente"
   sort_descending: "Descendente"
@@ -1040,21 +1188,194 @@ shared_tab:
   permission_denied: "No tienes permiso para modificar este elemento."
   name_conflict: "El nombre ya está en uso o el cambio entra en conflicto con otra operación."
   copy_links: "Copiar vínculos (%{count})"
+  version_history: "Historial de versiones"
+  version_history_title: "Historial de versiones: %{name}"
+  version_history_loading: "Cargando versiones..."
+  version_history_empty: "No se encontraron versiones anteriores."
+  version_label: "Versión %{id}"
+  version_current: "Actual"
+  version_download: "Descargar"
+  version_restore: "Restaurar"
+  version_restore_title: "¿Restaurar la versión %{id} de \"%{name}\"?"
+  version_restore_body: "Esto crea una nueva versión actual con el contenido de la versión seleccionada."
+  version_restored: "Versión %{id} restaurada."
+  share: "Compartir"
+  share_title: "Compartir: %{name}"
+  share_role_view: "Puede ver"
+  share_role_edit: "Puede editar"
+  share_scope_org: "Personas de tu organización"
+  share_scope_anyone: "Cualquier persona con el vínculo"
+  share_create_link: "Crear y copiar vínculo"
+  share_link_created: "Vínculo de uso compartido creado y copiado."
 attachments:
   files_external: No se pueden enviar archivos en chats con personas de fuera de tu organización.
 proposal:
   return_to_posts: Vuelve a las publicaciones del canal para editar este borrador.
   composer_busy: Termina o borra el borrador actual antes de editar este.
   needs_review: "ahora necesita tu revisión"
+conversation:
+  notice:
+    message_too_large: "El mensaje es demasiado grande para enviarlo."
 chat_pop_out:
+  close_again: "El archivo, el mensaje de voz, la edición o la respuesta de esta ventana aún no se ha enviado. Ciérrala de nuevo para descartarlo."
   new_window: "Abrir en una ventana nueva"
-  new_window_thread: "Abrir la conversación en una ventana nueva"
+  new_window_thread: "Abrir conversación en una ventana nueva"
+  not_sent: "Primero envía o quita el archivo, el mensaje de voz, la edición o la respuesta de esta ventana."
 members:
-  participants: "Participantes"
   participants_count: "Participantes (%{count})"
   agents_count: "Agentes (%{count})"
   agent: "Agente"
   remove_agent_detail: "La aplicación del agente se elimina de este chat."
+  view_in_call: "Ver participantes"
 errors:
   core:
     no_agent_entitlement: "este agente no tiene ninguna aplicación en el chat que eliminar"
+
+channel_dialog:
+  layout: "Diseño del canal"
+  posts_detail: "Publica con un asunto y lee las respuestas debajo."
+  threads_detail: "Escribe abajo y abre las respuestas en un panel lateral."
+  layout_private: "Este canal es privado. Rusty Teams solo permite cambiar el diseño de canales estándar."
+  layout_read_only: "El diseño está bloqueado en modo de solo lectura."
+  layout_offline: "Vuelve a conectarte a Teams para cambiar el diseño."
+  layout_partial: "Detalles guardados. No se confirmó el diseño. Actualiza el canal antes de volver a intentarlo."
+  layout_saving: "Guardando el diseño del canal…"
+  layout_loading: "Comprobando el diseño del canal en Teams…"
+  layout_unavailable: "No se pudo verificar el equipo, el tipo de canal estándar o los permisos de edición. Revisa el canal en Teams y vuelve a intentarlo."
+  layout_shared: "El diseño cambiará para todos los miembros del canal."
+  layout_failed: "Teams no pudo confirmar el cambio. Actualiza el canal."
+team_dialog:
+  name: "Nombre del equipo"
+  description: "Descripción"
+  privacy: "Privacidad"
+  archive_title: "¿Desea archivar el equipo %{team}?"
+  archive_text: "La actividad del equipo se detendrá, pero podrá quitar miembros y actualizar roles."
+  archive: "Archivar"
+  archive_check: "Hacer que el sitio de SharePoint sea de solo lectura para los miembros del equipo"
+  delete_title: "Eliminar el equipo \"%{team}\""
+  delete_check: "Soy consciente de que todo se eliminará"
+team_page:
+  tags: "Etiquetas"
+  create_tag: "Crear etiqueta"
+  rename_tag: "Cambiar nombre de la etiqueta"
+  delete_tag: "Eliminar etiqueta"
+  add_to_tag: "Agregar personas"
+  add_to_tag_title: "Agregar personas a %{tag}"
+  tag_name: "Nombre de la etiqueta"
+  search_tags: "Buscar etiquetas"
+  loading_tags: "Cargando etiquetas..."
+  no_tags: "Este equipo aún no tiene etiquetas."
+  no_tag_match: "Ninguna etiqueta coincide con \"%{query}\""
+  tags_off: "Tu organización ha desactivado las etiquetas."
+  tags_failed: "No se pudieron cargar las etiquetas. Inténtalo más tarde."
+  tag_person: "%{count} persona"
+  tag_people: "%{count} personas"
+  delete_tag_title: "¿Eliminar la etiqueta %{tag}?"
+  delete_tag_text: "Nadie podrá volver a mencionarla con @. Las personas siguen en el equipo."
+  pending_requests: "Solicitudes pendientes"
+  no_requests: "No tiene ninguna solicitud de unión."
+  requests_failed: "Se produjo un error y no pudimos cargar las solicitudes de unión."
+  requested_by: "Solicitado por"
+  accept: "Aceptar"
+  deny: "Denegar"
+  accept_all: "Aceptar todas"
+  deny_all: "Denegar todas"
+  deny_all_title: "Denegar todas las solicitudes para unirse"
+  deny_all_text: "¿Está seguro de que desea denegar todas las solicitudes para unirse de %{team}?"
+  request_accepted: "Ha aceptado la solicitud."
+  request_denied: "Ha denegado la solicitud."
+  request_team_full: "Este equipo está lleno. Tendrá que quitar algunas personas antes de poder aprobar más solicitudes de unión."
+  request_not_allowed: "No se puede agregar el usuario debido a la configuración del administrador de TI"
+  request_member: "%{name} ya es miembro."
+  request_gone: "%{name} ya no tiene solicitudes pendientes."
+  request_failed: "Se produjo un error al actualizar el estado de las solicitudes de unión. Actualice para ver las actualizaciones más recientes."
+  restore_channel_title: "¿Desea restaurar el canal \"%{name}\"?"
+  restore_channel_text: "De esta forma se restaurará el canal junto con todas las conversaciones y el contenido."
+  no_channel_match: "No se ha encontrado ninguna coincidencia."
+  restore: "Restaurar"
+  channels_of_other_teams: "Compartido de otros equipos"
+  archived_channels: "Archivado"
+  deleted_channels: "Eliminado"
+  active_channels: "Activo"
+  find_channel: "Buscar un canal"
+  channels: "Canales"
+  settings: "Configuración"
+  picture: "Imagen del equipo"
+  change_picture: "Cambiar imagen"
+  loading_settings: "Cargando..."
+  member_permissions: "Permisos de miembros"
+  permissions_about: "Permitir la creación de canales, agregar aplicaciones y más"
+  members_can: "Los miembros pueden:"
+  create_channels: "Crear y actualizar canales"
+  create_private_channels: "Crear y actualizar canales privados"
+  private_channels_need: "Los permisos de creación de canales privados requieren que también se habilite la creación de canales."
+  delete_channels: "Eliminar y restaurar canales"
+  add_apps: "Agregar y quitar aplicaciones"
+  upload_apps: "Cargar aplicaciones personalizadas"
+  change_tabs: "Crear, actualizar y quitar pestañas"
+  owners_delete_messages: "Los propietarios pueden eliminar todos los mensajes"
+  change_connectors: "Crear, actualizar y eliminar conectores"
+  delete_messages: "Eliminar sus mensajes"
+  edit_messages: "Editar sus mensajes"
+  manage_tags: "Crear, editar y eliminar etiquetas"
+  guest_permissions: "Permisos de invitado"
+  guests_about: "Habilitar la creación de canales"
+  guests_create_channels: "Permitir a los invitados crear y actualizar canales"
+  guests_create_need: "Los permisos de creación de canales para invitados requieren que también se habilite la creación de canales para miembros."
+  guests_delete_channels: "Permitir a los invitados que eliminen canales"
+  guests_delete_need: "Los permisos de eliminación de canales para invitados requieren que también se habilite la eliminación de canales para miembros."
+  mentions: "@menciones"
+  mentions_about: "Elegir quién puede usar las menciones de @equipo y @canal"
+  mention_team: "Mostrar a los miembros la opción para @equipo o @[nombre de equipo] (se enviará entonces una notificación a todos los miembros del equipo)"
+  mention_channel: "Ofrezca a los miembros la opción de usar @canal o @[nombre del canal]. Esto notificará a todas las personas que se hayan unido al canal."
+  automatic_tags: "Aplicar etiquetas automáticamente desde otras aplicaciones"
+  team_code: "Código de equipo"
+  team_code_about: "Comparta este código para que sea posible unirse al equipo directamente: no recibirá solicitudes para unirse"
+  team_code_guests: "Nota: los invitados no serán capaces de unirse con un código de equipo"
+  generate_code: "Generar"
+  reset_code: "Restablecer"
+  reset_code_about: "El restablecimiento del código de equipo generará un nuevo código de unión"
+  remove_code: "Quitar"
+  remove_code_about: "Al quitar el código de equipo, se eliminará el código actual y se impedirá que el usuario futuro se una a este equipo con un código"
+  fun_stuff: "Material divertido"
+  fun_stuff_about: "Permitir memes, GIF o adhesivos"
+  giphy: "Habilitar Giphy para este equipo"
+  giphy_rating: "Filtre el contenido inapropiado con una de las siguientes configuraciones:"
+  giphy_rating_g: "G (según la clasificación de contenido de GIPHY)"
+  giphy_rating_pg: "PG (según la clasificación de contenido de GIPHY)"
+  giphy_rating_pg13: "PG-13 (según la clasificación de contenido de GIPHY)"
+  stickers: "Permitir adhesivos y memes"
+  memes: "Permitir cargar memes"
+state:
+  tags:
+    name_taken: "El equipo ya tiene una etiqueta con este nombre."
+    not_allowed: "No puedes cambiar las etiquetas de este equipo."
+    limit_reached: "Se ha alcanzado el límite de etiquetas del equipo o de personas en una etiqueta."
+    outdated: "Otra persona ha cambiado esta etiqueta. Las etiquetas se han vuelto a cargar."
+  channel:
+    max_pinned_messages: "Se alcanzó el máximo de %{count} mensajes anclados. Desancle un mensaje para anclar uno nuevo."
+    manage_tags: "Administrar etiquetas"
+workflows_dialog:
+  title: "Flujos de trabajo"
+  select: "Seleccione el flujo de trabajo que desea configurar para %{place}."
+  find: "Encontrar flujos de trabajo"
+  notify_chat: "Notificar al chat"
+  notify_team: "Notificar a un equipo"
+  digest: "Publicar un resumen"
+  all: "Todas las plantillas"
+  none: "Al parecer, no hay flujos de trabajo sugeridos"
+  manage: "Administrar Flujos de trabajo"
+chat_tabs:
+  add: "Agregar una pestaña"
+  add_website: "Agregar sitio web"
+  invalid_link: "Esa dirección URL no es válida."
+  link: "Agregar vínculo del sitio web"
+  name: "Nombre de la pestaña"
+  name_taken: "Ya tienes una pestaña con ese nombre. Prueba con otro."
+  opens_in_browser: "Este sitio se agregará como una pestaña y se abrirá en una ventana del explorador."
+  remove: "Quitar"
+  remove_body: "La pestaña %{name} se eliminará de forma permanente."
+  remove_question: "¿Quiere quitar esta pestaña?"
+  remove_yes: "Sí, quitar pestaña"
+  rename: "Cambiar nombre"
+  title: "Agregar título de sitio web (opcional)"

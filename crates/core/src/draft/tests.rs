@@ -142,6 +142,15 @@ fn mark(range: Range<usize>, kind: MarkKind) -> Mark {
 }
 
 #[test]
+fn one_tilde_on_each_side_strikes_the_text_through() {
+    let draft = typed_draft("old ~price~ and ~~gone~~, but ~/bin and ~/lib");
+    assert_eq!(draft.text(), "old price and gone, but ~/bin and ~/lib");
+    let strike = |range| mark(range, MarkKind::Strike);
+    assert_eq!(draft.marks(), [strike(4..9), strike(14..18)]);
+    assert_eq!(typed_draft("a~b~").text(), "a~b~");
+}
+
+#[test]
 fn typed_markdown_becomes_formatting() {
     let draft = typed_draft("a **bold** and *it* or _it_ ~~gone~~ `code`");
     assert_eq!(draft.text(), "a bold and it or it gone code");
@@ -918,6 +927,28 @@ fn a_selection_ending_at_the_next_line_start_leaves_that_line_alone() {
 }
 
 #[test]
+fn an_indented_number_starts_a_list_of_its_own() {
+    let mut draft = Draft::from_markdown("1. a\n2. b\n3. c\n4. d");
+    let ranges = draft.line_ranges();
+    assert!(draft.indent(ranges[1].start..ranges[2].end, false));
+    assert_eq!(draft.text(), "1. a\n1. b\n2. c\n2. d");
+    assert!(!draft.to_html().contains("start="));
+}
+
+#[test]
+fn deleting_several_lines_at_once_leaves_a_plain_paragraph() {
+    for markdown in ["# a\nb", "```\na\nb\n```", "1. a\n2. b", "> a\n> b"] {
+        let mut draft = Draft::from_markdown(markdown);
+        draft.apply_edit("", 0, None);
+        assert_eq!(draft.text(), "", "{markdown}");
+        assert_eq!(draft.lines(), [LineKind::Text], "{markdown}");
+    }
+    let mut heading = Draft::from_markdown("# a");
+    heading.apply_edit("", 0, None);
+    assert_eq!(heading.lines(), [LineKind::Heading(1)]);
+}
+
+#[test]
 fn links_only_take_http_https_and_mailto() {
     assert_eq!(link_url("example.com"), Some("https://example.com".into()));
     assert_eq!(link_url("mailto:a@b.test"), Some("mailto:a@b.test".into()));
@@ -1084,6 +1115,57 @@ fn links_are_set_replaced_and_removed() {
     assert!(draft.marks().is_empty());
     let end = draft.insert_link(7, " https://b.test", "https://b.test");
     assert_eq!(end, draft.text().len());
+}
+
+#[test]
+fn a_cursor_between_two_links_is_in_the_second() {
+    let mut draft = Draft::plain("ab");
+    draft.set_link(0..1, "https://a.test");
+    draft.set_link(1..2, "https://b.test");
+    assert_eq!(draft.link_around(&(1..1)), Some((1..2, "https://b.test")));
+}
+
+#[test]
+fn text_put_before_a_link_text_takes_the_formats_of_the_link() {
+    let mut draft = Draft::plain("see docs");
+    draft.toggle(4..8, MarkKind::Bold);
+    draft.replace_link(4..8, "the docs", "https://a.test");
+    assert_eq!(draft.text(), "see the docs");
+    assert_eq!(draft.state(4..12, &MarkKind::Bold), FormatState::On);
+    assert_eq!(draft.state(0..4, &MarkKind::Bold), FormatState::Off);
+}
+
+#[test]
+fn a_link_is_found_around_a_selection_and_gets_another_text() {
+    let mut draft = Draft::plain("go here now");
+    draft.set_link(3..7, "https://a.test");
+    draft.toggle(0..7, MarkKind::Bold);
+    assert_eq!(draft.link_around(&(2..2)), None);
+    for inside in [3..3, 7..7, 4..6, 3..7] {
+        assert_eq!(draft.link_around(&inside), Some((3..7, "https://a.test")));
+    }
+    assert_eq!(draft.link_around(&(4..8)), None);
+
+    assert_eq!(
+        draft.replace_link(3..7, "to the docs", "https://b.test"),
+        14
+    );
+    assert_eq!(draft.text(), "go to the docs now");
+    assert_eq!(
+        draft.link_around(&(13..13)),
+        Some((3..14, "https://b.test"))
+    );
+    assert_eq!(draft.state(0..14, &MarkKind::Bold), FormatState::On);
+    assert!(!draft.take_edits().is_empty());
+
+    draft.toggle(3..9, MarkKind::Bold);
+    draft.replace_link(3..14, "to the notes", "https://b.test");
+    assert_eq!(draft.state(3..9, &MarkKind::Bold), FormatState::Off);
+    assert_eq!(draft.state(10..15, &MarkKind::Bold), FormatState::On);
+
+    draft.replace_link(3..15, "home", "");
+    assert_eq!(draft.text(), "go home now");
+    assert_eq!(draft.link_around(&(4..4)), None);
 }
 
 #[test]

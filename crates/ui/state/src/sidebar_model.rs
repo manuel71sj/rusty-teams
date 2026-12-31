@@ -7,7 +7,7 @@ use store::{
     ChannelNotificationLevel, ChannelRecord, ChatRecord, MessageImportance, Sidebar, SidebarTeam,
     is_bot_id,
 };
-use teams_core::{ChatSection, FolderSort, chat_picture_key, is_event_preview};
+use teams_core::{ChatSection, FolderSort, chat_picture_key, is_event_preview, is_notes_chat};
 
 use crate::app_state::chat_title;
 use crate::data::{
@@ -138,7 +138,7 @@ pub struct SectionInput<'a> {
 }
 
 /// The stored chat-list line is English for the bodies without text ("Sent a file"); shown in the UI language.
-fn localized_preview(text: &str) -> String {
+pub(crate) fn localized_preview(text: &str) -> String {
     use teams_core as core;
     let key = match text {
         core::IMAGE_PREVIEW => "sidebar.preview.image",
@@ -164,6 +164,9 @@ fn localized_preview(text: &str) -> String {
 }
 
 pub fn preview_for(chat: &ChatRecord, me: Option<&Person>) -> Preview {
+    if chat.request == Some(true) {
+        return Preview::Event(tr("conversation.request.line"));
+    }
     if chat.last_message_deleted {
         return Preview::Deleted;
     }
@@ -214,10 +217,19 @@ pub fn avatar_for(chat: &ChatRecord, me: Option<&Person>) -> AvatarSpec {
         return AvatarSpec::Single(picture);
     }
     let faces = face_members(chat, me);
+    if faces.is_empty()
+        && is_one_on_one(chat)
+        && let Some(app_id) = unlisted_app(chat)
+    {
+        return AvatarSpec::Bot(Face {
+            user_id: Some(app_id.to_owned()),
+            name: chat_title(chat),
+        });
+    }
     if is_one_on_one(chat) || faces.len() < 2 {
         return AvatarSpec::Single(match faces.into_iter().next() {
             Some(first) => face(first),
-            None => match me.filter(|_| is_one_on_one(chat)) {
+            None => match me.filter(|_| is_notes_chat(&chat.id)) {
                 Some(me) => Face {
                     user_id: Some(me.user_id.clone()),
                     name: me.display_name.clone(),
@@ -238,6 +250,14 @@ pub fn avatar_for(chat: &ChatRecord, me: Option<&Person>) -> AvatarSpec {
             name: chat_title(chat),
         }),
     }
+}
+
+/// The app of a chat whose member list names only the user.
+fn unlisted_app(chat: &ChatRecord) -> Option<&str> {
+    let listed = chat.bots.iter().find_map(|bot| bot.user_id.as_deref());
+    listed.or_else(|| {
+        (chat.last_message_sender_id.as_deref()).filter(|sender| store::is_bot_id(sender))
+    })
 }
 
 /// A group chat with its own picture shows it, as Teams does; the chat's initials stand in until it loads.
@@ -459,6 +479,15 @@ pub fn channel_badge(team: &SidebarTeam, channel_id: &str) -> Option<MentionBadg
 
 /// The collapsed team row sums personal mentions of every channel, the icons only of shown channels.
 pub fn team_badge(team: &SidebarTeam, expanded: bool) -> Option<MentionBadge> {
+    badge_without(team, expanded, &HashSet::new())
+}
+
+/// The badge of the team, without the personal mentions of the channels in `counted`.
+fn badge_without(
+    team: &SidebarTeam,
+    expanded: bool,
+    counted: &HashSet<&str>,
+) -> Option<MentionBadge> {
     if expanded || team.mentions.is_empty() || !team_has_unread(team) {
         return None;
     }
@@ -469,7 +498,9 @@ pub fn team_badge(team: &SidebarTeam, expanded: bool) -> Option<MentionBadge> {
         let Some(mentions) = team.mentions.get(&channel.id) else {
             continue;
         };
-        personal += mentions.personal;
+        if !counted.contains(channel.id.as_str()) {
+            personal += mentions.personal;
+        }
         if (!has_channel || !has_team) && channel_shown(team, &channel.id) {
             has_channel |= mentions.channel > 0;
             has_team |= mentions.team > 0;
@@ -504,8 +535,16 @@ pub fn teams_badge(teams: &[SidebarTeam]) -> Option<MentionBadge> {
         MentionBadge::Channel => 1,
         MentionBadge::Count(_) => 2,
     };
+    // A shared channel is listed under several teams and counts once.
+    let mut counted = HashSet::new();
     listed_teams(teams)
-        .filter_map(|team| team_badge(team, false))
+        .filter_map(|team| {
+            let badge = badge_without(team, false, &counted);
+            if matches!(badge, Some(MentionBadge::Count(_))) {
+                counted.extend(team.channels.iter().map(|channel| channel.id.as_str()));
+            }
+            badge
+        })
         .reduce(|sum, badge| match (sum, badge) {
             (MentionBadge::Count(sum), MentionBadge::Count(count)) => {
                 MentionBadge::Count(sum + count)
@@ -559,6 +598,17 @@ pub fn any_unread_channel(sidebar: &Sidebar) -> bool {
         .iter()
         .filter(|team| !team.hidden)
         .any(team_has_unread)
+}
+
+pub fn unread_channel_count(sidebar: &Sidebar) -> usize {
+    let teams = sidebar.teams.iter().filter(|team| !team.hidden);
+    let shown = |team: &SidebarTeam| {
+        let unread = |channel: &&ChannelRecord| {
+            channel_shows_unread(team, channel) && channel_shown(team, &channel.id)
+        };
+        team.channels.iter().filter(unread).count()
+    };
+    teams.map(shown).sum()
 }
 
 fn is_meeting(chat: &ChatRecord) -> bool {
@@ -983,6 +1033,36 @@ fn section(
     }
 }
 
+const GENERAL_CHANNEL: &str = "General";
+
+/// Teams shows the standard channel in the language of the account until somebody renames it.
+/// No other channel can have this name.
+pub fn shown_channel_name(name: &str) -> String {
+    match name {
+        GENERAL_CHANNEL | "" => tr("sidebar.general_channel"),
+        name => name.to_owned(),
+    }
+}
+
+pub(crate) fn name_general_channels(sidebar: &mut store::Sidebar) {
+    for channel in sidebar.teams.iter_mut().flat_map(|team| &mut team.channels) {
+        channel.name = shown_channel_name(&channel.name);
+    }
+}
+
+pub fn unread_conversation_ids(sidebar: &store::Sidebar) -> HashSet<&str> {
+    let chats = sidebar.chats.iter().filter(|chat| chat.unread);
+    let channels = sidebar
+        .teams
+        .iter()
+        .flat_map(|team| team.channels.iter())
+        .filter(|channel| channel.unread);
+    chats
+        .map(|chat| chat.id.as_str())
+        .chain(channels.map(|channel| channel.id.as_str()))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use chrono::TimeZone;
@@ -1095,6 +1175,16 @@ mod tests {
             now: Utc.with_ymd_and_hms(2026, 10, 7, 12, 0, 0).unwrap(),
             offset: chrono::FixedOffset::east_opt(0).unwrap().into(),
         }
+    }
+
+    #[test]
+    fn only_the_standard_channel_is_named_in_the_language_of_the_app() {
+        let _guard = app_base::ui_locale::locale_test_lock();
+        app_base::ui_locale::apply_locale("de");
+        assert_eq!(shown_channel_name("General"), "Allgemein");
+        assert_eq!(shown_channel_name("Incidents"), "Incidents");
+        app_base::ui_locale::apply_locale("en");
+        assert_eq!(shown_channel_name("General"), "General");
     }
 
     #[test]
@@ -1269,6 +1359,7 @@ mod tests {
         hidden_channel_ids: &[&str],
     ) -> SidebarTeam {
         SidebarTeam {
+            access: Default::default(),
             rights: Default::default(),
             team: store::TeamRecord {
                 id: id.into(),
@@ -1591,8 +1682,14 @@ mod tests {
         );
         let icons = [whole.clone(), channel.clone(), whole.clone()];
         assert_eq!(teams_badge(&icons), Some(MentionBadge::Channel));
-        let all = [channel, count.clone(), whole, count];
+        let other = with_unread(
+            with_mentions(team("u", false, &["b"], &[]), &[("b", 2, 0, 0)]),
+            &["b"],
+        );
+        let all = [channel, count.clone(), whole, other];
         assert_eq!(teams_badge(&all), Some(MentionBadge::Count(4)));
+        let shared = [count.clone(), count];
+        assert_eq!(teams_badge(&shared), Some(MentionBadge::Count(2)));
         // The open section would not show where it comes from.
         let hidden = [unread(true, 0, 1, 0)];
         assert_eq!(teams_badge(&hidden), None);
@@ -1993,6 +2090,26 @@ mod tests {
         direct.picture_url = Some(picture.into());
         assert!(
             matches!(avatar_for(&direct, Some(&me())), AvatarSpec::Single(face) if face.name == "Ada Example")
+        );
+    }
+
+    #[test]
+    fn a_chat_without_a_known_other_side_does_not_show_my_face() {
+        let mut alone = chat("a", "oneOnOne", false);
+        alone.title = "Polly".into();
+        alone.members.truncate(1);
+        let named = |user_id: Option<&str>| Face {
+            user_id: user_id.map(str::to_owned),
+            name: "Polly".into(),
+        };
+        assert_eq!(
+            avatar_for(&alone, Some(&me())),
+            AvatarSpec::Single(named(None))
+        );
+        alone.last_message_sender_id = Some("28:polly".into());
+        assert_eq!(
+            avatar_for(&alone, Some(&me())),
+            AvatarSpec::Bot(named(Some("28:polly")))
         );
     }
 

@@ -133,32 +133,34 @@ fn assert_close(cpu: &I420Buffer, gpu: &I420Buffer) {
     }
 }
 
-fn check(mask: Mask, picture: Option<&PicturePlanes>) {
-    check_on(frame, mask, picture);
+fn check<'a>(mask: Mask, backdrop: impl Into<Backdrop<'a>>) {
+    check_on(frame, mask, backdrop);
 }
 
-fn check_on(frame: impl Fn() -> I420Buffer, mask: Mask, picture: Option<&PicturePlanes>) {
+fn check_on<'a>(frame: impl Fn() -> I420Buffer, mask: Mask, backdrop: impl Into<Backdrop<'a>>) {
+    let backdrop = backdrop.into();
     let Some(mut effects) = gpu() else {
         return;
     };
     let mut cpu = frame();
     let matte = refine(&mask, Planes::of(&cpu));
-    composite(
-        &mut cpu,
-        &matte,
-        picture.map_or(Backdrop::Blur, Backdrop::Picture),
-    );
+    composite(&mut cpu, &matte, backdrop);
     let mut gpu = frame();
     effects
-        .compose(&mut gpu, &mask, picture)
+        .compose(&mut gpu, &mask, backdrop)
         .expect("GPU compose");
     assert_close(&cpu, &gpu);
     // A second frame reuses every buffer.
     let mut again = frame();
     effects
-        .compose(&mut again, &mask, picture)
+        .compose(&mut again, &mask, backdrop)
         .expect("GPU compose again");
     assert_close(&cpu, &again);
+}
+
+#[test]
+fn light_blur_matches_cpu() {
+    check(mask(), Backdrop::LightBlur);
 }
 
 #[test]
@@ -527,7 +529,7 @@ fn shared_slot_retries_no_adapter_but_caches_disabled_permanently() {
 }
 
 #[test]
-fn linux_factory_reports_reused_on_subsequent_open() {
+fn factory_reports_reused_on_subsequent_open() {
     let Some(first) = gpu() else {
         return;
     };
@@ -536,7 +538,7 @@ fn linux_factory_reports_reused_on_subsequent_open() {
     assert_eq!(second.open_info().adapter_name, first.adapter_name());
     assert!(second.open_info().reused);
 
-    let via_factory = LinuxGpuCompositorFactory
+    let via_factory = WgpuCompositorFactory
         .open()
         .expect("factory open reuses shared GPU context");
     assert!(via_factory.open_info().reused);
@@ -579,4 +581,22 @@ fn frame_plan_reuses_bind_groups_across_steady_frames_and_rebuilds_on_change() {
         "steady-state picture frame must reuse cached bind groups"
     );
     assert_eq!(with_pic.data().0, with_pic_2.data().0);
+}
+
+#[test]
+fn a_frame_the_gpu_did_not_write_is_not_taken_for_a_new_one() {
+    let Some(mut gpu) = gpu() else {
+        return;
+    };
+    gpu.compose(&mut frame(), &mask(), None).expect("first");
+    gpu.drop_submission = true;
+    let mut second = frame();
+    let result = gpu.compose(&mut second, &mask(), None);
+    assert!(matches!(result, Err(GpuError::Device(_))), "{result:?}");
+    assert_eq!(
+        second.data(),
+        frame().data(),
+        "the processor gets the raw frame"
+    );
+    assert!(gpu.check().is_err(), "the next camera opens a new device");
 }

@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::ops::Range;
 
 use app_base::format::Zone;
@@ -59,17 +60,38 @@ impl HistoryFilter {
     }
 }
 
+/// The number of every call with a phone, by call id.
+fn phone_numbers(history: &[CallLogEntry]) -> HashMap<&str, &str> {
+    history
+        .iter()
+        .filter_map(|entry| {
+            let number = entry.peer_id.as_deref()?.strip_prefix("4:")?;
+            Some((entry.call_id.as_str(), number))
+        })
+        .collect()
+}
+
+/// Spaces and signs that people write into a number do not count.
+fn number_matches(number: &str, query: &str) -> bool {
+    let is_number = |sign: char| sign.is_ascii_digit() || " +-()/.".contains(sign);
+    let digits = |text: &str| -> String { text.chars().filter(char::is_ascii_digit).collect() };
+    let wanted = digits(query);
+    query.chars().all(is_number) && !wanted.is_empty() && digits(number).contains(&wanted)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ListEntry {
     Call(CallRow),
     Empty(&'static str),
+    /// The retention policy of the organization took the older calls away.
+    Expired,
 }
 
 impl ListEntry {
     pub fn height(&self) -> f32 {
         match self {
             ListEntry::Call(_) => CALL_ROW_HEIGHT,
-            ListEntry::Empty(_) => EMPTY_HEIGHT,
+            ListEntry::Empty(_) | ListEntry::Expired => EMPTY_HEIGHT,
         }
     }
 }
@@ -91,11 +113,13 @@ struct BuiltAt {
 #[derive(Debug, Default)]
 pub struct CallsList {
     entries: Vec<ListEntry>,
+    ends_early: bool,
     starts: Vec<f32>,
     ends: Vec<f32>,
     built_at: Option<BuiltAt>,
     invalidated: bool,
     filter: HistoryFilter,
+    query: String,
 }
 
 impl CallsList {
@@ -114,6 +138,15 @@ impl CallsList {
         }
     }
 
+    /// Shows only calls whose name has every word of the text, or whose number contains it.
+    pub fn set_query(&mut self, query: &str) {
+        let query = query.trim().to_lowercase();
+        if self.query != query {
+            self.query = query;
+            self.invalidated = true;
+        }
+    }
+
     pub fn needs_rebuild(&self, now: DateTime<Utc>, offset: FixedOffset) -> bool {
         let Some(built_at) = &self.built_at else {
             return true;
@@ -122,6 +155,12 @@ impl CallsList {
             || built_at.day != now.with_timezone(&offset).date_naive()
             || now - built_at.time >= Duration::seconds(MAX_AGE_SECONDS)
             || built_at.language != active_language()
+    }
+
+    /// Whether the retention policy took older calls away: the list then says so at its end.
+    pub fn set_ends_early(&mut self, ends_early: bool) {
+        self.ends_early = ends_early;
+        self.invalidated = true;
     }
 
     pub fn entries(&self) -> &[ListEntry] {
@@ -139,11 +178,28 @@ impl CallsList {
         let mut entries = Vec::new();
         let filter = self.filter;
         let admitted = history.iter().filter(|entry| filter.admits(entry));
-        let calls = call_rows(admitted, chats, now, zone);
+        let mut calls = call_rows(admitted, chats, now, zone);
+        let any = !calls.is_empty();
+        if any && !self.query.is_empty() {
+            let numbers = phone_numbers(history);
+            calls.retain(|row| {
+                let title = row.title.to_lowercase();
+                (self.query.split_whitespace()).all(|word| title.contains(word))
+                    || (numbers.get(row.key.as_str()))
+                        .is_some_and(|number| number_matches(number, &self.query))
+            });
+        }
         if calls.is_empty() {
-            entries.push(ListEntry::Empty(self.filter.empty_text()));
+            entries.push(ListEntry::Empty(if any {
+                app_call_model::i18n::tr_static("calls.model.no_match")
+            } else {
+                self.filter.empty_text()
+            }));
         }
         entries.extend(calls.into_iter().map(ListEntry::Call));
+        if self.ends_early {
+            entries.push(ListEntry::Expired);
+        }
         self.set_entries(entries);
         self.built_at = Some(BuiltAt {
             day: zone.at(now).date_naive(),
@@ -230,6 +286,15 @@ mod tests {
     }
 
     #[test]
+    fn a_history_cut_by_the_retention_policy_says_so_at_its_end() {
+        let mut list = CallsList::default();
+        list.set_ends_early(true);
+        list.rebuild(&[call("c1")], &[], now(), zero());
+        assert_eq!(list.entries().len(), 2);
+        assert_eq!(list.entries().last(), Some(&ListEntry::Expired));
+    }
+
+    #[test]
     fn the_history_filter_keeps_only_matching_calls() {
         let missed = CallLogEntry {
             direction: CallDirection::Incoming,
@@ -250,6 +315,7 @@ mod tests {
                 .filter_map(|entry| match entry {
                     ListEntry::Call(row) => Some(row.key.clone()),
                     ListEntry::Empty(text) => Some((*text).to_owned()),
+                    ListEntry::Expired => None,
                 })
                 .collect()
         };
@@ -264,6 +330,34 @@ mod tests {
             list.entries().last(),
             Some(&ListEntry::Empty("No missed calls"))
         );
+    }
+
+    #[test]
+    fn the_query_finds_names_and_numbers() {
+        let phone = CallLogEntry {
+            peer_id: Some("4:+493012345".into()),
+            peer_name: Some("Front desk".into()),
+            ..call("phone")
+        };
+        let history = [call("bea"), phone];
+        let found = |query: &str| -> Vec<String> {
+            let mut list = CallsList::default();
+            list.set_query(query);
+            list.rebuild(&history, &[], now(), zero());
+            list.entries()
+                .iter()
+                .map(|entry| match entry {
+                    ListEntry::Call(row) => row.key.clone(),
+                    ListEntry::Empty(text) => (*text).to_owned(),
+                    ListEntry::Expired => unreachable!(),
+                })
+                .collect()
+        };
+        assert_eq!(found(" "), ["bea", "phone"]);
+        assert_eq!(found("BE"), ["bea"]);
+        assert_eq!(found("desk fr"), ["phone"]);
+        assert_eq!(found("+49 30 123"), ["phone"]);
+        assert_eq!(found("desk 30"), ["No calls found"]);
     }
 
     #[test]

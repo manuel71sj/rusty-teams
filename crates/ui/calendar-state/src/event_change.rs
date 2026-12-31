@@ -17,15 +17,19 @@ pub fn can_change_own_copy(event: &CalendarEvent) -> bool {
     can_forward(event)
 }
 
-/// Unknown `allow_time_proposals` hides it until the details are read. The form has one date, so
+/// Unknown `allow_time_proposals` hides it until the details are read. Its form has one date, so
 /// all-day meetings and those that cross midnight are left out, and so are meetings already over.
 pub fn can_propose_time(event: &CalendarEvent, zone: &impl TimeZone, now: DateTime<Utc>) -> bool {
-    let day = |moment: DateTime<Utc>| moment.with_timezone(zone).date_naive();
     can_change_own_copy(event)
         && event.allow_time_proposals == Some(true)
         && !event.all_day
         && event.end > now
-        && day(event.start) == day(event.end)
+        && on_one_day(event, zone)
+}
+
+fn on_one_day(event: &CalendarEvent, zone: &impl TimeZone) -> bool {
+    let day = |moment: DateTime<Utc>| moment.with_timezone(zone).date_naive();
+    day(event.start) == day(event.end)
 }
 
 pub fn proposed_time(
@@ -88,7 +92,7 @@ fn series_times(
 }
 
 /// The iCalUId of an occurrence is the one of its series, so looking it up would find the series.
-fn lookup_uid(event: &CalendarEvent) -> Option<String> {
+pub(crate) fn lookup_uid(event: &CalendarEvent) -> Option<String> {
     let occurrence = event.series || event.series_master_id.is_some();
     event.ical_uid.clone().filter(|_| !occurrence)
 }
@@ -178,7 +182,9 @@ impl CalendarState {
                     state.refresh_calendar(cx);
                     return;
                 };
-                crate::diagnostics::record(format!("calendar: event not changed: {error}"));
+                state
+                    .diagnostics
+                    .record(format!("calendar: event not changed: {error}"));
                 state.edit_calendar_event(
                     &event_id,
                     |event| match &change {
@@ -196,9 +202,12 @@ impl CalendarState {
     }
 
     /// Only the user's own calendars, and the meetings Edit is offered on: the move is an edit.
+    /// The grid moves a block within one day, so a meeting over midnight stays where it is.
     pub fn can_move_event(&self, event: &CalendarEvent) -> bool {
         !self.mode.read_only
-            && can_edit(event, &Local)
+            && can_edit(event)
+            // All-day times are dates, ending at the next midnight; their bars move whole days.
+            && (event.all_day || on_one_day(event, &Local))
             // A move still on its way would drop a second one without a word. The series counts
             // too: another week can have loaded other occurrences of it meanwhile.
             && ![Some(&event.object_id), event.series_master_id.as_ref()]
@@ -272,7 +281,9 @@ impl CalendarState {
                     state.calendar_change_ended(id);
                 }
                 if let Err(error) = outcome {
-                    crate::diagnostics::record(format!("calendar: event not moved: {error}"));
+                    state
+                        .diagnostics
+                        .record(format!("calendar: event not moved: {error}"));
                     for (id, from, to) in &before {
                         state.set_event_times(id, *from, *to, cx);
                     }
@@ -407,9 +418,28 @@ mod tests {
             response: ResponseType::Accepted,
             ..own_occurrence("theirs", 14)
         };
-        let (_app, calendar) = loaded(&[mine.clone(), theirs.clone()], Mode::default(), cx);
+        let days_long = CalendarEvent {
+            object_id: "days-long".into(),
+            end: mine.end + chrono::Duration::days(2),
+            ..mine.clone()
+        };
+        let all_day = CalendarEvent {
+            object_id: "all-day".into(),
+            all_day: true,
+            ..days_long.clone()
+        };
+        let events = [
+            mine.clone(),
+            theirs.clone(),
+            days_long.clone(),
+            all_day.clone(),
+        ];
+        let (_app, calendar) = loaded(&events, Mode::default(), cx);
         calendar.read_with(cx, |state, _| {
             assert!(state.can_move_event(&mine));
+            assert!(state.can_move_event(&all_day), "all-day bars move by days");
+            assert!(crate::call::can_edit(&days_long));
+            assert!(!state.can_move_event(&days_long), "the grid has one day");
             assert!(!state.can_move_event(&theirs));
             // A colleague's calendar is not in the user's own list.
             assert!(!state.can_move_event(&own_occurrence("colleague", 14)));

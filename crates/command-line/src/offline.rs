@@ -99,6 +99,8 @@ pub(crate) async fn ask_store(
     }
     let (ui_tx, _ui_rx) = mpsc::unbounded_channel();
     let hub = AgentHub::new(store.clone(), policy, ui_tx);
+    // Nothing will be read here, so nobody has to wait for it.
+    hub.set_chat_list_read(true);
     let source = Arc::new(OfflineSource { store });
     mcp::dispatch(hub, source, noun, verb, &asked.to_string())
         .await
@@ -208,7 +210,7 @@ mod tests {
         let mut policy = mcp::AgentPolicy::default();
         policy.enabled = true;
         policy.chats = mcp::Access::All;
-        mcp::save_policy(&store, &policy);
+        mcp::save_policy(&store, &policy).unwrap();
 
         let chats = ask_store(store.clone(), "conversation", "list", &json!({}))
             .await
@@ -265,7 +267,7 @@ mod tests {
             })
             .collect();
         store.upsert_messages(&messages).unwrap();
-        mcp::save_policy(&store, &policy);
+        mcp::save_policy(&store, &policy).unwrap();
         path
     }
 

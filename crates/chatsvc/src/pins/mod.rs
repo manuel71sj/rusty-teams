@@ -11,17 +11,23 @@ pub(crate) mod transport;
 
 use session::Session;
 
+pub(crate) use channel_feed::number;
 pub use channel_feed::{
     ChannelFeed, FeedFollow, ThreadState, parse_shared_reply_ids, parse_thread_states,
 };
 pub use folders::{Folder, FolderKind, Folders, parse_folders};
-pub use pinbar::{ChatPinbar, PinnedMessage};
+pub use pinbar::{
+    ChatPinbar, NewTab, PinnedMessage, TabPlace, TabTarget, add_tab_body, change_tab_body,
+    entity_tab_link, file_site_url, file_tab_viewer,
+};
 pub use posts::{PINNED_POSTS_PAGE_SIZE, PinnedPostsPage, parse_pinned_posts};
 pub use state::{PinnedChannels, PinnedChats};
-pub use tags::TagCard;
+pub use tags::{
+    TagCard, TagChange, TagMember, TagOutcome, TagPolicy, TeamTag, TeamTagSettings, TeamTags,
+};
 pub use teams::{
-    ChannelLayout, ChannelTab, ListedChannel, ListedTeam, TeamLayout, TeamRights,
-    parse_team_layout, parse_team_listing, parse_team_rights,
+    ChannelAccess, ChannelLayout, ChannelLock, ChannelTab, ListedChannel, ListedTeam, TeamLayout,
+    TeamRights, parse_team_layout, parse_team_listing, parse_team_rights,
 };
 pub use transport::{CSA_RESOURCE, CSA_SCOPE, CsaTransport, SessionTransport, SkypeTokenTransport};
 

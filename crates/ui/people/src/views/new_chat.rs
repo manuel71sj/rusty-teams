@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
+use app_ui_kit::spoken::{SpokenControl as _, announcement, joined, read_heading, read_text};
+use app_ui_kit::suggestions::{SuggestionList, Suggestions as _};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{Align, POPUP_PRIORITY, Placement, Positioner};
 use gpui_kit::component::ElementExt as _;
@@ -25,6 +27,8 @@ use crate::i18n::{tr, tr_with};
 use crate::runtime;
 use crate::theme::{self, ElevatedSurface as _};
 
+/// A screen reader reads what is said after it was told about it.
+const CHANGE_KEPT: Duration = Duration::from_secs(5);
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(200);
 const SUGGESTED_LIMIT: usize = 6;
 const RESULT_LIMIT: usize = 8;
@@ -44,6 +48,34 @@ const EMPTY_ICON_SIZE: f32 = 72.;
 /// Prefix of a meeting invite that is only an email address, not a directory user.
 const EMAIL_INVITE_PREFIX: &str = "email:";
 const BOT_PREFIX: &str = "28:";
+
+/// The people of the organization that `query` finds. Nobody when the search fails.
+pub fn find_people(app: &Entity<AppState>, query: &str, cx: &App) -> Task<Vec<Pick>> {
+    let state = app.read(cx);
+    if state.mode.demo {
+        return Task::ready(
+            crate::demo::mention_candidates("", query, None)
+                .into_iter()
+                .filter_map(pick_from_candidate)
+                .collect(),
+        );
+    }
+    let Some(engine) = state.engine.clone() else {
+        return Task::ready(Vec::new());
+    };
+    let query = query.to_owned();
+    let receiver = runtime::spawn(async move {
+        let users = engine.search_people(&query).await.unwrap_or_default();
+        users
+            .into_iter()
+            .filter_map(|user| {
+                let organization = engine.known_organization(&user.id);
+                pick_from_user(user, organization)
+            })
+            .collect()
+    });
+    cx.background_spawn(async move { receiver.await.unwrap_or_default() })
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pick {
@@ -229,6 +261,10 @@ fn result_title(pick: &Pick) -> String {
     } else {
         pick.name.clone()
     }
+}
+
+fn result_label(pick: &Pick) -> String {
+    joined([result_title(pick), pick_detail(pick)])
 }
 
 fn known_mail(pick: &Pick, demo: bool) -> Option<String> {
@@ -449,11 +485,9 @@ fn extra_addresses(primary: Option<&str>, others: impl IntoIterator<Item = Strin
     aliases
 }
 
-fn pick_from_user(user: graph::User) -> Option<Pick> {
+fn pick_from_user(user: graph::User, organization: Option<String>) -> Option<Pick> {
     let mail = user.mail.clone().or(user.user_principal_name.clone());
     let name = user.display_name.or_else(|| mail.clone())?;
-    let organization =
-        teams_core::native::known_profile(&user.id).and_then(|profile| profile.tenant_name);
     let aliases = extra_addresses(
         mail.as_deref(),
         user.mail.into_iter().chain(user.user_principal_name),
@@ -551,6 +585,21 @@ pub(super) fn pick_from_person(person: PersonCandidate) -> Pick {
     }
 }
 
+/// Who was picked or taken out last. The focus stays in the text, so a screen reader is told.
+#[derive(Default)]
+struct LastChange {
+    /// The same words can be said twice, as another announcement.
+    count: usize,
+    words: String,
+}
+
+impl LastChange {
+    fn announcement(&self) -> Option<impl IntoElement> {
+        (!self.words.is_empty())
+            .then(|| announcement(("people-field-change", self.count), self.words.clone()))
+    }
+}
+
 pub struct NewChatDraft {
     app: Entity<AppState>,
     query: Entity<InputState>,
@@ -559,6 +608,7 @@ pub struct NewChatDraft {
     excluded: Vec<String>,
     bots: bool,
     form_field: bool,
+    to_label: bool,
     floating: bool,
     /// Its people are being saved: nobody can be added or removed.
     locked: bool,
@@ -572,6 +622,7 @@ pub struct NewChatDraft {
     seen: HashMap<String, Pick>,
     highlighted: usize,
     popup_open: bool,
+    last_change: LastChange,
     searching: bool,
     search_failed: bool,
     /// True after a directory lookup that can match mail or UPN. Suggestions alone do not count.
@@ -600,6 +651,7 @@ impl NewChatDraft {
             excluded: Vec::new(),
             bots: true,
             form_field: false,
+            to_label: true,
             floating: false,
             locked: false,
             results_scroll: ScrollHandle::new(),
@@ -610,6 +662,7 @@ impl NewChatDraft {
             seen: HashMap::new(),
             highlighted: 0,
             popup_open: true,
+            last_change: LastChange::default(),
             searching: false,
             search_failed: false,
             directory_ok: false,
@@ -645,6 +698,12 @@ impl NewChatDraft {
         self
     }
 
+    /// For a field that picks people without writing to them.
+    pub fn without_to_label(mut self) -> Self {
+        self.to_label = false;
+        self
+    }
+
     /// For a field that takes no bots, such as the members of a team.
     pub fn people_only(mut self) -> Self {
         self.bots = false;
@@ -654,6 +713,11 @@ impl NewChatDraft {
     pub fn excluding(mut self, user_ids: Vec<String>) -> Self {
         self.excluded = user_ids;
         self
+    }
+
+    pub fn set_excluded(&mut self, user_ids: Vec<String>, cx: &mut Context<Self>) {
+        self.excluded = user_ids;
+        cx.notify();
     }
 
     pub fn set_locked(&mut self, locked: bool, cx: &mut Context<Self>) {
@@ -888,6 +952,15 @@ impl NewChatDraft {
                         let suggestions = suggestions
                             .map(|suggestions| suggestions.people)
                             .unwrap_or_default();
+                        let directory = directory.map(|users| {
+                            users
+                                .into_iter()
+                                .map(|user| {
+                                    let organization = engine.known_organization(&user.id);
+                                    (user, organization)
+                                })
+                                .collect::<Vec<_>>()
+                        });
                         (directory, suggestions)
                     });
                     let result = receiver.await;
@@ -918,7 +991,10 @@ impl NewChatDraft {
         &mut self,
         generation: u64,
         result: Result<
-            (teams_core::Result<Vec<graph::User>>, Vec<SearchPerson>),
+            (
+                teams_core::Result<Vec<(graph::User, Option<String>)>>,
+                Vec<SearchPerson>,
+            ),
             tokio::sync::oneshot::error::RecvError,
         >,
         cx: &mut Context<Self>,
@@ -941,7 +1017,10 @@ impl NewChatDraft {
                         .iter()
                         .filter_map(pick_from_search_person)
                         .collect(),
-                    users.into_iter().filter_map(pick_from_user).collect(),
+                    users
+                        .into_iter()
+                        .filter_map(|(user, organization)| pick_from_user(user, organization))
+                        .collect(),
                 );
                 self.remember(&self.remote.clone());
                 self.fill_chip_addresses(false);
@@ -1050,6 +1129,8 @@ impl NewChatDraft {
             self.allow_email_invite,
         );
         if !taken {
+            let words = tr_with("new_chat.picked", &[("name", &pick.name)]);
+            self.say_change(words, cx);
             self.chips.push(pick);
         }
         self.query
@@ -1061,9 +1142,28 @@ impl NewChatDraft {
         cx.emit(NewChatEvent::Changed);
     }
 
+    fn say_change(&mut self, words: String, cx: &mut Context<Self>) {
+        self.last_change.count += 1;
+        self.last_change.words = words;
+        let said = self.last_change.count;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(CHANGE_KEPT).await;
+            this.update(cx, |this, cx| {
+                if this.last_change.count == said {
+                    this.last_change.words.clear();
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn remove(&mut self, index: usize, cx: &mut Context<Self>) {
         if index < self.chips.len() && !self.locked {
-            self.chips.remove(index);
+            let removed = self.chips.remove(index);
+            let words = tr_with("new_chat.unpicked", &[("name", &removed.name)]);
+            self.say_change(words, cx);
             self.highlighted = 0;
             cx.emit(NewChatEvent::Changed);
             cx.notify();
@@ -1116,6 +1216,7 @@ impl NewChatDraft {
         h_flex()
             .id(ElementId::Name(format!("new-chat-chip-{index}").into()))
             .debug_selector(move || chip_selector(index))
+            .group_named(chip.name.clone())
             .h(px(26.))
             // A long name is cut short in a field narrower than the chip.
             .max_w_full()
@@ -1146,6 +1247,7 @@ impl NewChatDraft {
                         format!("new-chat-chip-remove-{index}").into(),
                     ))
                     .debug_selector(move || chip_remove_selector(index))
+                    .button_named(tr_with("team_page.remove", &[("name", &chip.name)]))
                     .size(px(CHIP_REMOVE_SIZE))
                     // In a chip cut short only the name gives way.
                     .flex_none()
@@ -1156,11 +1258,15 @@ impl NewChatDraft {
                     .cursor_pointer()
                     .hover(|button| button.bg(theme::row_hover()))
                     .child(icon(IconName::Close, 12., theme::text_muted()))
-                    .on_click(cx.listener(move |this, _, _, cx| this.remove(index, cx))),
+                    .map(|button| match self.locked {
+                        true => button.on_press_nothing(),
+                        false => button
+                            .on_press(cx.listener(move |this, _, _, cx| this.remove(index, cx))),
+                    }),
             )
     }
 
-    fn render_popup(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_popup(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.popup_visible(cx) {
             return None;
         }
@@ -1171,6 +1277,14 @@ impl NewChatDraft {
             tr("new_chat.suggested")
         } else {
             tr("new_chat.people")
+        };
+        let results_empty = results.is_empty();
+        let row_for_enter = self.row_for_enter(&results, window, cx);
+        let suggestions = SuggestionList {
+            name: label.clone(),
+            count: results.len(),
+            highlighted: row_for_enter,
+            spoken: row_for_enter.map_or_else(String::new, |row| result_label(&results[row])),
         };
         let rows = results.into_iter().enumerate().map(|(index, pick)| {
             let detail = pick_detail(&pick);
@@ -1190,6 +1304,7 @@ impl NewChatDraft {
                     row.bg(theme::popup_hover())
                 })
                 .hover(|row| row.bg(theme::popup_hover()))
+                .suggestion_row(result_label(&pick), index, row_for_enter == Some(index))
                 .child(person_avatar(
                     directory,
                     avatar_user_id(&pick),
@@ -1217,19 +1332,18 @@ impl NewChatDraft {
                             )
                         }),
                 )
-                .on_click(cx.listener(move |this, _, window, cx| {
+                .on_press(cx.listener(move |this, _, window, cx| {
                     this.add(chosen.clone(), window, cx);
                 }))
         });
         let note = |text: String, color: Hsla| {
-            div()
+            read_text("new-chat-note", text)
+                .aria_live_polite()
                 .px(px(6.))
                 .py(px(8.))
                 .text_size(theme::text_small())
                 .text_color(color)
-                .child(text)
         };
-        let results_empty = self.results(cx).is_empty();
         let panel = v_flex()
             .id("new-chat-popup")
             .debug_selector(|| PEOPLE_POPUP_TAG.into())
@@ -1239,7 +1353,7 @@ impl NewChatDraft {
             .flyout_surface()
             .occlude()
             .when(!results_empty, |popup| {
-                popup.child(
+                popup.suggestion_list(suggestions).child(
                     div()
                         .px(px(6.))
                         .pb(px(4.))
@@ -1299,6 +1413,14 @@ impl NewChatDraft {
         )
     }
 
+    /// The row that Enter adds. After a pick Enter moves on, whatever row is highlighted.
+    fn row_for_enter(&self, results: &[Pick], window: &Window, cx: &App) -> Option<usize> {
+        let is_known = self.highlighted < results.len();
+        let action = enter_action(self.query_text(cx).is_empty(), self.chips.len(), is_known);
+        let adds = action == EnterAction::Add && self.query.focus_handle(cx).is_focused(window);
+        adds.then_some(self.highlighted)
+    }
+
     fn render_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut chips = self
             .chips
@@ -1320,7 +1442,9 @@ impl NewChatDraft {
             .text_size(theme::text_body())
             .text_color(theme::text_muted())
             .child(tr("new_chat.to_label"));
-        let lead = if narrow.is_some() {
+        let lead = if !self.to_label {
+            gpui_kit::Empty.into_any_element()
+        } else if narrow.is_some() {
             // One item of the wrapping row, so the chip is cut short beside "To:" and
             // takes no line of its own.
             h_flex()
@@ -1349,6 +1473,7 @@ impl NewChatDraft {
             .items_center()
             .child(lead)
             .children(chips)
+            .children(self.last_change.announcement())
             .child(
                 div()
                     .flex_1()
@@ -1366,7 +1491,7 @@ impl NewChatDraft {
             .children(if self.form_field {
                 None
             } else {
-                self.render_popup(cx)
+                self.render_popup(window, cx)
             })
     }
 
@@ -1432,18 +1557,16 @@ impl NewChatDraft {
                         .child(icon(IconName::MessageSquare, 32., theme::accent_text())),
                 )
                 .child(
-                    div()
+                    read_heading("new-chat-title", tr("new_chat.starting_title"))
                         .pt(px(8.))
                         .text_size(px(15.))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme::text())
-                        .child(tr("new_chat.starting_title")),
+                        .text_color(theme::text()),
                 )
                 .child(
-                    div()
+                    read_text("new-chat-hint", tr("new_chat.starting_hint"))
                         .text_size(theme::text_label())
-                        .text_color(theme::text_muted())
-                        .child(tr("new_chat.starting_hint")),
+                        .text_color(theme::text_muted()),
                 )
                 .into_any_element(),
             [chip] => column
@@ -1461,10 +1584,9 @@ impl NewChatDraft {
                         .child(chip.name.clone()),
                 )
                 .child(
-                    div()
+                    read_text("new-chat-hint", tr("new_chat.no_messages"))
                         .text_size(theme::text_small())
-                        .text_color(theme::text_muted())
-                        .child(tr("new_chat.no_messages")),
+                        .text_color(theme::text_muted()),
                 )
                 .into_any_element(),
             chips => {
@@ -1480,13 +1602,12 @@ impl NewChatDraft {
                         )
                     })
                     .child(
-                        div()
-                            .text_size(theme::text_label())
-                            .text_color(theme::text_muted())
-                            .child(tr_with(
-                                "new_chat.new_group",
-                                &[("count", &chips.len().to_string())],
-                            )),
+                        read_text(
+                            "new-chat-hint",
+                            tr_with("new_chat.new_group", &[("count", &chips.len().to_string())]),
+                        )
+                        .text_size(theme::text_label())
+                        .text_color(theme::text_muted()),
                     )
                     .into_any_element()
             }
@@ -1549,7 +1670,7 @@ impl Render for NewChatDraft {
             }))
             .child(self.render_bar(window, cx))
             .children(if self.form_field {
-                self.render_popup(cx)
+                self.render_popup(window, cx)
             } else {
                 None
             })
@@ -1569,7 +1690,7 @@ mod tests {
         enter_action, fill_pick_from_lookup, merge_remote, pick_detail, remembered_exact_match,
         result_title, search_results, suggested_people,
     };
-    use crate::data::{Person, existing_one_on_one};
+    use crate::data::{Person, existing_group, existing_one_on_one};
 
     fn me() -> Person {
         Person {
@@ -1810,6 +1931,20 @@ mod tests {
         let found = existing_one_on_one(&chats, Some(&me()), "ann").map(|chat| chat.id.as_str());
         assert_eq!(found, Some("old"));
         assert!(existing_one_on_one(&chats, Some(&me()), "cid").is_none());
+    }
+
+    #[test]
+    fn a_group_is_found_by_exactly_its_people() {
+        let people = [("me", "Me"), ("ann", "Ann"), ("cid", "Cid")];
+        let mut chats = chats();
+        chats.push(chat("later", "group", &people, 12));
+        chats.push(chat("meeting", "meeting", &people, 20));
+        chats.push(chat("with a stranger", "group", &people, 30));
+        chats.last_mut().unwrap().members[2].user_id = None;
+        let found = |ids: &[&str]| existing_group(&chats, Some(&me()), ids).map(|chat| &*chat.id);
+        assert_eq!(found(&["cid", "ann"]), Some("later"));
+        assert_eq!(found(&["ann", "bob"]), None);
+        assert_eq!(found(&["ann", "bob", "cid"]), None);
     }
 
     #[test]

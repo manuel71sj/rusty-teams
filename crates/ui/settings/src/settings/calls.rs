@@ -1,17 +1,19 @@
+use app_ui_kit::spoken::SpokenControl as _;
+use chatsvc::busy_on_busy::BusyOnBusy;
 use gpui_kit::component::v_flex;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::notifications::preview_button;
 use crate::app_state::AppState;
-use crate::call::CaptionAttribution;
+use crate::call::{CaptionAttribution, SecondCall};
 use crate::i18n::tr;
 use crate::notify::NotificationCenter;
 use crate::notify::sounds::{Ringtone, RingtoneCallType};
 use crate::theme;
 use crate::views::settings_rows::{
-    Choice, caption, control_group, control_row, locked_toggle_row, row, select, text_button,
-    titled, toggle_row,
+    Choice, Detail, caption, control_group, control_row, locked_toggle_row, note_row, select,
+    text_button, toggle_row,
 };
 
 pub fn render(center: &Entity<NotificationCenter>, app: &Entity<AppState>, cx: &App) -> Div {
@@ -31,6 +33,11 @@ pub fn render(center: &Entity<NotificationCenter>, app: &Entity<AppState>, cx: &
         .w_full()
         .child(caption(tr("settings.caption.ringtones")))
         .children(rows)
+        .when_some(second_call_row(app, cx), |column, row| {
+            column
+                .child(caption(tr("settings.caption.call_handling")))
+                .child(row)
+        })
         .when(show_captions, |column| {
             column
                 .child(caption(tr("settings.caption.captions")))
@@ -41,6 +48,40 @@ pub fn render(center: &Entity<NotificationCenter>, app: &Entity<AppState>, cx: &
                     connected,
                 ))
         })
+}
+
+fn second_call_row(app: &Entity<AppState>, cx: &App) -> Option<Stateful<Div>> {
+    let state = app.read(cx);
+    let SecondCall::Known { choice, saving } = state.second_call else {
+        return None;
+    };
+    let choices = BusyOnBusy::ALL
+        .into_iter()
+        .map(|option| {
+            let app = app.clone();
+            Choice::new(second_call_label(option), option == choice, move |cx| {
+                app.update(cx, |state, cx| state.set_second_call(option, cx))
+            })
+        })
+        .collect();
+    Some(control_row(
+        tr("settings.calls.second_call"),
+        "",
+        select(
+            "settings-second-call",
+            second_call_label(choice),
+            saving || state.mode.read_only,
+            choices,
+        ),
+    ))
+}
+
+fn second_call_label(choice: BusyOnBusy) -> String {
+    tr(match choice {
+        BusyOnBusy::PlayBusySignal => "settings.calls.second_call_busy",
+        BusyOnBusy::RingUser => "settings.calls.second_call_ring",
+        BusyOnBusy::RedirectAsUnansweredCall => "settings.calls.second_call_redirect",
+    })
 }
 
 fn caption_attribution_row(
@@ -75,7 +116,7 @@ fn caption_attribution_row(
                     theme::text_muted(),
                     identify_me,
                 )
-                .on_click(move |_, _, cx| {
+                .on_press(move |_, _, cx| {
                     app.update(cx, |state, cx| {
                         state.set_caption_attribution(!identify_me, cx)
                     })
@@ -83,28 +124,20 @@ fn caption_attribution_row(
                 .into_any_element()
             }
         }
-        CaptionAttribution::Loading => row()
-            .child(titled(
-                title,
-                tr("settings.calls.identify_me_loading"),
-                theme::text_muted(),
-            ))
-            .into_any_element(),
-        CaptionAttribution::Unknown if connected => row()
-            .child(titled(
-                title,
-                tr("settings.calls.identify_me_loading"),
-                theme::text_muted(),
-            ))
-            .into_any_element(),
+        CaptionAttribution::Loading => {
+            note_row(title, tr("settings.calls.identify_me_loading")).into_any_element()
+        }
+        CaptionAttribution::Unknown if connected => {
+            note_row(title, tr("settings.calls.identify_me_loading")).into_any_element()
+        }
         CaptionAttribution::Unknown
         | CaptionAttribution::Unavailable
         | CaptionAttribution::LockedByPolicy => {
             let retry_app = app.clone();
             control_row(
                 title,
-                tr("settings.calls.identify_me_unavailable"),
-                text_button("settings-caption-attribution-retry", tr("common.retry")).on_click(
+                Detail::news(tr("settings.calls.identify_me_unavailable")),
+                text_button("settings-caption-attribution-retry", tr("common.retry")).on_press(
                     move |_, _, cx| {
                         retry_app.update(cx, |state, cx| state.refresh_caption_attribution(cx))
                     },
@@ -120,7 +153,7 @@ fn ringtone_row(
     call_type: RingtoneCallType,
     current: Ringtone,
     cx: &App,
-) -> Div {
+) -> Stateful<Div> {
     let (id, preview_id) = ringtone_ids(call_type);
     let choices = Ringtone::ALL
         .iter()
